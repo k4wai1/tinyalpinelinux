@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `APKINDEX` parser and shared package metadata types.
 //!
 //! `APKINDEX` is a plain-text sequence of records separated by one blank line.

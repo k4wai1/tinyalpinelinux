@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # tiny-apk — Diseño (Dominio B / core-rs)
 
 > Estado: **diseño + stubs**. El host de auditoría NO tiene toolchain Rust
@@ -18,7 +18,7 @@ datos) vive en una capa `upper` explícita (persistente o volátil en `zram`).
 Restricciones duras heredadas de `AGENTS.md`:
 
 - Target único `x86_64-unknown-linux-musl`, estático (`+crt-static`, LTO, `opt-level=z`).
-- GPL-2.0-only en todo fuente/script.
+- GPL-3.0-or-later en todo fuente/script.
 - Prohibido `glibc`, `systemd`, `GTK`, `Qt`, `Electron`.
 - Prohibido descomprimir `.apk` en `/` (`tmpfs`): montaje SquashFS + `overlayfs`.
 - Presupuesto 2 GB RAM; base en reposo ≤130 MB.

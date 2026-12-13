@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 [workspace]
 members = ["tiny-apk"]
 resolver = "2"
@@ -7,7 +7,7 @@ resolver = "2"
 name = "tinyalpine-core"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-2.0-only"
+license = "GPL-3.0-or-later"
 authors = ["TinyAlpine Project"]
 description = "TinyAlpine core: PID 1 early init and atomic persistence tooling (static musl)"
 repository = "https://example.invalid/tinyalpine"

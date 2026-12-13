@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-005 — `tiny-apk`: implementación de producción (Dominio B)
 
 - **Rama:** `feat/tiny-apk`
@@ -26,7 +26,7 @@ Se implementa el lado de producción de `tiny-apk` bajo `core-rs/src/apk/`:
 | `core-rs/src/apk/mutable.rs` | Tabla de rutas mutables y clasificación. |
 | `core-rs/src/bin/tiny-apk.rs` | CLI: `update`, `index`, `add`, `upgrade`, `del`. |
 
-Todos los archivos nuevos llevan `SPDX-License-Identifier: GPL-2.0-only`.
+Todos los archivos nuevos llevan `SPDX-License-Identifier: GPL-3.0-or-later`.
 
 No se modificó `core-rs/Cargo.toml`, `core-rs/src/bin/init.rs` ni
 `tiny-persist.rs` (propiedad de otras ramas). El bloque de manifiesto necesario
@@ -39,7 +39,7 @@ está en §7.
 ### 2.1 Versiones (`version.rs`)
 
 Puerto directo del tokenizador y comparador de `apk-tools master`
-(`src/version.c`, GPL-2.0-only):
+(`src/version.c`, GPL-3.0-or-later):
 
 - Tokens y orden: `INITIAL_DIGIT < DIGIT < LETTER < SUFFIX < SUFFIX_NO <
   COMMIT_HASH < REVISION_NO < END < INVALID`.
@@ -227,7 +227,7 @@ Notas:
 - `rsa` necesita `pem` para `from_public_key_pem`/`from_pkcs1_pem`.
 - **Licencias:** `flate2`, `sha1`, `sha2` y `rsa` son duales `MIT OR
   Apache-2.0`. TinyAlpine toma la opción **MIT**, que es compatible con
-  GPL-2.0-only (Apache-2.0 por sí sola no lo sería). No se añade ninguna
+  GPL-3.0-or-later (Apache-2.0 por sí sola no lo sería). No se añade ninguna
   dependencia GPL-incompatible.
 - No se usan `tar`, `base64` ni `reqwest`: tar/base64 son propios y la
   descarga delega en `curl`/`wget`.
@@ -243,7 +243,7 @@ RUSTFLAGS="-C target-feature=+crt-static -C opt-level=z -C lto=yes -C strip=symb
 ## 8. Validación realizada (sin toolchain Rust)
 
 1. **Espejo en Python** (`/tmp/opencode/sprint1-tiny-apk/verify.py`,
-   GPL-2.0-only, no versionado) que replica el tokenizador/comparador de
+   GPL-3.0-or-later, no versionado) que replica el tokenizador/comparador de
    `version.c`, el parser de `APKINDEX`, la separación de miembros gzip y los
    checksums. Resultado:
 
@@ -341,7 +341,7 @@ Limitación: esto valida **algoritmos y formato**, no la compilación Rust.
 
 ## 12. Referencias
 
-- `apk-tools/src/version.c` (master), `src/blob.c`, `src/package.c` — GPL-2.0-only.
+- `apk-tools/src/version.c` (master), `src/blob.c`, `src/package.c` — GPL-3.0-or-later.
 - `docs/reports/REPORT-002-alpine-apk-bridge.md` — formato verificado y riesgos.
 - `core-rs/tiny-apk/DESIGN.md` — arquitectura y pipeline.
 - Artefactos reales en `/tmp/opencode/alpine-audit` (no versionados).

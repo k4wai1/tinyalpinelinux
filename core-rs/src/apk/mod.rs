@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Alpine package bridge (`tiny-apk`).
 //!
 //! This module implements the production side of the Sprint 1 `feat/tiny-apk`

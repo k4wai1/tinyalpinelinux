@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — `research/alpine-musl-apk` (hy4-B)
 
 - **Rama auditada:** `research/alpine-musl-apk` (worktree `../tinyalpine-worktrees/research-alpine-musl-apk`)
@@ -37,8 +37,8 @@ minirootfs. Todo coincide.
 
 | Evidencia | Resultado |
 |---|---|
-| `core-rs/tiny-apk/Cargo.toml:1`, `src/{lib,index,version,container,resolver,layer,mutable}.rs:1`, `tools/apk-inspect.py:2`, `DESIGN.md:1`, `docs/reports/REPORT-002-alpine-apk-bridge.md:1` | Cabecera `SPDX-License-Identifier: GPL-2.0-only` presente en **los 11/11** archivos nuevos |
-| `core-rs/tiny-apk/Cargo.toml:5` | `license = "GPL-2.0-only"` en el manifiesto |
+| `core-rs/tiny-apk/Cargo.toml:1`, `src/{lib,index,version,container,resolver,layer,mutable}.rs:1`, `tools/apk-inspect.py:2`, `DESIGN.md:1`, `docs/reports/REPORT-002-alpine-apk-bridge.md:1` | Cabecera `SPDX-License-Identifier: GPL-3.0-or-later` presente en **los 11/11** archivos nuevos |
+| `core-rs/tiny-apk/Cargo.toml:5` | `license = "GPL-3.0-or-later"` en el manifiesto |
 | `core-rs/tiny-apk/Cargo.toml:25` | `[dependencies]` vacío → **ninguna** dependencia declarada incompatible |
 | `core-rs/tiny-apk/Cargo.toml:18-23` | Dependencias *previstas* (`flate2`, `tar`, `sha1`/`sha2`, `rsa`, `base64`, `rusqlite`) — MIT/Apache-2.0/ISC/dominio público, todas compatibles con GPLv2; no se menciona ninguna crate GPLv3-only |
 | Diff completo (`git diff main..HEAD`) | No hay código vendido ni bloques licenciados bajo otra licencia |

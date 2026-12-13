@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `.apk` v2 container reader, gzip/tar framing, checksums and signatures.
 //!
 //! # Verified layout (REPORT-002, re-checked against real v3.25 packages)
