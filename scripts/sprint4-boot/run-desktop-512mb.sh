@@ -7,19 +7,24 @@
 #
 # Environment:
 #   TINYALPINE_SPRINT4  work dir (default /home/usb/tmp/sprint4)
-#   BOOT_TIMEOUT        seconds to wait for DESKTOP_READY/DESKTOP_FAIL (240)
+#   TA_QEMU_TIMEOUT     hard timeout in seconds (default 240; BOOT_TIMEOUT wins)
+#   BOOT_TIMEOUT        poll window in seconds (legacy alias, default 240)
+#
+# Exit codes: 0 DESKTOP_READY, 2 DESKTOP_FAIL, 3 panic, 1 QEMU exited early,
+#             124 hard timeout.
 set -euo pipefail
 W=${TINYALPINE_SPRINT4:-/home/usb/tmp/sprint4}
-ISO=$W/iso/tinyalpine-tinyalpine.iso
-KERNEL=$W/iso-build/boot/bzImage
-INITRD=$W/iso-build/boot/initramfs.cpio.zst
+ISO=${ISO:-$W/iso/tinyalpine-tinyalpine.iso}
+KERNEL=${KERNEL:-$W/iso-build/boot/bzImage}
+INITRD=${INITRD:-$W/iso-build/boot/initramfs.cpio.zst}
 OUT=${1:-$W/evidence}
-LOG=$W/evidence/tb-serial-a.log
-MON=$W/tb-mon.sock
+LOG=${LOG:-$W/evidence/tb-serial-a.log}
+MON=${MON:-$W/tb-mon.sock}
+TIMEOUT=${BOOT_TIMEOUT:-${TA_QEMU_TIMEOUT:-240}}
 mkdir -p "$OUT"
 rm -f "$LOG" "$MON" "$OUT"/tb-shot-*.ppm "$OUT"/tb-shot-*.png
 
-qemu-system-x86_64 \
+timeout --signal=TERM --kill-after=10 "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu host -enable-kvm -smp 2 -m 512 \
     -kernel "$KERNEL" -initrd "$INITRD" \
     -append "console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.ext=/ext/root.sqfs tinyalpine.desktop=1" \
@@ -32,7 +37,7 @@ QPID=$!
 mon() { printf '%s\n' "$1" | timeout 5 nc -U "$MON" >/dev/null 2>&1 || true; }
 
 state=none
-for _ in $(seq 1 "${BOOT_TIMEOUT:-240}"); do
+for _ in $(seq 1 "$TIMEOUT"); do
     if grep -q 'DESKTOP_READY' "$LOG" 2>/dev/null; then state=ready; break; fi
     if grep -q 'DESKTOP_FAIL' "$LOG" 2>/dev/null; then state=fail; break; fi
     if grep -qE 'Kernel panic|BUG: ' "$LOG" 2>/dev/null; then state=panic; break; fi
@@ -51,7 +56,12 @@ fi
 mon quit
 for _ in $(seq 1 20); do kill -0 "$QPID" 2>/dev/null || break; sleep 0.5; done
 kill "$QPID" 2>/dev/null || true
-wait "$QPID" 2>/dev/null || true
+wait "$QPID"
+qemu_rc=$?
+if [ "$qemu_rc" -eq 124 ]; then
+    state=timeout
+    echo "state=$state (hard timeout ${TIMEOUT}s)"
+fi
 
 for p in "$OUT"/tb-shot-*.ppm; do
     [ -f "$p" ] || continue
@@ -66,3 +76,11 @@ for png in "$OUT"/tb-shot-*.png; do
     ls -l "$png"
 done
 echo "serial log: $LOG"
+
+case "$state" in
+    ready) exit 0 ;;
+    fail) exit 2 ;;
+    panic) exit 3 ;;
+    timeout) exit 124 ;;
+    *) exit 1 ;;
+esac

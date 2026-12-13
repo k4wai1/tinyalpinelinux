@@ -13,6 +13,9 @@
 #   TINYALPINE_SPRINT4     work dir (default /work)
 #   TINYALPINE_GUEST_ROOT  target root (default $TINYALPINE_SPRINT4/guest-root)
 set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=lib-guard.sh
+. "$SCRIPT_DIR/lib-guard.sh"
 W=${TINYALPINE_SPRINT4:-/work}
 GR=${TINYALPINE_GUEST_ROOT:-$W/guest-root}
 CORE=$W/target-core/x86_64-unknown-linux-musl/release
@@ -23,7 +26,11 @@ REPOS="--repository https://dl-cdn.alpinelinux.org/alpine/v3.22/main \
 --repository https://dl-cdn.alpinelinux.org/alpine/edge/main \
 --repository https://dl-cdn.alpinelinux.org/alpine/edge/community"
 
-rm -rf "$GR"
+if ! ta_guard_rm_root "$GR"; then
+    echo "[guest] refusing unsafe TINYALPINE_GUEST_ROOT: $GR" >&2
+    exit 1
+fi
+rm -rf -- "$GR"
 mkdir -p "$GR"
 echo "[guest] installing packages"
 # eudev + libinput-udev are required so wlroots' libinput backend can enumerate

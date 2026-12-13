@@ -2,12 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # TinyAlpine stage-2 init: runs as PID 1 after /sbin/init (Rust) composed the
 # overlay root. Brings up the volatile system, runs the core-rs tools, proves
-# an ephemeral SquashFS loop mount and, with tinyalpine.desktop=1, starts the
-# MangoWC + foot session.
+# an ephemeral SquashFS loop mount, exercises tiny-persist/tiny-apk, runs a
+# glibc binary from the isolated extension and, with tinyalpine.desktop=1,
+# starts the MangoWC + foot session.
+#
+# All evidence is printed to /dev/console (serial in QEMU) with stable markers
+# so the harness/report can grep it. Nothing here touches real disk devices.
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 exec >/dev/console 2>&1
+
+is_mounted() {
+    grep -q " $1 " /proc/mounts 2>/dev/null
+}
 
 echo
 echo "===== TinyAlpine stage2 init (BusyBox ash, PID $$) ====="
@@ -15,17 +23,51 @@ date -u
 echo "cmdline: $(cat /proc/cmdline)"
 hostname tinyalpine 2>/dev/null || true
 
+# 'render' is referenced by DRM device nodes; if the group is missing, udev
+# logs "group 'render' unknown" on the console. Add it defensively.
+if [ -f /etc/group ] && ! grep -q '^render:' /etc/group; then
+    echo 'render:x:107:' >> /etc/group
+fi
+
 echo "--- mounts (root/overlay/tmpfs) ---"
 mount | grep -E ' on / |overlay|squashfs|tmpfs' || true
 
 echo "--- zramctl ---"
 zramctl 2>&1 || cat /sys/block/zram0/disksize 2>/dev/null || true
 
-echo "--- free -m ---"
+echo "--- free -m (idle) ---"
 free -m
 
 echo "--- virtual block devices ---"
 ls -l /dev/zram0 /dev/loop-control /dev/loop0 /dev/dri 2>&1 || true
+
+echo "--- tiny-sys zram ---"
+tiny-sys zram 2>&1 || echo "tiny-sys zram exit=$?"
+echo "--- tiny-sys zram --dry-run ---"
+tiny-sys --dry-run zram 2>&1 || echo "tiny-sys dry-run exit=$?"
+echo "--- tiny-sys service (dry-run) ---"
+tiny-sys --dry-run service seatd status 2>&1 || echo "tiny-sys service exit=$?"
+
+echo "--- tiny-persist save/restore simulation (tmpfs only) ---"
+PERSIST_DIR=/run/tinyalpine/persist-test
+rm -rf "$PERSIST_DIR"
+mkdir -p "$PERSIST_DIR" /home
+PERSIST_PROBE=/home/ta-persist-proof.txt
+echo "persist-marker-$$" > "$PERSIST_PROBE"
+if tiny-persist save "$PERSIST_DIR"; then
+    rm -f "$PERSIST_PROBE"
+    if tiny-persist restore "$PERSIST_DIR"; then
+        if grep -q 'persist-marker-' "$PERSIST_PROBE" 2>/dev/null; then
+            echo "TINY_PERSIST_ROUNDTRIP_OK"
+        else
+            echo "TINY_PERSIST_ROUNDTRIP_FAIL: restored marker missing"
+        fi
+    else
+        echo "TINY_PERSIST_RESTORE_FAIL"
+    fi
+else
+    echo "TINY_PERSIST_SAVE_FAIL"
+fi
 
 echo "--- ephemeral SquashFS loop mount test ---"
 mkdir -p /mnt/test
@@ -40,12 +82,93 @@ else
 fi
 [ -n "$LOOPDEV" ] && losetup -d "$LOOPDEV" 2>/dev/null || true
 
-echo "--- tiny-sys zram ---"
-tiny-sys zram 2>&1 || echo "tiny-sys exit=$?"
+echo "--- tiny-apk ondemand + ephemeral (test.sqfs) ---"
+APK_STATE=/run/tinyalpine/tinyapk-state
+APK_IMG=/usr/share/tinyalpine/test.sqfs
+OND_MP=/run/tinyapk/ondemand/demo
+EPH_MP=/run/tinyapk/ephemeral/demo
+SHARED_MP=/run/tinyapk/shared/refcount
+mkdir -p "$APK_STATE" "$OND_MP" "$EPH_MP" "$SHARED_MP"
+
+tiny-apk ondemand demo --image "$APK_IMG" --mount "$OND_MP" --state "$APK_STATE" \
+    -- /bin/cat "$OND_MP/hello.txt"
+if is_mounted "$OND_MP"; then
+    echo "TINY_APK_ONDEMAND_MOUNTED_OK"
+    umount "$OND_MP" 2>/dev/null && echo "TINY_APK_ONDEMAND_UMOUNT_OK"
+else
+    echo "TINY_APK_ONDEMAND_MOUNTED_FAIL"
+fi
+
+tiny-apk ephemeral demo --image "$APK_IMG" --mount "$EPH_MP" --state "$APK_STATE" \
+    -- /bin/cat "$EPH_MP/hello.txt"
+if is_mounted "$EPH_MP"; then
+    echo "TINY_APK_EPHEMERAL_STILL_MOUNTED_FAIL"
+else
+    echo "TINY_APK_EPHEMERAL_UNMOUNTED_OK"
+fi
+
+# Two real processes sharing one mount: the older one must not be unmounted
+# while the second still holds a reference (flock-protected counter).
+tiny-apk ephemeral holder --image "$APK_IMG" --mount "$SHARED_MP" \
+    --state "$APK_STATE" -- /bin/sh -c 'echo TINY_APK_HOLDER_START; sleep 8; echo TINY_APK_HOLDER_EXIT' &
+HOLD_PID=$!
+sleep 2
+if is_mounted "$SHARED_MP"; then
+    echo "TINY_APK_SHARED_MOUNTED_BEFORE_SECOND_OK"
+else
+    echo "TINY_APK_SHARED_MOUNTED_BEFORE_SECOND_FAIL"
+fi
+tiny-apk ephemeral second --image "$APK_IMG" --mount "$SHARED_MP" \
+    --state "$APK_STATE" -- /bin/cat "$SHARED_MP/hello.txt"
+if is_mounted "$SHARED_MP"; then
+    echo "TINY_APK_SECOND_DID_NOT_UNMOUNT_OK"
+else
+    echo "TINY_APK_SECOND_UNMOUNTED_EARLY_FAIL"
+fi
+wait "$HOLD_PID"
+if is_mounted "$SHARED_MP"; then
+    echo "TINY_APK_UNMOUNT_AFTER_LAST_USER_FAIL"
+else
+    echo "TINY_APK_UNMOUNT_AFTER_LAST_USER_OK"
+fi
+
+echo "--- isolated glibc extension (base stays musl) ---"
+echo "base loader: $(ls -l /lib/ld-musl-x86_64.so.1 2>/dev/null || echo missing)"
+if [ -e /lib/libc.so.6 ] || [ -e /usr/lib/libc.so.6 ]; then
+    echo "GLIBC_IN_BASE_FAIL: libc.so.6 leaked into /lib"
+else
+    echo "GLIBC_IN_BASE_ABSENT_OK"
+fi
+echo "ldd /sbin/init:"
+ldd /sbin/init 2>&1 || true
+if strings /sbin/init 2>/dev/null | grep -q 'GLIBC_[0-9]'; then
+    echo "BASE_INIT_HAS_GLIBC_MARKERS_FAIL"
+else
+    echo "BASE_INIT_MUSL_OK"
+fi
+if [ -x /usr/bin/glibc-exec ] && [ -x /opt/glibc/lib/ld-linux-x86-64.so.2 ]; then
+    ls -l /opt/glibc/lib/ld-linux-x86-64.so.2
+    strings /opt/glibc/lib/ld-linux-x86-64.so.2 2>/dev/null | grep -m1 'GLIBC_' || true
+    if [ -x /opt/glibc/bin/tiny-glibc-probe ]; then
+        if /usr/bin/glibc-exec /opt/glibc/bin/tiny-glibc-probe; then
+            echo "GLIBC_ISOLATED_PROBE_OK"
+        else
+            echo "GLIBC_ISOLATED_PROBE_FAIL"
+        fi
+    else
+        echo "GLIBC_PROBE_MISSING"
+    fi
+else
+    echo "GLIBC_EXTENSION_MISSING"
+fi
+
+echo "--- free -m (after tools) ---"
+free -m
+echo "--- zramctl (after tools) ---"
+zramctl 2>&1 || true
+
 echo "--- tiny-persist help ---"
 tiny-persist --help 2>&1 | head -6 || true
-echo "--- tiny-apk help ---"
-tiny-apk --help 2>&1 | head -6 || true
 echo "--- tiny-net status ---"
 tiny-net status 2>&1 | head -20 || echo "tiny-net exit=$?"
 
@@ -58,9 +181,21 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
     # wlroots' libinput backend enumerates devices through udev; without a
     # running udevd the udev database is empty and libinput sees no devices.
     mkdir -p /run/udev
-    /sbin/udevd --daemon >/run/tinyalpine/log/udevd.log 2>&1 || true
-    /bin/udevadm trigger --action=add >/dev/null 2>&1 || true
-    /bin/udevadm settle --timeout=5 >/dev/null 2>&1 || true
+    UDEVD=
+    for candidate in /sbin/udevd /usr/sbin/udevd /bin/udevd /usr/bin/udevd; do
+        [ -x "$candidate" ] && { UDEVD=$candidate; break; }
+    done
+    if [ -n "$UDEVD" ]; then
+        "$UDEVD" --daemon >/run/tinyalpine/log/udevd.log 2>&1 || true
+        for candidate in /bin/udevadm /usr/bin/udevadm /sbin/udevadm; do
+            [ -x "$candidate" ] || continue
+            "$candidate" trigger --action=add >/dev/null 2>&1 || true
+            "$candidate" settle --timeout=5 >/dev/null 2>&1 || true
+            break
+        done
+    else
+        echo "udevd not found; libinput may see no devices"
+    fi
 
     echo "--- DRM/KMS devices ---"
     ls -l /dev/dri 2>&1 || true
@@ -82,6 +217,9 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
     fi
     export SEATD_SOCK=/run/seatd.sock LIBSEAT_BACKEND=seatd
     export WLR_RENDERER=pixman WLR_RENDERER_ALLOW_SOFTWARE=1
+    # The pixman fallback still probes EGL and logs cosmetic BAD_DEVICE
+    # messages; keep fatal errors visible but mute Mesa's debug chatter.
+    export MESA_DEBUG=silent LIBGL_DEBUG=quiet
     export TINYALPINE_LOG_DIR=/run/tinyalpine/log
     MANGO_BIN=/usr/bin/mango PANEL_BIN=/usr/bin/tiny-panel \
         LAUNCHER_BIN=/usr/bin/tiny-launcher PANEL_CONFIG=/etc/tinyalpine/desktop.conf \
