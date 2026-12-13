@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# sha256                                                           file                                  repo       bytes
+9344994507578feed41cad00e08c8fff0f7f51e58bf231b0b1fc35ba2d57ee9c docker-engine-28.3.3-r5.apk community 25773558
+20e50c448a41db512c98332e446a00e2421b1b03e6d71c4fba10bb63e2af69f0 docker-cli-28.3.3-r5.apk community 10447741
+5dd69387cb5c22d2fdc045c815ac567541ec26f6f0d014b857d6bfb2020aaf0b docker-cli-buildx-0.24.0-r5.apk community 21898662
+fac2b59b53b3bc83a021cabab43893bbfbc1d74815a890b826c6d39418e9253c containerd-2.1.5-r2.apk community 17850624
+b792d3aac3c4050bba1dd494f15342c3e437082e1aff3cc07ae77491d60add07 runc-1.3.7-r0.apk community 4358149
+b6f661b368c0f0dcb4e16f6f52e888a3113d1913cf6f6fd7bc4002ce6679fc19 tini-static-0.19.0-r3.apk community 30032
+defe876173d08fe30b664b2d9f60d0237298a639e3a7d0e3f83ac637fd6519db iptables-1.8.11-r1.apk main 320224
+e9dc63c95a0c8a263dc7f0705e6f7a2220d632a675ce85db798d33a40b1c1b0b libmnl-1.0.5-r2.apk main 8976
+bef674635aec00dca296b8206751245f7664ba10c416f31c01a563af596720ae libnftnl-1.2.9-r0.apk main 65583
+5367f1f5c309a0aeede0a08d73af717f582f7a135ff97080aa0e5b7c72fd97af libxtables-1.8.11-r1.apk main 24820
+61c876f884773e0878a10acc12a51d0b4e2a0e9d9d588e0317f6a2a17a333b2d libseccomp-2.6.2-r0.apk main 51342
+d35216a0a9adde79031df246759bad03f235cf201bf0aff8436b88bff59594eb ca-certificates-bundle-20261020-r0.apk main 107116
