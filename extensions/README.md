@@ -7,8 +7,8 @@ SquashFS tree composed by overlayfs, and optional software arrives as further
 read-only `*.sqfs` layers. Extensions are never extracted into `/` (tmpfs);
 the kernel page cache backs them and ZRAM absorbs any writable copy-up.
 
-This directory contains reproducible recipes for the three Sprint 2
-extensions. Every script carries `SPDX-License-Identifier: GPL-3.0-or-later`, pins
+This directory contains reproducible recipes for the Sprint 2/3 extensions.
+Every script carries `SPDX-License-Identifier: GPL-3.0-or-later`, pins
 versions, verifies SHA-256 for every downloaded artifact and fails closed on
 any mismatch or missing tool.
 
@@ -17,6 +17,12 @@ any mismatch or missing tool.
 | Rust toolchain | `tinyalpine-rust-1.100.1-x86_64-unknown-linux-musl.sqfs` | rustc/cargo/rust-std 1.100.1 + Alpine v3.22 gcc/musl-dev | ~200–250 MB (estimate) |
 | Docker (lazy) | `tinyalpine-docker-28.3.3-r5.sqfs` | docker 28.3.3, containerd 2.1.5, runc 1.3.7 | **68.5 MiB** (71,843,840 B, measured) |
 | OpenCode | `tinyalpine-opencode-2.5.1.sqfs` | OpenCode 2.5.1 musl build + CA bundle | **118.6 MiB** (124,370,944 B, measured) |
+| glibc loader (isolated) | `tinyalpine-glibc-2.36.sqfs` | Debian bookworm glibc 2.36 loader + libc/libm/NSS/libstdc++ | measured by the build (see REPORT-011) |
+| Brave Origin (trimmed) | `tinyalpine-brave-origin-1.101.63.sqfs` | official Brave Origin 1.101.63, ES/EN locales only | measured by the build (see REPORT-011) |
+
+`glibc-loader` keeps glibc entirely inside its own image under `/opt/glibc`;
+the base remains 100% musl. `brave-origin` depends on that loader and runs
+only on demand. Neither adds a boot process.
 
 The exact measured values are printed by each build and stored next to the
 image in `<name>.sqfs.manifest.txt` and `<name>.sqfs.sha256`.
@@ -42,8 +48,10 @@ docker run --rm -v "$PWD:/src:ro" -w /src \
     TINYALPINE_EXT_OUT=/out extensions/docker/build-docker.sh'
 ```
 
-Substitute the recipe path for `extensions/rust-toolchain/...` or
-`extensions/opencode/...`. Each script also supports:
+Substitute the recipe path for `extensions/rust-toolchain/...`,
+`extensions/opencode/...`, `extensions/glibc-loader/...` or
+`extensions/brave-origin/...` (the last two also need `binutils` and,
+for Brave, `unzip`). Each script also supports:
 
 ```sh
 build-*.sh --check          # static readiness + manifest validation
@@ -93,6 +101,9 @@ their own licenses and remain separate, non-linked components: Rust toolchain
 (Apache-2.0/MIT), Docker (Apache-2.0) and OpenCode (MIT; its release archive
 ships no LICENSE, so the recipe only warns). The Rust extension also bundles
 `gcc`/`g++` (GPLv3+ with a runtime exception) as an independent build tool,
-which is permitted aggregation and does not relicense TinyAlpine. No glibc,
-systemd, GTK, Qt or Electron component is added to the base system by these
-recipes.
+which is permitted aggregation and does not relicense TinyAlpine. The
+`glibc-loader` image ships glibc/libstdc++/libgcc (LGPL-2.1+/GPL-3.0+ runtime
+exception) as a separate component under `/opt/glibc`; it does **not** put
+glibc in the base. `brave-origin` is an unmodified Brave build under Brave's own
+licenses (MPL-2.0 plus proprietary parts), aggregated separately. No systemd,
+GTK, Qt or Electron component is added to the base system by these recipes.

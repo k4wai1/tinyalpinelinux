@@ -25,6 +25,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=../extensions/lib/common.sh
 . "$SCRIPT_DIR/../extensions/lib/common.sh"
+# shellcheck source=lib/contract.sh
+. "$SCRIPT_DIR/lib/contract.sh"
 
 INIT_BIN=""
 BUSYBOX=""

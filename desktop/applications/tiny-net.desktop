@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=TinyNet Network Setup
+GenericName=Network Configuration
+Comment=Configure interfaces, DHCP and Wi-Fi from the terminal
+Exec=foot -e tiny-net
+Icon=network-wired
+Terminal=false
+Categories=System;Network;
+Keywords=tinyalpine;network;wifi;dhcp;interface;
+StartupNotify=false

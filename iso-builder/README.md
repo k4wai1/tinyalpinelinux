@@ -72,7 +72,9 @@ iso-builder/build-iso.sh \
 ```
 
 Other options: `--check` (static readiness and input validation), `--medium`,
-`--volume-id`, `--max-embed-bytes`, `--keep`, `--clean`.
+`--volume-id`, `--max-embed-bytes`, `--keep`, `--clean`. A `--volume-id` must
+be 1-32 printable ASCII characters without `/` or a leading `-`; its output
+filename is slugified and its GRUB label is escaped.
 
 Outputs in `--out`:
 
@@ -123,13 +125,20 @@ tinyalpine.ext=/ext/<root>.sqfs [tinyalpine.ext=/ext/<extra>.sqfs ...]
 Use `kernel/make-usb.sh` (12 fail-closed checks, typed confirmation, optional
 `--verify`). The hybrid MBR/GPT image boots from USB on BIOS and UEFI firmware.
 
+## Tests
+
+`iso-builder/tests/run-tests.sh` runs the syntax, El Torito, volume-id,
+static BIOS+UEFI coherence and missing-tool fail-closed tests. Add
+`--with-qemu` (and set `TA_TEST_ISO` to a real image) to attempt a headless
+BIOS/UEFI boot; without `qemu-system-x86_64` and OVMF the suite reports an
+explicit skip (rc=77), not a pass. See REPORT-010 for the exact commands.
+
 ## Limitations
 
-- The ISO itself is not tested under QEMU/firmware here: `qemu-system-x86_64`
-  is absent and nothing is installed on the host. The assembly was validated
-  with the real toolchain inside a transient `alpine:3.22` container using
-  synthetic inputs (see REPORT-008 §6.3, which includes the exact QEMU/OVMF
-  command for CI).
+- A real firmware boot needs `qemu-system-x86_64`, OVMF and an assembled ISO.
+  This host has none of them, so the suite performs static coherence checks
+  and skips the boot with an explicit message (rc=77). REPORT-010 contains the
+  reproducible BIOS and UEFI command lines.
 - `--scratch`/`--clean` only accept absolute subdirectories of `/tmp`,
   `/var/tmp`, `$TMPDIR` or `$HOME`. `/`, `/etc`, exact `/tmp`, symlinks and
   relative paths abort with rc=2 before any `rm -rf`.

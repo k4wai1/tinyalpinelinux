@@ -3,13 +3,20 @@
 //!
 //! Subcommands:
 //!
-//! | Command  | Purpose                                                        |
-//! |----------|----------------------------------------------------------------|
-//! | `update` | Download and verify `APKINDEX.tar.gz` for every repository.     |
-//! | `index`  | Inspect a local `APKINDEX.tar.gz` (optionally verify).           |
-//! | `add`    | Resolve requested packages, download, verify and build a layer.  |
-//! | `del`    | Remove packages from `world` (layers are rebuilt offline).       |
-//! | `upgrade`| Re-resolve the whole `world` and rebuild its layer.              |
+//! | Command      | Purpose                                                        |
+//! |--------------|----------------------------------------------------------------|
+//! | `update`     | Download and verify `APKINDEX.tar.gz` for every repository.     |
+//! | `index`      | Inspect a local `APKINDEX.tar.gz` (optionally verify).           |
+//! | `add`        | Resolve requested packages, download, verify and build a layer.  |
+//! | `del`        | Remove packages from `world` (layers are rebuilt offline).       |
+//! | `upgrade`    | Re-resolve the whole `world` and rebuild its layer.              |
+//! | `search`     | Fuzzy package search over the cached indexes.                    |
+//! | `mode`       | Assign `onboot`/`ondemand`/`ephemeral`/`offline` to packages.    |
+//! | `onboot`     | List or mark packages available from boot.                       |
+//! | `ondemand`   | Mount a package layer and keep it until explicitly released.     |
+//! | `ephemeral`  | Mount, run and auto-unmount when the last user exits.            |
+//! | `offline`    | `add` restricted to local indexes/packages (no network).         |
+//! | `tui`        | Line-based fuzzy search + mode assignment.                       |
 //!
 //! The binary is self-contained: it pulls the library modules in through
 //! `#[path = "../apk/mod.rs"]`, so it does not depend on the library crate
@@ -27,15 +34,19 @@ use apk::container::{
 };
 use apk::index::{parse_apkindex, Dependency, IndexEntry};
 use apk::layer::{build_layer, ensure_disk_staging};
+use apk::modes::{EphemeralPlan, EphemeralSession, LifecycleMode, ModeTable, MountOps};
 use apk::resolver::{RepoIndex, RepoPolicy, ResolveRequest, Resolver};
+use apk::search;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DEFAULT_CACHE: &str = "/var/cache/apk/tinyapk";
 const DEFAULT_KEYS: &str = "/etc/apk/keys";
 const DEFAULT_ARCH: &str = "x86_64";
+const DEFAULT_STATE: &str = "/var/lib/tinyapk";
 
 fn main() {
     if let Err(message) = run() {
@@ -56,6 +67,13 @@ fn run() -> Result<(), String> {
         "add" => cmd_add(&rest, false),
         "upgrade" => cmd_add(&rest, true),
         "del" | "delete" | "remove" => cmd_del(&rest),
+        "search" => cmd_search(&rest),
+        "mode" => cmd_mode(&rest),
+        "onboot" => cmd_onboot(&rest),
+        "ondemand" => cmd_lifecycle(&rest, LifecycleMode::OnDemand),
+        "ephemeral" => cmd_lifecycle(&rest, LifecycleMode::Ephemeral),
+        "offline" => cmd_offline(&rest),
+        "tui" => cmd_tui(&rest),
         "-h" | "--help" | "help" => usage(),
         other => Err(format!("subcomando desconocido: {other}")),
     }
@@ -63,15 +81,30 @@ fn run() -> Result<(), String> {
 
 fn usage() -> Result<(), String> {
     println!(
-        "tiny-apk — puente de paquetes Alpine -> SquashFS/OverlayFS\n\
+        "tiny-apk — puente de paquetes Alpine -> SquashFS/OverlayFS (TUI + CLI)\n\
          \n\
          USO:\n\
          \x20 tiny-apk update [--root DIR] [--repo URL]... [--cache DIR] [--keys DIR] [--arch A]\n\
          \x20 tiny-apk index <APKINDEX.tar.gz> [--verify] [--keys DIR] [--json] [--filter NOMBRE]\n\
          \x20 tiny-apk add [--root DIR] [--repo URL]... [--cache DIR] [--keys DIR] [--arch A]\n\
-         \x20             [--stage DIR] [--image PATH] [--name NOMBRE] [--allow-edge] [PAQUETE]...\n\
+         \x20             [--stage DIR] [--image PATH] [--name NOMBRE] [--allow-edge]\n\
+         \x20             [--offline] [PAQUETE]...\n\
          \x20 tiny-apk upgrade [mismas opciones que add; usa world]\n\
          \x20 tiny-apk del [--root DIR] [--cache DIR] PAQUETE...\n\
+         \x20 tiny-apk search [--cache DIR] [--allow-unsigned] <consulta difusa>\n\
+         \x20 tiny-apk mode set <onboot|ondemand|ephemeral|offline> PAQUETE...\n\
+         \x20 tiny-apk mode list|remove PAQUETE\n\
+         \x20 tiny-apk onboot [PAQUETE...]\n\
+         \x20 tiny-apk ondemand PAQUETE [--image SQFS] [--mount DIR] [--state DIR] [--dry-run] [-- CMD...]\n\
+         \x20 tiny-apk ephemeral PAQUETE [--image SQFS] [--mount DIR] [--state DIR] [--dry-run] [-- CMD...]\n\
+         \x20 tiny-apk offline [opciones de add] PAQUETE...\n\
+         \x20 tiny-apk tui [--cache DIR] [--state DIR]\n\
+         \n\
+         Modos de ciclo de vida:\n\
+         \x20 onboot     disponible desde el arranque, sin desmontaje automático\n\
+         \x20 ondemand   se monta al usarlo y permanece montado hasta liberarlo\n\
+         \x20 ephemeral  se monta, ejecuta y desmonta al salir del último usuario\n\
+         \x20 offline    solo índice/firma locales, sin red (fail-closed)\n\
          \n\
          Los paquetes nunca se extraen en /: se despliegan en un staging de disco y\n\
          se empaquetan con 'mksquashfs -comp zstd'."
@@ -81,6 +114,9 @@ fn usage() -> Result<(), String> {
 
 fn cmd_update(args: &[String]) -> Result<(), String> {
     let opts = Options::parse(args)?;
+    if opts.offline {
+        return Err("modo offline: no se actualizan índices (no hay red)".into());
+    }
     let repos = opts.repositories();
     if repos.is_empty() {
         return Err("no hay repositorios (usa --repo o /etc/apk/repositories)".into());
@@ -159,31 +195,7 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     ensure_disk_staging(&opts.stage).map_err(|e| e.to_string())?;
     fs::create_dir_all(&opts.stage).map_err(io_error)?;
 
-    let mut repo_indexes = Vec::new();
-    for (index, repo) in repos.iter().enumerate() {
-        let tag = repo_tag(repo, index);
-        let index_path = opts.cache.join(&tag).join("APKINDEX.tar.gz");
-        if !index_path.is_file() {
-            return Err(format!(
-                "falta el índice de '{tag}' ({}); ejecuta 'tiny-apk update'",
-                index_path.display()
-            ));
-        }
-        let status =
-            verify_index_signature(&index_path, &opts.keys).map_err(|e| e.to_string())?;
-        enforce_signature(
-            &status,
-            opts.require_signature,
-            &format!("índice cacheado {tag}"),
-        )?;
-        let (text, _) = read_index_text(&index_path).map_err(|e| e.to_string())?;
-        repo_indexes.push(RepoIndex {
-            tag,
-            base_url: repo.trim_end_matches('/').to_string(),
-            priority: (repos.len() - index).min(usize::from(u16::MAX)) as u16,
-            packages: parse_apkindex(&text),
-        });
-    }
+    let repo_indexes = load_indexes(&opts)?;
 
     let world_text = fs::read_to_string(opts.world_path()).unwrap_or_default();
     let mut requested: Vec<Dependency> = Vec::new();
@@ -226,6 +238,12 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
         );
         let dest = opts.cache.join(tag).join(&file_name);
         if !dest.is_file() {
+            if opts.offline {
+                return Err(format!(
+                    "modo offline: falta {} en la caché local; no se descarga",
+                    dest.display()
+                ));
+            }
             download(&package.download_url, &dest)?;
         }
         let container = ApkContainer::open(&dest).map_err(|e| e.to_string())?;
@@ -296,6 +314,428 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
          lectura: reconstruye la capa afectada con 'tiny-apk add'.",
         opts.positionals.len()
     );
+    Ok(())
+}
+
+fn load_repo_index_at(
+    opts: &Options,
+    repo: &str,
+    index: usize,
+    total: usize,
+) -> Result<RepoIndex, String> {
+    let tag = repo_tag(repo, index);
+    let index_path = opts.cache.join(&tag).join("APKINDEX.tar.gz");
+    if !index_path.is_file() {
+        return Err(if opts.offline {
+            format!(
+                "modo offline: falta el índice local de '{tag}' ({}); no se usa la red",
+                index_path.display()
+            )
+        } else {
+            format!(
+                "falta el índice de '{tag}' ({}); ejecuta 'tiny-apk update'",
+                index_path.display()
+            )
+        });
+    }
+    let status = verify_index_signature(&index_path, &opts.keys).map_err(|e| e.to_string())?;
+    enforce_signature(
+        &status,
+        opts.require_signature,
+        &format!("índice cacheado {tag}"),
+    )?;
+    let (text, _) = read_index_text(&index_path).map_err(|e| e.to_string())?;
+    Ok(RepoIndex {
+        tag,
+        base_url: repo.trim_end_matches('/').to_string(),
+        priority: (total.saturating_sub(index)).min(usize::from(u16::MAX)) as u16,
+        packages: parse_apkindex(&text),
+    })
+}
+
+fn load_indexes(opts: &Options) -> Result<Vec<RepoIndex>, String> {
+    let repos = opts.repositories();
+    if repos.is_empty() {
+        return Err("no hay repositorios (usa --repo o /etc/apk/repositories)".into());
+    }
+    let total = repos.len();
+    repos
+        .iter()
+        .enumerate()
+        .map(|(index, repo)| load_repo_index_at(opts, repo, index, total))
+        .collect()
+}
+
+fn cmd_search(args: &[String]) -> Result<(), String> {
+    let opts = Options::parse(args)?;
+    let Some(query) = opts.positionals.first() else {
+        return Err("falta la consulta de búsqueda".into());
+    };
+    let indexes = load_indexes(&opts)?;
+    let entries: Vec<IndexEntry> = indexes
+        .into_iter()
+        .flat_map(|repo| repo.packages)
+        .collect();
+    let hits = search::search(&entries, query, 20);
+    if hits.is_empty() {
+        println!("sin resultados para {query:?}");
+        return Ok(());
+    }
+    for (position, hit) in hits.iter().enumerate() {
+        println!(
+            "{:>2}. {:<28} {:<14} {}",
+            position + 1,
+            hit.entry.name,
+            hit.entry.version.as_str(),
+            hit.entry.description
+        );
+    }
+    Ok(())
+}
+
+fn modes_path(opts: &Options) -> PathBuf {
+    opts.state.join("modes")
+}
+
+fn cmd_mode(args: &[String]) -> Result<(), String> {
+    let opts = Options::parse(args)?;
+    let path = modes_path(&opts);
+    let mut table = ModeTable::load(&path)?;
+    match opts.positionals.first().map(String::as_str) {
+        None | Some("list") => {
+            if table.iter().count() == 0 {
+                println!("no hay modos asignados");
+            }
+            for (package, mode) in table.iter() {
+                println!("{mode}\t{package}");
+            }
+            Ok(())
+        }
+        Some("set") => {
+            let mode = opts
+                .positionals
+                .get(1)
+                .and_then(|value| LifecycleMode::parse(value))
+                .ok_or_else(|| "modo inválido (usa onboot|ondemand|ephemeral|offline)".to_string())?;
+            let packages = &opts.positionals[2..];
+            if packages.is_empty() {
+                return Err("mode set requiere al menos un paquete".into());
+            }
+            for package in packages {
+                table.set(package, mode);
+            }
+            table.save(&path)?;
+            println!("{} paquete(s) -> {mode}", packages.len());
+            Ok(())
+        }
+        Some("remove") | Some("del") => {
+            let package = opts
+                .positionals
+                .get(1)
+                .ok_or_else(|| "mode remove requiere un paquete".to_string())?;
+            table.remove(package);
+            table.save(&path)?;
+            println!("modo eliminado: {package}");
+            Ok(())
+        }
+        Some(other) => Err(format!("mode: acción desconocida {other:?}")),
+    }
+}
+
+fn cmd_onboot(args: &[String]) -> Result<(), String> {
+    let opts = Options::parse(args)?;
+    let path = modes_path(&opts);
+    let mut table = ModeTable::load(&path)?;
+    if opts.positionals.is_empty() {
+        let packages = table.packages_with(LifecycleMode::OnBoot);
+        if packages.is_empty() {
+            println!("no hay paquetes marcados como onboot");
+        } else {
+            println!("paquetes onboot:");
+            for package in packages {
+                println!("  {package}");
+            }
+        }
+        return Ok(());
+    }
+    for package in &opts.positionals {
+        table.set(package, LifecycleMode::OnBoot);
+    }
+    table.save(&path)?;
+    println!(
+        "{} paquete(s) marcados como onboot",
+        opts.positionals.len()
+    );
+    Ok(())
+}
+
+fn cmd_offline(args: &[String]) -> Result<(), String> {
+    let mut forwarded = args.to_vec();
+    if !forwarded.iter().any(|arg| arg == "--offline") {
+        forwarded.push("--offline".to_string());
+    }
+    cmd_add(&forwarded, false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LifecycleArgs {
+    package: String,
+    image: Option<PathBuf>,
+    mount: Option<PathBuf>,
+    state: PathBuf,
+    dry_run: bool,
+    command: Vec<String>,
+}
+
+fn parse_lifecycle_args(args: &[String], default_state: &Path) -> Result<LifecycleArgs, String> {
+    let mut package: Option<String> = None;
+    let mut image = None;
+    let mut mount = None;
+    let mut state = default_state.to_path_buf();
+    let mut dry_run = false;
+    let mut command = Vec::new();
+    let mut after_separator = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if after_separator {
+            command.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_separator = true,
+            "--image" => {
+                index += 1;
+                image = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--image requiere una ruta".to_string())?,
+                ));
+            }
+            "--mount" => {
+                index += 1;
+                mount = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--mount requiere una ruta".to_string())?,
+                ));
+            }
+            "--state" => {
+                index += 1;
+                state = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--state requiere una ruta".to_string())?,
+                );
+            }
+            "--dry-run" => dry_run = true,
+            other if other.starts_with("--") => {
+                return Err(format!("opción desconocida: {other}"));
+            }
+            other => {
+                if package.is_some() {
+                    return Err(format!(
+                        "argumento inesperado {other:?} (la orden va tras '--')"
+                    ));
+                }
+                package = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    let package = package.ok_or_else(|| "falta el nombre del paquete".to_string())?;
+    if command.is_empty() {
+        command.push("/bin/sh".into());
+    }
+    Ok(LifecycleArgs {
+        package,
+        image,
+        mount,
+        state,
+        dry_run,
+        command,
+    })
+}
+
+struct SystemMountOps;
+
+impl MountOps for SystemMountOps {
+    fn mount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
+        run_argv(&plan.mount_argv())
+    }
+
+    fn unmount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
+        run_argv(&plan.umount_argv())
+    }
+
+    fn run(&mut self, plan: &EphemeralPlan) -> Result<i32, String> {
+        let argv = plan.run_argv();
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| "orden vacía".to_string())?;
+        let status = Command::new(program)
+            .args(args)
+            .status()
+            .map_err(|error| format!("{program}: {error}"))?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+fn run_argv(argv: &[String]) -> Result<(), String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| "argv vacío".to_string())?;
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|error| format!("{program}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} falló: {status}"))
+    }
+}
+
+fn describe_plan(plan: &EphemeralPlan) -> String {
+    format!(
+        "mode={} package={} image={} mount={} cmd={:?}",
+        plan.mode,
+        plan.package,
+        plan.image.display(),
+        plan.mountpoint.display(),
+        plan.command
+    )
+}
+
+fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
+    let parsed = parse_lifecycle_args(args, Path::new(DEFAULT_STATE))?;
+    let image = parsed.image.unwrap_or_else(|| {
+        Path::new(DEFAULT_CACHE)
+            .join("layers")
+            .join(format!("{}.sqfs", parsed.package))
+    });
+    let mountpoint = parsed.mount.unwrap_or_else(|| {
+        Path::new("/run/tinyapk")
+            .join(mode.as_str())
+            .join(&parsed.package)
+    });
+    let plan = EphemeralPlan {
+        package: parsed.package.clone(),
+        mode,
+        image,
+        mountpoint,
+        command: parsed.command,
+    };
+
+    if parsed.dry_run {
+        println!("{}", describe_plan(&plan));
+        println!("$ {}", plan.mount_argv().join(" "));
+        println!("$ {}", plan.run_argv().join(" "));
+        println!("$ {}", plan.umount_argv().join(" "));
+        return Ok(());
+    }
+    if !plan.image.is_file() {
+        return Err(format!(
+            "falta la imagen SquashFS {} (construye la capa con 'tiny-apk add')",
+            plan.image.display()
+        ));
+    }
+
+    let mut ops = SystemMountOps;
+    let mut session = EphemeralSession::new();
+    let outcome = session.run(&mut ops, &plan)?;
+
+    let path = parsed.state.join("modes");
+    let mut table = ModeTable::load(&path)?;
+    table.set(&plan.package, mode);
+    table.save(&path)?;
+
+    println!(
+        "{}: exit={} refs={} desmontado={}",
+        plan.package, outcome.exit_code, outcome.remaining_refs, outcome.unmounted
+    );
+    Ok(())
+}
+
+fn cmd_tui(args: &[String]) -> Result<(), String> {
+    let opts = Options::parse(args)?;
+    let indexes = load_indexes(&opts)?;
+    let entries: Vec<IndexEntry> = indexes
+        .into_iter()
+        .flat_map(|repo| repo.packages)
+        .collect();
+    let path = modes_path(&opts);
+    let mut table = ModeTable::load(&path)?;
+    println!("tiny-apk TUI — búsqueda difusa (vacío o 'q' para salir)");
+    loop {
+        print!("buscar> ");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        if io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        let query = line.trim();
+        if query.is_empty() || query == "q" {
+            break;
+        }
+        let hits = search::search(&entries, query, 10);
+        if hits.is_empty() {
+            println!("sin resultados para {query:?}");
+            continue;
+        }
+        for (position, hit) in hits.iter().enumerate() {
+            println!(
+                "{:>2}. {:<28} {:<12} {}",
+                position + 1,
+                hit.entry.name,
+                hit.entry.version.as_str(),
+                hit.entry.description
+            );
+        }
+        print!("paquete # (enter para cancelar)> ");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut selection = String::new();
+        if io::stdin()
+            .read_line(&mut selection)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        let selection = selection.trim();
+        if selection.is_empty() {
+            continue;
+        }
+        let Ok(choice) = selection.parse::<usize>() else {
+            println!("selección inválida");
+            continue;
+        };
+        if choice == 0 || choice > hits.len() {
+            println!("selección fuera de rango");
+            continue;
+        }
+        let package = &hits[choice - 1].entry.name;
+        print!("modo [onboot/ondemand/ephemeral/offline]> ");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut mode_text = String::new();
+        if io::stdin()
+            .read_line(&mut mode_text)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        match LifecycleMode::parse(mode_text.trim()) {
+            Some(mode) => {
+                table.set(package, mode);
+                table.save(&path)?;
+                println!("{package} -> {mode}");
+            }
+            None => println!("modo inválido"),
+        }
+    }
     Ok(())
 }
 
@@ -478,6 +918,7 @@ struct Options {
     root: PathBuf,
     cache: PathBuf,
     keys: PathBuf,
+    state: PathBuf,
     stage: PathBuf,
     image: PathBuf,
     name: String,
@@ -490,6 +931,7 @@ struct Options {
     verify: bool,
     allow_edge: bool,
     require_signature: bool,
+    offline: bool,
 }
 
 impl Options {
@@ -498,6 +940,7 @@ impl Options {
             root: PathBuf::from("/"),
             cache: PathBuf::from(DEFAULT_CACHE),
             keys: PathBuf::from(DEFAULT_KEYS),
+            state: PathBuf::from(DEFAULT_STATE),
             stage: PathBuf::from(DEFAULT_CACHE).join("staging"),
             image: PathBuf::from(DEFAULT_CACHE).join("layers/default.sqfs"),
             name: "default".into(),
@@ -510,6 +953,7 @@ impl Options {
             verify: false,
             allow_edge: false,
             require_signature: true,
+            offline: false,
         };
         let mut image_set = false;
         let mut iter = args.iter();
@@ -518,6 +962,7 @@ impl Options {
                 "--root" => options.root = PathBuf::from(next(&mut iter, arg)?),
                 "--cache" => options.cache = PathBuf::from(next(&mut iter, arg)?),
                 "--keys" => options.keys = PathBuf::from(next(&mut iter, arg)?),
+                "--state" => options.state = PathBuf::from(next(&mut iter, arg)?),
                 "--stage" => {
                     options.stage = PathBuf::from(next(&mut iter, arg)?);
                 }
@@ -538,6 +983,7 @@ impl Options {
                 "--verify" => options.verify = true,
                 "--allow-edge" => options.allow_edge = true,
                 "--allow-unsigned" => options.require_signature = false,
+                "--offline" => options.offline = true,
                 "-h" | "--help" => {
                     usage()?;
                     std::process::exit(0);
@@ -627,5 +1073,67 @@ mod tests {
             &stable,
             RepoPolicy::StableOnly
         ));
+    }
+
+    #[test]
+    fn offline_flag_parses_and_defaults_off() {
+        let defaults = Options::parse(&[]).unwrap();
+        assert!(!defaults.offline);
+        assert!(defaults.require_signature);
+        let offline = Options::parse(&["--offline".to_string(), "foo".to_string()]).unwrap();
+        assert!(offline.offline);
+        assert_eq!(offline.positionals, vec!["foo"]);
+        let unsigned =
+            Options::parse(&["--allow-unsigned".to_string()]).unwrap();
+        assert!(!unsigned.require_signature);
+    }
+
+    #[test]
+    fn lifecycle_args_parse_dry_run_and_command() {
+        let args: Vec<String> = [
+            "firefox",
+            "--image",
+            "/layers/firefox.sqfs",
+            "--mount",
+            "/run/m/firefox",
+            "--state",
+            "/tmp/state",
+            "--dry-run",
+            "--",
+            "/usr/bin/firefox",
+            "--safe-mode",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+        let parsed = parse_lifecycle_args(&args, Path::new("/var/lib/tinyapk")).unwrap();
+        assert_eq!(parsed.package, "firefox");
+        assert_eq!(parsed.image, Some(PathBuf::from("/layers/firefox.sqfs")));
+        assert_eq!(parsed.mount, Some(PathBuf::from("/run/m/firefox")));
+        assert_eq!(parsed.state, PathBuf::from("/tmp/state"));
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.command, vec!["/usr/bin/firefox", "--safe-mode"]);
+
+        let default_cmd = parse_lifecycle_args(
+            &["tool".to_string()],
+            Path::new("/var/lib/tinyapk"),
+        )
+        .unwrap();
+        assert_eq!(default_cmd.command, vec!["/bin/sh"]);
+        assert!(parse_lifecycle_args(&[], Path::new("/x")).is_err());
+        assert!(parse_lifecycle_args(
+            &["tool".to_string(), "extra".to_string()],
+            Path::new("/x")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mode_assignments_use_lifecycle_modes() {
+        let mut table = ModeTable::default();
+        table.set("busybox", LifecycleMode::OnBoot);
+        table.set("firefox", LifecycleMode::Ephemeral);
+        assert_eq!(table.packages_with(LifecycleMode::OnBoot), vec!["busybox"]);
+        assert_eq!(table.get("firefox"), Some(LifecycleMode::Ephemeral));
     }
 }
