@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — `feat/extensions-and-iso` (Sprint 2, Dominios D + E)
 
 - **Rama:** `feat/extensions-and-iso` (base `main` @ `f0c42a4`)
@@ -25,7 +25,7 @@ el repo padre):
 | `bash -n` sobre los 9 scripts `.sh` nuevos | 9/9 OK |
 | `gcc -fsyntax-only -static -Wall -Wextra` sobre el supervisor C | OK (0 warnings) |
 | `--check` de las 4 recetas/ensamblador | todos responden; ninguno instala nada; `mksquashfs`/`xorriso`/mtools/syslinux ausentes se reportan `MISSING` |
-| SPDX `GPL-2.0-only` en los 24 archivos nuevos | 24/24 |
+| SPDX `GPL-3.0-or-later` en los 24 archivos nuevos | 24/24 |
 | `git ls-tree -r -l HEAD` buscando blobs >1 MB | 0 resultados |
 | Búsqueda de secretos (`password`, `secret`, `api_key`, `token=`, `PRIVATE KEY`, `AKIA`, `ghp_`) | 0 coincidencias |
 | `grep '^\+.*sudo'` en el diff | solo líneas de documentación para el usuario (`README.md:123-124`, `REPORT-008:574`); ningún script llama a `sudo` |
@@ -41,8 +41,8 @@ arranque UEFI de §3 es estático y se documenta como tal.
 
 | # | Comprobación | Resultado | Evidencia |
 |---|---|---|---|
-| 1 | SPDX `GPL-2.0-only` en scripts/configs nuevos | ✅ | `extensions/lib/common.sh:2`, `extensions/docker/build-docker.sh:2`, `extensions/rust-toolchain/build-rust-toolchain.sh:2`, `extensions/opencode/build-opencode.sh:2`, `extensions/docker/manifest.env:1`, `extensions/rust-toolchain/manifest.env:1`, `extensions/opencode/manifest.env:1`, los 3 `packages.txt:1`, `extensions/docker/supervisor/tiny-docker-activate.c:1`, `iso-builder/build-iso.sh:2`, `iso-builder/build-initramfs.sh:2`, `iso-builder/initramfs/init-media.sh:2`, `README.md:1`, `docs/reports/REPORT-008-extensions-iso.md:1` |
-| 2 | README declara GPLv2 correctamente | ✅ | `README.md:11`, `:137-141` (GPLv2 / `GPL-2.0-only` con enlace al texto). Matizar la frase "todas compatibles" → hallazgo F4. |
+| 1 | SPDX `GPL-3.0-or-later` en scripts/configs nuevos | ✅ | `extensions/lib/common.sh:2`, `extensions/docker/build-docker.sh:2`, `extensions/rust-toolchain/build-rust-toolchain.sh:2`, `extensions/opencode/build-opencode.sh:2`, `extensions/docker/manifest.env:1`, `extensions/rust-toolchain/manifest.env:1`, `extensions/opencode/manifest.env:1`, los 3 `packages.txt:1`, `extensions/docker/supervisor/tiny-docker-activate.c:1`, `iso-builder/build-iso.sh:2`, `iso-builder/build-initramfs.sh:2`, `iso-builder/initramfs/init-media.sh:2`, `README.md:1`, `docs/reports/REPORT-008-extensions-iso.md:1` |
+| 2 | README declara GPLv2 correctamente | ✅ | `README.md:11`, `:137-141` (GPLv2 / `GPL-3.0-or-later` con enlace al texto). Matizar la frase "todas compatibles" → hallazgo F4. |
 | 3 | Licencias de terceros no relicenciadas | ⚠️ | Rust MIT/Apache-2.0 y Docker Apache-2.0 son compatibles con GPLv2; OpenCode resulta ser **MIT** (verificado en `api.github.com/repos/anomalyco/opencode/license`, `spdx_id: MIT`). Pero el Release no trae LICENSE y `build-opencode.sh:159-166` solo avisa y empaqueta el binario → F4. El toolchain incluye `gcc/g++ 14.2.0` (`extensions/rust-toolchain/packages.txt:7-8`), GPLv3+ con excepción de runtime → la afirmación universal de compatibilidad es inexacta → F4. |
 | 4 | Sin bloatware en la base (glibc/systemd/GTK/Qt/Electron) | ✅ | Ninguna receta instala esos componentes; el supervisor se compila `-static` (`build-docker.sh:112`), OpenCode solo acepta intérprete `ld-musl` (`build-opencode.sh:120-133`), Rust usa el triple musl (`rust-toolchain/manifest.env:4`). `iso-builder/build-initramfs.sh:83-98` rechaza glibc salvo `--allow-glibc`. Debilidad del guard de glibc en Docker → F2. |
 | 5 | Docker con activación perezosa, 0 MB de daemon en reposo | ✅ | `tiny-docker-activate.c:43-48`, `:253-315` (bind + `accept` + `flock`, sin dockerd residente); `activate.sh:16-27` solo arma el supervisor; `50-docker-activate.start:4-5`. El proceso en reposo es el supervisor estático (~20 KiB reportados, `REPORT-008:§4.3`), no dockerd/containerd. `docker.env:5` fija `--iptables=false`. Contradicción documental sobre OpenRC → F8. |

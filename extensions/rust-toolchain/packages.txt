@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # sha256                                                           file                                  repo       bytes
 2788ae90dc82999b26d121536ec2bd1c053e46b470c0202229bd4b4d2347d1b4 build-base-0.5-r3.apk main 1306
 d12005fc43aa4e818ce240dcdd5ae90a42a5a4b3ea6937800c7b0a5b877190aa binutils-2.44-r3.apk main 3213160

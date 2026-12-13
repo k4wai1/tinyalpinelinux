@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <p align="center">
   <img src="assets/logo.svg" alt="TinyAlpine" width="360">
 </p>
@@ -8,7 +8,7 @@
 **TinyAlpine** fusiona la arquitectura volátil en RAM y la persistencia
 explícita de Tiny Core Linux con el ecosistema binario de Alpine Linux
 (`musl` + `apk`), reescribiendo las herramientas base y el entorno mínimo en
-**Rust** estático, bajo licencia **GPLv2**.
+**Rust** estático, bajo licencia **GPL-3.0-or-later**.
 
 El sistema arranca desde un initramfs mínimo, activa **ZRAM con zstd** en los
 primeros milisegundos y compone la raíz con capas **SquashFS de solo lectura**
@@ -134,11 +134,11 @@ verificar el SHA-256 releído. Ver [`kernel/make-usb.sh`](kernel/make-usb.sh).
 ## Licencia
 
 TinyAlpine se distribuye bajo **GNU General Public License v2.0**
-(`GPL-2.0-only`). Todo archivo propio lleva la cabecera
-`SPDX-License-Identifier: GPL-2.0-only`. El texto de la licencia está en
+(`GPL-3.0-or-later`). Todo archivo propio lleva la cabecera
+`SPDX-License-Identifier: GPL-3.0-or-later`. El texto de la licencia está en
 <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>. Las dependencias de
 terceros conservan sus licencias originales y se agregan como componentes
-separados, no enlazados con el código GPLv2-only: Rust (MIT/Apache-2.0),
+separados, no enlazados con el código GPL-3.0-or-later-only: Rust (MIT/Apache-2.0),
 Docker (Apache-2.0), Alpine (varias licencias libres) y OpenCode (MIT). El
 toolchain empaquetado incluye `gcc`/`g++` **GPLv3+ con excepción de runtime**;
 son herramientas ejecutables independientes, por lo que su agregación no

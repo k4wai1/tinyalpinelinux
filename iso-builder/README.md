@@ -1,6 +1,6 @@
 # iso-builder/ — hybrid BIOS/UEFI ISO assembler
 
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
 `build-iso.sh` assembles the official TinyAlpine image from independently
 built pieces. It does not compile the kernel or the Rust init; it validates

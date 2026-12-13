@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # build-docker.sh - reproducible Docker SquashFS extension with lazy startup.
 #
@@ -128,7 +128,7 @@ write_metadata() {
   chmod 0755 "$STAGE/etc/local.d/50-docker-activate.start" \
     "$STAGE/usr/lib/tinyalpine/extensions/docker/activate.sh" 2>/dev/null || true
   {
-    echo "# SPDX-License-Identifier: GPL-2.0-only"
+    echo "# SPDX-License-Identifier: GPL-3.0-or-later"
     echo "TINYALPINE-EXTENSION docker"
     echo "docker_version=$DOCKER_VERSION"
     echo "containerd_version=$CONTAINERD_VERSION"

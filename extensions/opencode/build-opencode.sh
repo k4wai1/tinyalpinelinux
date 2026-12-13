@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # build-opencode.sh - reproducible OpenCode SquashFS extension.
 #
@@ -170,7 +170,7 @@ build_image() {
   local meta="$STAGE/etc/tinyalpine/extensions"
   mkdir -p "$meta"
   {
-    echo "# SPDX-License-Identifier: GPL-2.0-only"
+    echo "# SPDX-License-Identifier: GPL-3.0-or-later"
     echo "TINYALPINE-EXTENSION opencode"
     echo "version=$VERSION"
     echo "asset=$ASSET"

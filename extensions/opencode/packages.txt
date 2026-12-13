@@ -1,3 +1,3 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # sha256                                                           file                                  repo       bytes
 d35216a0a9adde79031df246759bad03f235cf201bf0aff8436b88bff59594eb ca-certificates-bundle-20261020-r0.apk main 107116

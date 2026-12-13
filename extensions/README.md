@@ -1,6 +1,6 @@
 # extensions/ — SquashFS extension recipes
 
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
 TinyAlpine follows the Tiny Core model: the base system boots from a read-only
 SquashFS tree composed by overlayfs, and optional software arrives as further
@@ -8,7 +8,7 @@ read-only `*.sqfs` layers. Extensions are never extracted into `/` (tmpfs);
 the kernel page cache backs them and ZRAM absorbs any writable copy-up.
 
 This directory contains reproducible recipes for the three Sprint 2
-extensions. Every script carries `SPDX-License-Identifier: GPL-2.0-only`, pins
+extensions. Every script carries `SPDX-License-Identifier: GPL-3.0-or-later`, pins
 versions, verifies SHA-256 for every downloaded artifact and fails closed on
 any mismatch or missing tool.
 
@@ -88,7 +88,7 @@ the last listed image on top. The writeable `upper` lives in RAM (ZRAM) unless
 
 ## Licensing
 
-Recipes and scripts are GPL-2.0-only. The packaged upstream programs keep
+Recipes and scripts are GPL-3.0-or-later. The packaged upstream programs keep
 their own licenses and remain separate, non-linked components: Rust toolchain
 (Apache-2.0/MIT), Docker (Apache-2.0) and OpenCode (MIT; its release archive
 ships no LICENSE, so the recipe only warns). The Rust extension also bundles

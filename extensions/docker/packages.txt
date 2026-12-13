@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # sha256                                                           file                                  repo       bytes
 9344994507578feed41cad00e08c8fff0f7f51e58bf231b0b1fc35ba2d57ee9c docker-engine-28.3.3-r5.apk community 25773558
 20e50c448a41db512c98332e446a00e2421b1b03e6d71c4fba10bb63e2af69f0 docker-cli-28.3.3-r5.apk community 10447741

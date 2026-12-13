@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # init-media.sh - pre-init that mounts the boot medium, then hands over to
 # the core-rs init (which sets up early ZRAM zstd and the overlay root).

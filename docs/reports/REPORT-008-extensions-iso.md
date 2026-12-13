@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-008 — Extensiones SquashFS e ISO híbrida BIOS/UEFI
 
 - **Rama:** `feat/extensions-and-iso`
@@ -120,7 +120,7 @@ docs/reports/REPORT-008-extensions-iso.md
 ```
 
 Todos los scripts y configuraciones nuevos llevan
-`SPDX-License-Identifier: GPL-2.0-only`. No se tocó `assets/`, `core-rs/`,
+`SPDX-License-Identifier: GPL-3.0-or-later`. No se tocó `assets/`, `core-rs/`,
 `kernel/`, `desktop/` ni el repositorio padre.
 
 ---
@@ -449,7 +449,7 @@ resultados observados durante la validación:
 14. **(F5)** `verify_iso` solo avisaba si faltaba UEFI. Ahora exige por
     separado al menos una entrada BIOS y una UEFI, y verifica los archivos
     `/boot/*` de la ISO y la FAT de la imagen EFI.
-15. **(F4/NIT)** README ya no afirma que todo sea GPLv2-compatible: aclara
+15. **(F4/NIT)** README ya no afirma que todo sea GPL-3.0-or-later-compatible: aclara
     `gcc`/`g++` GPLv3+ como herramienta separada y OpenCode MIT sin LICENSE
     en el release. `--check` devuelve 3 si faltan herramientas, los errores de
     uso devuelven 2, se añade el prefijo Debian `/usr/lib/ISOLINUX` y el

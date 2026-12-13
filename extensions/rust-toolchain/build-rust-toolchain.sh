@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # build-rust-toolchain.sh - reproducible Rust toolchain SquashFS extension.
 #
@@ -153,7 +153,7 @@ write_metadata() {
   local meta="$STAGE/etc/tinyalpine/extensions"
   mkdir -p "$meta"
   {
-    echo "# SPDX-License-Identifier: GPL-2.0-only"
+    echo "# SPDX-License-Identifier: GPL-3.0-or-later"
     echo "TINYALPINE-EXTENSION rust-toolchain"
     echo "version=$VERSION"
     echo "target=$TARGET"

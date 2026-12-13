@@ -1,6 +1,6 @@
 # Docker extension (lazy socket activation)
 
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
 SquashFS layer with Docker 28.3.3, containerd 2.1.5, runc 1.3.7,
 `docker-cli-buildx`, iptables libraries and a ~38 KiB static supervisor.
