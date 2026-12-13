@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Build the heavy TinyAlpine artifacts on GitHub-hosted runners so the small
+# local host (1.7 GiB RAM) only has to assemble the ISO and boot it under QEMU.
+#
+# Artifacts produced:
+#   * tinyalpine-kernel   - repackaged kernel tarball (bzImage + modules)
+#   * tinyalpine-binaries - static musl Rust binaries (core-rs + desktop)
+name: build-artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Linux kernel version to build"
+        required: false
+        default: "6.18.67"
+  push:
+    branches:
+      - feat/ci-build
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: kernel ${{ inputs.kernel_version || '6.18.67' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            kmod cpio xz-utils zstd ca-certificates
+      - name: Build kernel (TinyAlpine config fragment)
+        env:
+          TINYALPINE_SCRATCH: ${{ runner.temp }}/kbuild
+        run: |
+          ./kernel/build.sh -j "$(nproc)" --version "${{ inputs.kernel_version || '6.18.67' }}"
+          echo "--- outputs ---"
+          ls -lh "$TINYALPINE_SCRATCH/out"
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyalpine-kernel
+          path: |
+            ${{ runner.temp }}/kbuild/out/*.tar.zst
+            ${{ runner.temp }}/kbuild/out/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  rust:
+    name: rust musl binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build core-rs bins (init, tiny-*)
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl \
+            --manifest-path core-rs/Cargo.toml --bins
+      - name: Build desktop bins (tiny-launcher, tiny-panel)
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl \
+            --manifest-path desktop/Cargo.toml --bins
+      - name: Verify static ELF
+        run: |
+          for b in core-rs/target/x86_64-unknown-linux-musl/release/{init,tiny-apk,tiny-persist,tiny-net,tiny-sys} \
+                   desktop/target/x86_64-unknown-linux-musl/release/{tiny-launcher,tiny-panel}; do
+            echo "== $b"
+            file "$b"
+            readelf -d "$b" | grep -c NEEDED || true
+          done
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyalpine-binaries
+          path: |
+            core-rs/target/x86_64-unknown-linux-musl/release/init
+            core-rs/target/x86_64-unknown-linux-musl/release/tiny-apk
+            core-rs/target/x86_64-unknown-linux-musl/release/tiny-persist
+            core-rs/target/x86_64-unknown-linux-musl/release/tiny-net
+            core-rs/target/x86_64-unknown-linux-musl/release/tiny-sys
+            desktop/target/x86_64-unknown-linux-musl/release/tiny-launcher
+            desktop/target/x86_64-unknown-linux-musl/release/tiny-panel
+          if-no-files-found: error
+          retention-days: 14
