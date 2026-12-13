@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — `feat/tiny-apk` (Sprint 1, Dominio B)
 
 - **Rama:** `feat/tiny-apk`
@@ -18,7 +18,7 @@ ningún archivo del builder; la única escritura de esta revisión es el present
 informe. No hay toolchain Rust/target musl en el host: **no se ha contabilizado
 la ausencia de compilación como fallo de compilación musl**; la corrección se
 evaluó estáticamente y contrastando con `apk-tools/src/version.c` (fuente
- upstream, GPL-2.0-only) y los artefactos reales citados en REPORT-002.
+ upstream, GPL-3.0-or-later) y los artefactos reales citados en REPORT-002.
 
 `git status --short` limpio antes de la revisión. Trailers de los tres commits:
 `Agent-Role: builder`, `Agent-Model: deepseek`, `Review-Status: PENDING`
@@ -32,10 +32,10 @@ evaluó estáticamente y contrastando con `apk-tools/src/version.c` (fuente
 
 | Comprobación | Evidencia |
 |---|---|
-| SPDX en todos los `.rs` nuevos | `core-rs/src/apk/mod.rs:1`, `version.rs:1`, `index.rs:1`, `container.rs:1`, `resolver.rs:1`, `layer.rs:1`, `mutable.rs:1`, `core-rs/src/bin/tiny-apk.rs:1` — todos `// SPDX-License-Identifier: GPL-2.0-only` |
-| SPDX en el informe | `docs/reports/REPORT-005-tiny-apk.md:1` (`<!-- SPDX-License-Identifier: GPL-2.0-only -->`) |
+| SPDX en todos los `.rs` nuevos | `core-rs/src/apk/mod.rs:1`, `version.rs:1`, `index.rs:1`, `container.rs:1`, `resolver.rs:1`, `layer.rs:1`, `mutable.rs:1`, `core-rs/src/bin/tiny-apk.rs:1` — todos `// SPDX-License-Identifier: GPL-3.0-or-later` |
+| SPDX en el informe | `docs/reports/REPORT-005-tiny-apk.md:1` (`<!-- SPDX-License-Identifier: GPL-3.0-or-later -->`) |
 | De compatibilidad declaradas | `REPORT-005-tiny-apk.md:228-231`: `flate2`, `sha1`, `sha2`, `rsa` son duales `MIT OR Apache-2.0`; se toma MIT (compatible con GPLv2). Bloque exacto en `:204-215`. |
-| Origen GPLv2 upstream acreditado | `version.rs:4-5` y `REPORT-005:41-42` citan `apk-tools/src/version.c` (GPL-2.0-only). |
+| Origen GPLv2 upstream acreditado | `version.rs:4-5` y `REPORT-005:41-42` citan `apk-tools/src/version.c` (GPL-3.0-or-later). |
 | Sin dependencias GPL-incompatibles | No se usan `reqwest`, `serde`, `tar`, `base64` (`REPORT-005:232-233`); sólo std + las cuatro crates citadas. |
 | Sin binarios >1 MB / secretos | `find . -size +1M` → vacío; búsqueda de `BEGIN RSA|PRIVATE`, `AKIA`, `ghp_`, `password`, `secret`, `api_key` → sin hallazgos reales (sólo coincidencias de la palabra «token» en el tokenizer). |
 

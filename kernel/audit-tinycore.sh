@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # audit-tinycore.sh - Reproducible size/compression/module audit of Tiny Core
 # CorePure64 releases for the TinyAlpine project (Domain A / kernel).

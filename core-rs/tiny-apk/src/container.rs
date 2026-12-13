@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Contenedor `.apk` v2 y verificación.
 //!
 //! # Layout verificado (zlib-1.4-r0.apk, alpine-baselayout-3.8.0-r0.apk)

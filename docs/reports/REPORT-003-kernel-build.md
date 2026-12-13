@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-003 — Construcción reproducible del kernel TinyAlpine
 
 - **Proyecto:** TinyAlpine — Dominio A (kernel)
@@ -85,7 +85,7 @@ STATUS: NOT READY (2 issue(s) above; nothing was installed)
 | `kernel/make-usb.sh` | Grabador de ISO híbrida BIOS/UEFI a dispositivo de bloque, con comprobaciones de seguridad |
 | `docs/reports/REPORT-003-kernel-build.md` | Este informe |
 
-Todos con `SPDX-License-Identifier: GPL-2.0-only`. Los scripts no escriben nada
+Todos con `SPDX-License-Identifier: GPL-3.0-or-later`. Los scripts no escriben nada
 en el repositorio: todo va a `TINYALPINE_SCRATCH` (por defecto
 `/tmp/opencode/sprint1-kernel`). No se versionan binarios, ISOs ni kernels.
 
