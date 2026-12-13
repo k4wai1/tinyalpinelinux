@@ -27,6 +27,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 OUT_DIR="${TINYALPINE_EXT_OUT:-/tmp/opencode/sprint3-extensions-out}"
 SCRATCH="${TINYALPINE_EXT_SCRATCH:-/tmp/opencode/sprint3/glibc-loader}"
 MODE="build"
+# Optional glibc-linked probe shipped inside the image under
+# /opt/glibc/bin/tiny-glibc-probe. It is a test fixture, never on the base.
+PROBE=""
 
 usage() {
   awk 'NR == 1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "${BASH_SOURCE[0]}"
@@ -37,6 +40,7 @@ while [ $# -gt 0 ]; do
     -h|--help)        usage; exit 0 ;;
     --out)            [ $# -ge 2 ] || ta_die "--out needs a value" 2; OUT_DIR="$2"; shift ;;
     --scratch)        [ $# -ge 2 ] || ta_die "--scratch needs a value" 2; SCRATCH="$2"; shift ;;
+    --probe)          [ $# -ge 2 ] || ta_die "--probe needs a value" 2; PROBE="$2"; shift ;;
     --download-only)  MODE="download" ;;
     --check)          MODE="check" ;;
     --clean)          MODE="clean" ;;
@@ -213,6 +217,18 @@ build_image() {
   cp -a "$SCRIPT_DIR/rootfs/." "$STAGE/"
   chmod 0755 "$STAGE/usr/bin/glibc-exec"
   sh -n "$STAGE/usr/bin/glibc-exec" || ta_die "glibc-exec has a shell syntax error"
+
+  if [ -n "$PROBE" ]; then
+    [ -f "$PROBE" ] || ta_die "probe binary not found: $PROBE"
+    readelf -l "$PROBE" 2>/dev/null | grep -q 'interpreter' \
+      || ta_die "probe is not a dynamically linked glibc binary: $PROBE"
+    strings "$PROBE" | grep -qE 'GLIBC_[0-9]' \
+      || ta_die "probe has no GLIBC_* symbols: $PROBE"
+    mkdir -p "$STAGE/opt/glibc/bin"
+    cp -a "$PROBE" "$STAGE/opt/glibc/bin/tiny-glibc-probe"
+    chmod 0755 "$STAGE/opt/glibc/bin/tiny-glibc-probe"
+    ta_log "glibc probe: /opt/glibc/bin/tiny-glibc-probe"
+  fi
 
   {
     echo "# SPDX-License-Identifier: GPL-3.0-or-later"
