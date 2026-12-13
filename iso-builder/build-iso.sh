@@ -31,6 +31,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=../extensions/lib/common.sh
 . "$SCRIPT_DIR/../extensions/lib/common.sh"
+# shellcheck source=lib/contract.sh
+. "$SCRIPT_DIR/lib/contract.sh"
+# shellcheck source=lib/volume-id.sh
+. "$SCRIPT_DIR/lib/volume-id.sh"
+# shellcheck source=lib/boot-config.sh
+. "$SCRIPT_DIR/lib/boot-config.sh"
 
 KERNEL=""
 INIT_BIN=""
@@ -88,6 +94,9 @@ while [ $# -gt 0 ]; do
 done
 
 SCRATCH="$(ta_guard_scratch "$SCRATCH")"
+ta_volid_validate "$VOLID" \
+  || ta_die "invalid --volume-id '$VOLID' (1-32 printable ASCII chars, no '/', no leading '-')" 2
+VOLID_SLUG="$(ta_volid_slug "$VOLID")"
 if [ "$CLEAN" -eq 1 ]; then
   rm -rf "$SCRATCH"
   ta_log "removed $SCRATCH"
@@ -96,7 +105,7 @@ fi
 
 WORK="$SCRATCH/work"
 ISODIR="$WORK/iso"
-OUT="$OUT_DIR/tinyalpine-${VOLID,,}.iso"
+OUT="$OUT_DIR/tinyalpine-${VOLID_SLUG}.iso"
 CMDLINE=""
 
 tool_paths() {
@@ -106,18 +115,10 @@ tool_paths() {
 }
 
 require_tools() {
-  local missing=() t
-  for t in xorriso cpio zstd od sha256sum file readelf \
-           grub-mkstandalone mkfs.fat mmd mcopy mdir; do
-    ta_have "$t" || missing+=("$t")
-  done
+  ta_require xorriso cpio zstd od sha256sum file readelf \
+             grub-mkstandalone mkfs.fat mmd mcopy mdir
   if [ "$MODE" = "embedded" ] || [ -n "$ROOT_DIR" ]; then
-    ta_have mksquashfs || missing+=("mksquashfs")
-  fi
-  if [ "${#missing[@]}" -ne 0 ]; then
-    printf '[iso] missing required tools: %s\n' "${missing[*]}" >&2
-    printf '[iso] nothing was installed; use an Alpine build container\n' >&2
-    exit 3
+    ta_require mksquashfs
   fi
   tool_paths
   [ -f "$ISOHDPFX" ] || ta_die "missing syslinux isohdpfx.bin under $SYSLINUX_DIR"
@@ -235,32 +236,8 @@ write_boot_configs() {
   cp "$ISOLINUX_BIN" "$ISODIR/isolinux/isolinux.bin"
   cp "$LDLINUX_C32" "$ISODIR/isolinux/ldlinux.c32"
 
-  cat > "$ISODIR/isolinux/isolinux.cfg" <<EOF
-DEFAULT tinyalpine
-PROMPT 0
-TIMEOUT 50
-LABEL tinyalpine
-  KERNEL /boot/bzImage
-  INITRD /boot/initramfs.cpio.zst
-  APPEND $CMDLINE
-EOF
-
-  cat > "$ISODIR/boot/grub/grub.cfg" <<EOF
-set timeout=5
-set default=0
-menuentry "TinyAlpine" {
-  # grub-mkstandalone hardcodes prefix=(memdisk)/boot/grub, so root must be
-  # located explicitly before using paths that live on the ISO9660 medium.
-  set tiny_root=
-  search --no-floppy --set=tiny_root --file /boot/bzImage
-  if [ -z "\$tiny_root" ]; then
-    search --no-floppy --set=tiny_root --label "$VOLID"
-  fi
-  set root=\$tiny_root
-  linux /boot/bzImage $CMDLINE
-  initrd /boot/initramfs.cpio.zst
-}
-EOF
+  ta_write_isolinux_cfg "$ISODIR/isolinux/isolinux.cfg" "$CMDLINE"
+  ta_write_grub_cfg "$ISODIR/boot/grub/grub.cfg" "$VOLID" "$CMDLINE"
   [ -f "$ISODIR/boot/grub/grub.cfg" ] || ta_die "failed to write grub.cfg"
 }
 
