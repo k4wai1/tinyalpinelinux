@@ -25,8 +25,10 @@
 pub mod container;
 pub mod index;
 pub mod layer;
+pub mod modes;
 pub mod mutable;
 pub mod resolver;
+pub mod search;
 pub mod version;
 
 pub use container::{
@@ -37,8 +39,12 @@ pub use index::{
     Provides,
 };
 pub use layer::{LayerSpec, MountPolicy, OverlayPlan, UpperSpec};
+pub use modes::{
+    EphemeralPlan, EphemeralSession, LifecycleMode, ModeTable, MountOps, MountRefs, SessionOutcome,
+};
 pub use mutable::{classify, policy_for, PathClass};
 pub use resolver::{
     RepoIndex, RepoPolicy, ResolveError, ResolveRequest, ResolveResult, ResolvedPackage, Resolver,
 };
+pub use search::{fuzzy_score, search, SearchHit};
 pub use version::{compare, fuzzy_matches, AlpineVersion};
