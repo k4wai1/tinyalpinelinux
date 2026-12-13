@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "tiny-apk"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "TinyAlpine package bridge: Alpine .apk/APKINDEX -> SquashFS + OverlayFS"
+publish = false
+
+# NOTA: el host de auditoría NO tiene toolchain Rust ni target musl.
+# Este manifiesto documenta la intención; no se ha ejecutado `cargo build`.
+#
+# Build previsto (host con toolchain):
+#   rustup target add x86_64-unknown-linux-musl   # (NO ejecutado en auditoría)
+#   RUSTFLAGS="-C target-feature=+crt-static -C opt-level=z -C lto=yes -C strip=symbols" \
+#       cargo build --release --target x86_64-unknown-linux-musl
+#
+# Dependencias previstas (aún sin fijar; evitar runtime pesado, GPLv2-compatible):
+#   flate2  - descompresión gzip (streaming)
+#   tar     - lectura de miembros tar
+#   sha1/sha2, rsa, base64 - verificación de firmas/checksums
+#   rusqlite o almacenamiento propio - BD local de paquetes instalados
+# La capa SquashFS se genera en el host de build con `mksquashfs -comp zstd`.
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
