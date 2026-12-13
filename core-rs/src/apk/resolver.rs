@@ -146,18 +146,24 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// All candidate packages that name or provide `dep`.
+    /// All candidate packages that name or provide `dep` or any OR alternative.
     pub fn candidates(&self, dep: &Dependency) -> Vec<Candidate> {
         let mut out = Vec::new();
-        if let DepName::Package(name) = &dep.name {
-            if let Some(list) = self.by_name.get(name) {
-                out.extend_from_slice(list);
+        for dependency in dep.alternatives() {
+            if let DepName::Package(name) = &dependency.name {
+                if let Some(list) = self.by_name.get(name) {
+                    for candidate in list {
+                        if !out.contains(candidate) {
+                            out.push(*candidate);
+                        }
+                    }
+                }
             }
-        }
-        if let Some(list) = self.by_provide.get(&dep.name) {
-            for candidate in list {
-                if !out.contains(candidate) {
-                    out.push(*candidate);
+            if let Some(list) = self.by_provide.get(&dependency.name) {
+                for candidate in list {
+                    if !out.contains(candidate) {
+                        out.push(*candidate);
+                    }
                 }
             }
         }
@@ -192,7 +198,9 @@ impl<'a> Resolver<'a> {
                     name: DepName::Package(pkg.name.clone()),
                     op: Some(DepOp::Eq),
                     version: Some(pkg.version.clone()),
+                    checksum: None,
                     conflict: false,
+                    or: Vec::new(),
                 });
             }
         }
@@ -298,12 +306,12 @@ impl<'a> Resolver<'a> {
             let mut next_queue = Vec::with_capacity(rest.len() + dependencies.len());
             next_queue.extend_from_slice(rest);
             next_queue.extend(dependencies);
-            if self
-                .solve(policy, &mut alternative, &next_queue, steps)
-                .is_ok()
-            {
-                *selection = alternative;
-                return Ok(());
+            match self.solve(policy, &mut alternative, &next_queue, steps) {
+                Ok(()) => {
+                    *selection = alternative;
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
             }
         }
 
@@ -498,7 +506,20 @@ pub fn satisfies(dep: &Dependency, pkg: &IndexEntry) -> bool {
 }
 
 /// Positive match ignoring the conflict flag (used for conflict evaluation).
+///
+/// An OR group matches when any alternative matches; a `><` identity
+/// constraint matches only the package whose `C:` checksum is equal.
 pub fn matches_any(dep: &Dependency, pkg: &IndexEntry) -> bool {
+    dep.alternatives()
+        .any(|dependency| matches_single(dependency, pkg))
+}
+
+fn matches_single(dep: &Dependency, pkg: &IndexEntry) -> bool {
+    if dep.op == Some(DepOp::Checksum) {
+        let encoded = pkg.checksum.encode();
+        return dep.name == DepName::Package(pkg.name.clone())
+            && dep.checksum.as_deref() == Some(encoded.as_str());
+    }
     if dep.name == DepName::Package(pkg.name.clone()) {
         return dep.version_satisfied(&pkg.version);
     }
@@ -510,7 +531,7 @@ fn provide_matches(dep: &Dependency, provide: &Provides) -> bool {
         return false;
     }
     match &dep.version {
-        None => true,
+        None => dep.op != Some(DepOp::Checksum),
         Some(_) => match &provide.version {
             Some(version) => dep.version_satisfied(version),
             None => false,
@@ -530,6 +551,11 @@ fn condition_holds(dep: &Dependency, result: &ResolveResult) -> bool {
             .iter()
             .any(|package| satisfies(dep, &package.entry))
     }
+}
+
+#[cfg(test)]
+pub fn repo_allowed_for_test(tag: &str, policy: RepoPolicy) -> bool {
+    repo_allowed(tag, policy)
 }
 
 fn repo_allowed(tag: &str, policy: RepoPolicy) -> bool {

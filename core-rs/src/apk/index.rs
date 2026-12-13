@@ -212,6 +212,8 @@ pub enum DepOp {
     Le,
     /// `~` (prefix / "compatible with")
     Fuzzy,
+    /// `><` identity/checksum constraint (`name><Q1...`).
+    Checksum,
 }
 
 impl DepOp {
@@ -223,6 +225,7 @@ impl DepOp {
             ">=" | "=>" => Some(DepOp::Ge),
             "<=" | "=<" => Some(DepOp::Le),
             "~" => Some(DepOp::Fuzzy),
+            "><" => Some(DepOp::Checksum),
             _ => None,
         }
     }
@@ -237,6 +240,9 @@ impl DepOp {
             DepOp::Lt => have.cmp_version(want) == Ordering::Less,
             DepOp::Le => have.cmp_version(want) != Ordering::Greater,
             DepOp::Fuzzy => crate::apk::version::fuzzy_matches(have.as_str(), want.as_str()),
+            // A checksum constraint can only be evaluated against a package's
+            // identity hash, not against an Alpine version.
+            DepOp::Checksum => false,
         }
     }
 }
@@ -250,12 +256,17 @@ impl core::fmt::Display for DepOp {
             DepOp::Lt => "<",
             DepOp::Le => "<=",
             DepOp::Fuzzy => "~",
+            DepOp::Checksum => "><",
         };
         f.write_str(s)
     }
 }
 
 /// A single dependency (`pkg`, `pkg>=1.2`, `so:libz.so.1`, `!pkg`).
+///
+/// `a,b` is an OR group: any alternative satisfies the dependency. `name><Q1…`
+/// is an apk identity/checksum constraint. Both are preserved instead of being
+/// silently mis-parsed as one bogus package name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
     /// Name (with namespace).
@@ -264,13 +275,38 @@ pub struct Dependency {
     pub op: Option<DepOp>,
     /// Required version, if any.
     pub version: Option<AlpineVersion>,
+    /// Identity hash for a `><` constraint, if any.
+    pub checksum: Option<String>,
     /// `!name` → the named package must **not** be installed.
     pub conflict: bool,
+    /// OR alternatives (`a,b` → primary `a`, alternatives `[b]`).
+    pub or: Vec<Dependency>,
 }
 
 impl Dependency {
-    /// Parse a dependency token.
+    /// Parse a dependency token, including OR groups separated by `,`.
     pub fn parse(token: &str) -> Option<Self> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let mut parts = token.split(',');
+        let first = parts.next()?;
+        let mut dependency = Self::parse_single(first)?;
+        for alternative in parts {
+            let alternative = alternative.trim();
+            if alternative.is_empty() {
+                return None;
+            }
+            let mut alt = Self::parse_single(alternative)?;
+            alt.conflict = dependency.conflict;
+            alt.or.clear();
+            dependency.or.push(alt);
+        }
+        Some(dependency)
+    }
+
+    fn parse_single(token: &str) -> Option<Self> {
         let token = token.trim();
         if token.is_empty() {
             return None;
@@ -288,29 +324,51 @@ impl Dependency {
                 .find(|c: char| !matches!(c, '=' | '<' | '>' | '~'))
                 .unwrap_or(rest.len() - open);
             let ops = &rest[open..open + ops_len];
-            let version = &rest[open + ops_len..];
-            if name.is_empty() || version.is_empty() {
+            let value = &rest[open + ops_len..];
+            if name.is_empty() || value.is_empty() {
                 return None;
             }
             let op = DepOp::parse(ops)?;
+            if op == DepOp::Checksum {
+                return Some(Self {
+                    name: DepName::parse(name),
+                    op: Some(op),
+                    version: None,
+                    checksum: Some(value.to_string()),
+                    conflict,
+                    or: Vec::new(),
+                });
+            }
             Some(Self {
                 name: DepName::parse(name),
                 op: Some(op),
-                version: Some(AlpineVersion::parse(version)),
+                version: Some(AlpineVersion::parse(value)),
+                checksum: None,
                 conflict,
+                or: Vec::new(),
             })
         } else {
             Some(Self {
                 name: DepName::parse(rest),
                 op: None,
                 version: None,
+                checksum: None,
                 conflict,
+                or: Vec::new(),
             })
         }
     }
 
+    /// Primary dependency plus any OR alternatives.
+    pub fn alternatives(&self) -> impl Iterator<Item = &Dependency> {
+        core::iter::once(self).chain(self.or.iter())
+    }
+
     /// True if `version` satisfies this dependency (regardless of namespace).
     pub fn version_satisfied(&self, version: &AlpineVersion) -> bool {
+        if self.op == Some(DepOp::Checksum) {
+            return false;
+        }
         match (&self.op, &self.version) {
             (Some(op), Some(want)) => op.matches(version, want),
             _ => true,
@@ -718,11 +776,36 @@ p:so:libz.so.1=1.4";
     }
 
     #[test]
+    fn dependency_or_groups_are_parsed() {
+        let dep = Dependency::parse("busybox,cmd:sh>=1.0").unwrap();
+        assert_eq!(dep.name, DepName::Package("busybox".into()));
+        assert_eq!(dep.or.len(), 1);
+        assert_eq!(dep.or[0].name, DepName::Command("sh".into()));
+        assert_eq!(dep.alternatives().count(), 2);
+        assert!(Dependency::parse("a,,b").is_none());
+    }
+
+    #[test]
+    fn dependency_checksum_operator_is_parsed() {
+        let dep = Dependency::parse("busybox><Q1qDG2JUDatFRrLWszVx3sU+o38Qo=").unwrap();
+        assert_eq!(dep.op, Some(DepOp::Checksum));
+        assert_eq!(
+            dep.checksum.as_deref(),
+            Some("Q1qDG2JUDatFRrLWszVx3sU+o38Qo=")
+        );
+        assert!(dep.version.is_none());
+        assert!(!dep.version_satisfied(&AlpineVersion::parse("1.0")));
+    }
+
+    #[test]
     fn install_if_all_tokens_are_conditions() {
         let rule = InstallIf::parse("docs abuild=3.18.0-r0").unwrap();
         assert_eq!(rule.conditions.len(), 2);
         assert_eq!(rule.conditions[0].name, DepName::Package("docs".into()));
-        assert!(rule.is_satisfied_by(|dep| dep.name == DepName::Package("docs".into())));
+        // Conjunction: `abuild=3.18.0-r0` is still pending, so matching only
+        // `docs` is not enough.
+        assert!(!rule.is_satisfied_by(|dep| dep.name == DepName::Package("docs".into())));
+        assert!(rule.is_satisfied_by(|_| true));
         assert!(!rule.is_satisfied_by(|_| false));
     }
 

@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# OpenRC local.d hook: arms the lazy Docker socket at boot, starts nothing.
+[ -x /usr/lib/tinyalpine/extensions/docker/activate.sh ] && \
+    /usr/lib/tinyalpine/extensions/docker/activate.sh
+exit 0

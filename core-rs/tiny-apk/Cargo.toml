@@ -15,7 +15,7 @@ publish = false
 #   RUSTFLAGS="-C target-feature=+crt-static -C opt-level=z -C lto=yes -C strip=symbols" \
 #       cargo build --release --target x86_64-unknown-linux-musl
 #
-# Dependencias previstas (aún sin fijar; evitar runtime pesado, GPLv2-compatible):
+# Dependencias previstas (aún sin fijar; evitar runtime pesado, compatible con GPL-3.0-or-later):
 #   flate2  - descompresión gzip (streaming)
 #   tar     - lectura de miembros tar
 #   sha1/sha2, rsa, base64 - verificación de firmas/checksums

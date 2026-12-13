@@ -20,7 +20,7 @@ Para evitar conflictos de fusión (*merge conflicts*) durante el trabajo paralel
 ```text
 tinyalpine/
 ├── AGENTS.md                 # Reglas globales (solo editable por Orquestador en main)
-├── LICENSE                   # GNU General Public License v2.0
+├── LICENSE                   # GNU General Public License v3.0 or later
 ├── assets/                   # Identidad visual (logo.svg, iconos Wayland)
 ├── scripts/                  # Automatización de worktrees, CI local y QEMU test runner
 ├── kernel/                   # [Dominio A] Configs mínimos, parches, build.sh y grabador USB

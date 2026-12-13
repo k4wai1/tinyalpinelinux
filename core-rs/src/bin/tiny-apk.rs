@@ -98,6 +98,7 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
         let dest = dir.join("APKINDEX.tar.gz");
         download(&url, &dest)?;
         let status = verify_index_signature(&dest, &opts.keys).map_err(|e| e.to_string())?;
+        enforce_signature(&status, opts.require_signature, &format!("índice {tag}"))?;
         let (text, description) = read_index_text(&dest).map_err(|e| e.to_string())?;
         let entries = parse_apkindex(&text);
         println!(
@@ -121,6 +122,7 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
     if opts.verify {
         let status = verify_index_signature(&path, &opts.keys).map_err(|e| e.to_string())?;
         println!("firma: {}", describe_signature(&status));
+        enforce_signature(&status, opts.require_signature, "APKINDEX")?;
     }
     let (text, description) = read_index_text(&path).map_err(|e| e.to_string())?;
     if let Some(description) = description {
@@ -167,6 +169,13 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
                 index_path.display()
             ));
         }
+        let status =
+            verify_index_signature(&index_path, &opts.keys).map_err(|e| e.to_string())?;
+        enforce_signature(
+            &status,
+            opts.require_signature,
+            &format!("índice cacheado {tag}"),
+        )?;
         let (text, _) = read_index_text(&index_path).map_err(|e| e.to_string())?;
         repo_indexes.push(RepoIndex {
             tag,
@@ -365,13 +374,66 @@ fn describe_signature(status: &SignatureStatus) -> String {
     }
 }
 
+/// Fail closed: a `Missing`/`KeyMissing` signature is a hard error unless the
+/// caller explicitly opted into `--allow-unsigned`.
+fn enforce_signature(
+    status: &SignatureStatus,
+    require_signature: bool,
+    what: &str,
+) -> Result<(), String> {
+    if status.is_verified() || !require_signature {
+        return Ok(());
+    }
+    Err(format!(
+        "{what}: firma no verificada ({}); usa --allow-unsigned para aceptar índices no firmados",
+        describe_signature(status)
+    ))
+}
+
+/// True when a URL path segment denotes a release series or a moving branch.
+fn is_series(segment: &str) -> bool {
+    if segment.eq_ignore_ascii_case("edge") || segment.eq_ignore_ascii_case("testing") {
+        return true;
+    }
+    let Some(rest) = segment.strip_prefix('v') else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+        && rest.chars().any(|c| c.is_ascii_digit())
+}
+
 fn repo_tag(repo: &str, index: usize) -> String {
     let trimmed = repo.trim_end_matches('/');
-    let last = trimmed.rsplit('/').next().unwrap_or("repo");
-    let tag = last.trim_end_matches(".git");
-    let tag = if tag.is_empty() { "repo" } else { tag };
+    let mut segments = trimmed.rsplit('/').filter(|s| !s.is_empty());
+    let last = segments.next().unwrap_or("repo");
+    // For an `.../v3.25/main` or `.../edge/main` URL, the stability policy must
+    // see the series too: `edge/main` must not be tagged as plain `main`.
+    let series = segments.next().filter(|segment| is_series(segment));
+    let mut tag = match series {
+        Some(series) => format!("{series}-{last}"),
+        None => last.to_string(),
+    };
+    if tag.ends_with(".git") {
+        tag.truncate(tag.len() - 4);
+    }
+    if tag.is_empty() {
+        tag = "repo".to_string();
+    }
+    let tag: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if index == 0 {
-        tag.to_string()
+        tag
     } else {
         format!("{tag}-{index}")
     }
@@ -526,4 +588,44 @@ fn read_repositories(root: &Path) -> Vec<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_tag_keeps_release_series() {
+        assert_eq!(
+            repo_tag("https://dl-cdn.alpinelinux.org/alpine/v3.25/main", 0),
+            "v3.25-main"
+        );
+        assert_eq!(
+            repo_tag("https://dl-cdn.alpinelinux.org/alpine/edge/main", 0),
+            "edge-main"
+        );
+        assert_eq!(
+            repo_tag("https://dl-cdn.alpinelinux.org/alpine/edge/testing", 0),
+            "edge-testing"
+        );
+        assert_eq!(
+            repo_tag("https://dl-cdn.alpinelinux.org/alpine/main", 0),
+            "main"
+        );
+    }
+
+    #[test]
+    fn stable_policy_rejects_edge_series_tag() {
+        use apk::resolver::RepoPolicy;
+        let edge = repo_tag("https://example.invalid/alpine/edge/main", 0);
+        assert!(!apk::resolver::repo_allowed_for_test(
+            &edge,
+            RepoPolicy::StableOnly
+        ));
+        let stable = repo_tag("https://example.invalid/alpine/v3.25/main", 0);
+        assert!(apk::resolver::repo_allowed_for_test(
+            &stable,
+            RepoPolicy::StableOnly
+        ));
+    }
 }
