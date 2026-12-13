@@ -83,6 +83,7 @@ struct Summary {
     bytes: u64,
 }
 
+#[cfg(test)]
 fn fnv1a64(data: &[u8]) -> u64 {
     fnv_update(FNV_OFFSET, data)
 }
