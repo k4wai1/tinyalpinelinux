@@ -89,10 +89,14 @@ Outputs in `--out`:
 5. Initramfs is zstd (`28 B5 2F FD`) and contains `init`, `bin/busybox` and
    the expected `/ext` images.
 6. GRUB EFI output is an `MZ` executable; the FAT image contains
-   `EFI/BOOT/BOOTX64.EFI`.
+   `EFI/BOOT/BOOTX64.EFI`. The generated `grub.cfg` is checked (and
+   `grub-script-check`-compatible) to contain
+   `search --no-floppy --set=tiny_root --file /boot/bzImage`, because
+   `grub-mkstandalone` hardcodes `prefix=(memdisk)/boot/grub`.
 7. Final ISO has the ISO9660 signature at `0x8001`, the hybrid MBR `55AA`
-   signature, and **two** El Torito entries (BIOS + UEFI). Any missing check
-   aborts the build.
+   signature, the required `/boot/*` files, and **one** El Torito BIOS entry
+   plus **one** UEFI entry (checked separately). `grub.cfg` and `efi.img` are
+   extracted from the ISO and re-validated. Any missing check aborts the build.
 
 ## Layout on the medium
 
@@ -124,7 +128,11 @@ Use `kernel/make-usb.sh` (12 fail-closed checks, typed confirmation, optional
 - The ISO itself is not tested under QEMU/firmware here: `qemu-system-x86_64`
   is absent and nothing is installed on the host. The assembly was validated
   with the real toolchain inside a transient `alpine:3.22` container using
-  synthetic inputs (see REPORT-008).
+  synthetic inputs (see REPORT-008 §6.3, which includes the exact QEMU/OVMF
+  command for CI).
+- `--scratch`/`--clean` only accept absolute subdirectories of `/tmp`,
+  `/var/tmp`, `$TMPDIR` or `$HOME`. `/`, `/etc`, exact `/tmp`, symlinks and
+  relative paths abort with rc=2 before any `rm -rf`.
 - If `--busybox` or `--init` are dynamically linked against musl, run the
   builder on a musl host/container (the recommended `alpine:3.22` image) so
   `ldd` can resolve and copy the loader. A static busybox works anywhere.

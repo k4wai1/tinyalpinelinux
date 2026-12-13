@@ -3,7 +3,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 
 SquashFS layer with Docker 28.3.3, containerd 2.1.5, runc 1.3.7,
-`docker-cli-buildx`, iptables libraries and a ~20 KiB static supervisor.
+`docker-cli-buildx`, iptables libraries and a ~38 KiB static supervisor.
 
 ## Zero-idle model
 

@@ -53,8 +53,12 @@ build-*.sh --clean          # remove its scratch directory
 
 Scratch defaults to `/tmp/opencode/sprint2-iso/<extension>`; outputs default
 to `/tmp/opencode/sprint2-iso/extensions-out`. Override with
-`TINYALPINE_EXT_SCRATCH` and `TINYALPINE_EXT_OUT`. Nothing is written into the
-repository, and no `.apk`, binary or image is committed.
+`TINYALPINE_EXT_SCRATCH` and `TINYALPINE_EXT_OUT`. For safety, `--scratch`
+must be an absolute subdirectory of `/tmp`, `/var/tmp`, `$TMPDIR` or `$HOME`;
+`/`, `/etc`, exact `/tmp`, symlinks and relative paths abort with rc=2 before
+any `rm -rf`. `--check` returns 3 when required tools are missing and 1 when
+the pinned manifest is invalid. Nothing is written into the repository, and
+no `.apk`, binary or image is committed.
 
 ## Using an extension
 
@@ -85,6 +89,10 @@ the last listed image on top. The writeable `upper` lives in RAM (ZRAM) unless
 ## Licensing
 
 Recipes and scripts are GPL-2.0-only. The packaged upstream programs keep
-their own licenses (Rust toolchain: Apache-2.0/MIT; Docker: Apache-2.0;
-OpenCode: see the upstream release archive). No glibc, systemd, GTK, Qt or
-Electron component is added to the base system by these recipes.
+their own licenses and remain separate, non-linked components: Rust toolchain
+(Apache-2.0/MIT), Docker (Apache-2.0) and OpenCode (MIT; its release archive
+ships no LICENSE, so the recipe only warns). The Rust extension also bundles
+`gcc`/`g++` (GPLv3+ with a runtime exception) as an independent build tool,
+which is permitted aggregation and does not relicense TinyAlpine. No glibc,
+systemd, GTK, Qt or Electron component is added to the base system by these
+recipes.

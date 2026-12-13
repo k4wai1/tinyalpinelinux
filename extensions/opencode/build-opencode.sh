@@ -31,15 +31,17 @@ usage() {
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)        usage; exit 0 ;;
-    --out)            [ $# -ge 2 ] || ta_die "--out needs a value"; OUT_DIR="$2"; shift ;;
-    --scratch)        [ $# -ge 2 ] || ta_die "--scratch needs a value"; SCRATCH="$2"; shift ;;
+    --out)            [ $# -ge 2 ] || ta_die "--out needs a value" 2; OUT_DIR="$2"; shift ;;
+    --scratch)        [ $# -ge 2 ] || ta_die "--scratch needs a value" 2; SCRATCH="$2"; shift ;;
     --download-only)  MODE="download" ;;
     --check)          MODE="check" ;;
     --clean)          MODE="clean" ;;
-    *) ta_die "unknown argument: $1 (try --help)" ;;
+    *) ta_die "unknown argument: $1 (try --help)" 2 ;;
   esac
   shift
 done
+
+SCRATCH="$(ta_guard_scratch "$SCRATCH")"
 
 # shellcheck source=manifest.env
 . "$SCRIPT_DIR/manifest.env"
@@ -85,10 +87,10 @@ check_mode() {
   if validate_manifest; then echo "MANIFEST: OK"; else echo "MANIFEST: INVALID"; return 1; fi
   if [ "$missing" -eq 0 ]; then
     echo "STATUS: READY (nothing was downloaded or installed)"
-  else
-    echo "STATUS: NOT READY ($missing missing tool(s); nothing was installed)"
+    return 0
   fi
-  return 0
+  echo "STATUS: NOT READY ($missing missing tool(s); nothing was installed)"
+  return 3
 }
 
 parse_packages() {
@@ -129,12 +131,7 @@ install_binary() {
         ;;
     esac
   else
-    ta_log "opencode binary is statically linked"
-  fi
-  if [ -z "$interp" ]; then
-    if strings "$dst" 2>/dev/null | grep -F 'GNU C Library' >/dev/null; then
-      ta_die "opencode binary references glibc"
-    fi
+    ta_reject_glibc "$dst" "opencode binary"
   fi
   ta_log "opencode binary: $(stat -c '%s' "$dst") bytes"
 }

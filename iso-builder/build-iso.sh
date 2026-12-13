@@ -43,14 +43,20 @@ SCRATCH="${TINYALPINE_ISO_SCRATCH:-/tmp/opencode/sprint2-iso/iso}"
 MODE="embedded"
 KEEP=0
 CHECK=0
+CLEAN=0
 ALLOW_LARGE=0
 ALLOW_UNKNOWN_ISO=0
 MAX_EMBED_BYTES=134217728
 VOLID="TINYALPINE"
 EXTS=()
 
+SYSLINUX_DIR="${SYSLINUX_DIR:-}"
+if [ -z "$SYSLINUX_DIR" ]; then
+  for d in /usr/share/syslinux /usr/lib/syslinux /usr/lib/ISOLINUX /usr/share/ISOLINUX; do
+    if [ -d "$d" ]; then SYSLINUX_DIR="$d"; break; fi
+  done
+fi
 SYSLINUX_DIR="${SYSLINUX_DIR:-/usr/share/syslinux}"
-[ -d "$SYSLINUX_DIR" ] || SYSLINUX_DIR="/usr/lib/syslinux"
 
 usage() {
   awk 'NR == 1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "${BASH_SOURCE[0]}"
@@ -75,11 +81,18 @@ while [ $# -gt 0 ]; do
     --max-embed-bytes)     [ $# -ge 2 ] || ta_die "--max-embed-bytes needs a value" 2; MAX_EMBED_BYTES="$2"; shift ;;
     --volume-id)      [ $# -ge 2 ] || ta_die "--volume-id needs a value" 2; VOLID="$2"; shift ;;
     --keep)           KEEP=1 ;;
-    --clean)          rm -rf "$SCRATCH"; ta_log "removed $SCRATCH"; exit 0 ;;
+    --clean)          CLEAN=1 ;;
     *) ta_die "unknown argument: $1 (try --help)" 2 ;;
   esac
   shift
 done
+
+SCRATCH="$(ta_guard_scratch "$SCRATCH")"
+if [ "$CLEAN" -eq 1 ]; then
+  rm -rf "$SCRATCH"
+  ta_log "removed $SCRATCH"
+  exit 0
+fi
 
 WORK="$SCRATCH/work"
 ISODIR="$WORK/iso"
@@ -236,10 +249,19 @@ EOF
 set timeout=5
 set default=0
 menuentry "TinyAlpine" {
+  # grub-mkstandalone hardcodes prefix=(memdisk)/boot/grub, so root must be
+  # located explicitly before using paths that live on the ISO9660 medium.
+  set tiny_root=
+  search --no-floppy --set=tiny_root --file /boot/bzImage
+  if [ -z "\$tiny_root" ]; then
+    search --no-floppy --set=tiny_root --label "$VOLID"
+  fi
+  set root=\$tiny_root
   linux /boot/bzImage $CMDLINE
   initrd /boot/initramfs.cpio.zst
 }
 EOF
+  [ -f "$ISODIR/boot/grub/grub.cfg" ] || ta_die "failed to write grub.cfg"
 }
 
 build_efi_image() {
@@ -247,7 +269,8 @@ build_efi_image() {
   local efi_img="$ISODIR/boot/efi.img"
   local grub_cfg="$ISODIR/boot/grub/grub.cfg"
   local modules="normal linux echo test search search_label search_fs_file \
-part_gpt part_msdos iso9660 configfile all_video"
+part_gpt part_msdos iso9660 fat configfile all_video"
+  ta_check_grub_cfg "$grub_cfg"
   ta_log "building GRUB EFI standalone"
   grub-mkstandalone --format=x86_64-efi --output="$efi" \
     --modules="$modules" --locales="" --themes="" --fonts="" \
@@ -310,21 +333,31 @@ build_hybrid_iso() {
 }
 
 verify_iso() {
-  local sig mbr torito count
+  local sig mbr torito f
   [ -s "$OUT" ] || ta_die "ISO was not produced: $OUT"
   sig="$(od -An -c -j 32769 -N5 "$OUT" | tr -d ' \n')"
   [ "$sig" = "CD001" ] || ta_die "ISO9660 signature missing at 0x8001"
   mbr="$(od -An -tx1 -j 510 -N2 "$OUT" | tr -d ' \n')"
   [ "$mbr" = "55aa" ] || ta_die "hybrid MBR boot signature missing"
+  for f in /boot/bzImage /boot/initramfs.cpio.zst /boot/grub/grub.cfg \
+           /boot/efi.img; do
+    if ! xorriso -indev "$OUT" -find "$f" -exec echo 2>/dev/null \
+         | grep -F "$f" >/dev/null; then
+      ta_die "ISO is missing required file: $f"
+    fi
+  done
+  rm -f "$WORK/verify-grub.cfg" "$WORK/verify-efi.img"
+  xorriso -osirrox on -indev "$OUT" -extract /boot/grub/grub.cfg \
+    "$WORK/verify-grub.cfg" >/dev/null 2>&1 \
+    || ta_die "cannot extract grub.cfg from the ISO"
+  ta_check_grub_cfg "$WORK/verify-grub.cfg"
+  xorriso -osirrox on -indev "$OUT" -extract /boot/efi.img \
+    "$WORK/verify-efi.img" >/dev/null 2>&1 \
+    || ta_die "cannot extract efi.img from the ISO"
+  mdir -i "$WORK/verify-efi.img" ::/EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1 \
+    || ta_die "efi.img does not contain EFI/BOOT/BOOTX64.EFI"
   torito="$(xorriso -indev "$OUT" -report_el_torito plain 2>/dev/null || true)"
-  count="$(printf '%s\n' "$torito" | grep -c '^El Torito boot img' || true)"
-  [ "${count:-0}" -ge 2 ] \
-    || ta_die "expected two El Torito entries (BIOS+UEFI), found ${count:-0}"
-  if printf '%s\n' "$torito" | grep 'UEFI' >/dev/null; then
-    ta_log "El Torito: BIOS + UEFI entries present"
-  else
-    ta_log "El Torito: $count boot entries (UEFI platform tag not printed)"
-  fi
+  ta_check_torito "$torito"
   ( cd "$OUT_DIR" && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256" )
 }
 
@@ -349,7 +382,11 @@ write_manifest() {
       echo "extension    $(basename "$ext") $(ta_sha256 "$ext") $(ta_sqfs_bytes "$ext")"
     done
     echo "xorriso      $(xorriso -version 2>&1 | awk 'NR == 1 {print}')"
-    echo "mksquashfs   $(mksquashfs -version 2>/dev/null | awk 'NR == 1 {print}')"
+    if ta_have mksquashfs; then
+      echo "mksquashfs   $(mksquashfs -version 2>/dev/null | awk 'NR == 1 {print}')"
+    else
+      echo "mksquashfs   unavailable (not needed when --root is prebuilt)"
+    fi
     echo "grub         $(grub-mkstandalone --version 2>/dev/null | head -1)"
   } > "$manifest"
   ta_log "manifest: $manifest"
@@ -403,6 +440,7 @@ check_mode() {
   if [ -n "$KERNEL" ]; then check_kernel; fi
   if [ -n "$INIT_BIN" ]; then check_init; fi
   if [ -n "$BUSYBOX" ]; then check_busybox; fi
+  [ "$missing_count" -eq 0 ] || return 3
   return 0
 }
 

@@ -18,7 +18,7 @@ export SOURCE_DATE_EPOCH
 
 ta_log()  { printf '[ext] %s\n' "$*"; }
 ta_warn() { printf '[ext] WARN: %s\n' "$*" >&2; }
-ta_die()  { printf '[ext] ERROR: %s\n' "$*" >&2; exit 1; }
+ta_die()  { printf '[ext] ERROR: %s\n' "$1" >&2; exit "${2:-1}"; }
 
 ta_require() {
   local missing=() t
@@ -31,6 +31,101 @@ ta_require() {
 }
 
 ta_have() { command -v "$1" >/dev/null 2>&1; }
+
+# ta_guard_scratch PATH
+# Print the canonical form of PATH, or abort if it is unsafe to `rm -rf`.
+# The path must be absolute and resolve to a strict subdirectory of /tmp,
+# /var/tmp, $TMPDIR or $HOME. This stops `--clean --scratch /` and similar
+# mistakes from deleting system directories.
+ta_guard_scratch() {
+  local p="$1" canon root ok=0
+  [ -n "$p" ] || ta_die "scratch path is empty" 2
+  case "$p" in
+    /*) ;;
+    *) ta_die "scratch path must be absolute: $p" 2 ;;
+  esac
+  if [ -L "$p" ]; then
+    ta_die "scratch path must not be a symlink: $p" 2
+  fi
+  if ta_have realpath; then
+    canon="$(realpath -m -- "$p" 2>/dev/null || true)"
+  else
+    canon="$(readlink -f -- "$p" 2>/dev/null || true)"
+  fi
+  [ -n "$canon" ] || ta_die "cannot resolve scratch path: $p" 2
+  case "$canon" in
+    /|/.) ta_die "refusing to use '$canon' as scratch (rm -rf would be catastrophic)" 2 ;;
+  esac
+  for root in /tmp /var/tmp "${TMPDIR:-/tmp}" "${HOME:-/nonexistent}"; do
+    [ -n "$root" ] || continue
+    if ta_have realpath; then
+      root="$(realpath -m -- "$root" 2>/dev/null || true)"
+    else
+      root="$(readlink -f -- "$root" 2>/dev/null || true)"
+    fi
+    [ -n "$root" ] || continue
+    case "$canon" in
+      "$root"/*) ok=1; break ;;
+    esac
+  done
+  [ "$ok" -eq 1 ] \
+    || ta_die "scratch path is outside the allowlist (/tmp, /var/tmp, \$TMPDIR, \$HOME): $canon" 2
+  if [ -e "$canon" ] && [ ! -d "$canon" ]; then
+    ta_die "scratch path exists and is not a directory: $canon" 2
+  fi
+  printf '%s\n' "$canon"
+}
+
+# ta_reject_glibc BINARY [LABEL]
+# Fail closed unless BINARY is a static executable with no glibc markers.
+# A statically linked glibc binary has no NEEDED entries and may not contain
+# the string "GNU C Library", so check versioned symbols and glibc paths too.
+ta_reject_glibc() {
+  local bin="$1" label="${2:-$(basename "$1")}" hits
+  [ -f "$bin" ] || ta_die "$label: binary not found: $bin"
+  if readelf -d "$bin" 2>/dev/null | grep 'NEEDED' >/dev/null; then
+    ta_die "$label is dynamically linked (readelf NEEDED); need a static musl build"
+  fi
+  if readelf -l "$bin" 2>/dev/null | grep 'interpreter' >/dev/null; then
+    ta_die "$label has an ELF interpreter; need a static musl build"
+  fi
+  hits="$(strings "$bin" 2>/dev/null | awk '
+    /GLIBC_[0-9]|GLIBC_PRIVATE|libc\.so\.6|ld-linux-x86-64|GNU C Library/ {
+      if (n < 3) print "    " $0
+      n++
+    }')"
+  [ -z "$hits" ] || ta_die "$label contains glibc markers:
+$hits"
+}
+
+# ta_check_grub_cfg FILE
+# Fail if the EFI GRUB config cannot locate the kernel/initramfs on the
+# ISO9660 medium. grub-mkstandalone hardcodes prefix=(memdisk)/boot/grub, so
+# a plain absolute path is not enough: a search/set root step is required.
+ta_check_grub_cfg() {
+  local cfg="$1"
+  [ -f "$cfg" ] || ta_die "GRUB config not found: $cfg"
+  grep -F 'search --no-floppy' "$cfg" >/dev/null \
+    || ta_die "GRUB config does not search the boot medium: $cfg"
+  grep -F -- '--file /boot/bzImage' "$cfg" >/dev/null \
+    || ta_die "GRUB config does not locate /boot/bzImage via search: $cfg"
+  grep -F 'linux /boot/bzImage' "$cfg" >/dev/null \
+    || ta_die "GRUB config does not load /boot/bzImage: $cfg"
+  grep -F 'initrd /boot/initramfs.cpio.zst' "$cfg" >/dev/null \
+    || ta_die "GRUB config does not load the initramfs: $cfg"
+}
+
+# ta_check_torito TORITO_TEXT
+# Require at least one El Torito BIOS entry and one UEFI entry in the
+# `xorriso -report_el_torito plain` output. Fail closed on either.
+ta_check_torito() {
+  local torito="$1" bios uefi
+  bios="$(printf '%s\n' "$torito" | awk '/^El Torito boot img/ && /BIOS/ {n++} END {print n+0}')"
+  uefi="$(printf '%s\n' "$torito" | awk '/^El Torito boot img/ && /UEFI/ {n++} END {print n+0}')"
+  [ "${bios:-0}" -ge 1 ] || ta_die "no El Torito BIOS entry found (BIOS boot would fail)"
+  [ "${uefi:-0}" -ge 1 ] || ta_die "no El Torito UEFI entry found (UEFI boot would fail)"
+  ta_log "El Torito: BIOS ($bios) + UEFI ($uefi) entries present"
+}
 
 ta_sha256() {
   sha256sum "$1" | awk '{print $1}'

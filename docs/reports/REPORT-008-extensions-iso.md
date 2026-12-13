@@ -10,6 +10,9 @@
   Docker y OpenCode construidas de extremo a extremo; ISO validada con
   kernel/root sintéticos en contenedor Alpine. Rust validado estáticamente
   (sin build completo por presupuesto de disco del host).
+- **Revisión:** corrige F1–F5 de `REVIEW-feat-extensions-and-iso.md` (commit
+  revisor `f343dc1`) y repite la validación estructural en `alpine:3.22` el
+  2026-12-13. El arranque real con QEMU/OVMF sigue pendiente (§9).
 
 ---
 
@@ -20,7 +23,7 @@ Sprint 2 añade tres recetas de extensión y un ensamblador de ISO:
 1. `extensions/rust-toolchain/` — toolchain oficial Rust 1.100.1 para
    `x86_64-unknown-linux-musl` + gcc/musl-dev de Alpine v3.22.
 2. `extensions/docker/` — Docker 28.3.3 con **activación perezosa** mediante un
-   supervisor C estático de ~20 KiB; dockerd no existe en reposo.
+   supervisor C estático de ~38 KiB; dockerd no existe en reposo.
 3. `extensions/opencode/` — binario musl pinneado de OpenCode 2.5.1 + bundle de
    CAs.
 4. `iso-builder/` — ISO híbrida BIOS/UEFI: isolinux (El Torito BIOS), GRUB EFI
@@ -39,8 +42,8 @@ Validación real realizada en este host:
 | Extensión OpenCode completa (Alpine 3.22, contenedor) | **124,370,944 B**, SHA-256 `a67efd6d…5bfe7c` |
 | ISO sintética modo embebido | 8,388,608 B, dos entradas El Torito (BIOS+UEFI), MBR `55AA` |
 | ISO sintética modo medio (`--medium`) | 9,437,184 B, ISO9660 + `/ext` en el medio |
-| Reproducibilidad ISO | mismo SHA-256 en dos ejecuciones consecutivas |
-| Pruebas negativas | ISO9660=m, SquashFS inválido, kernel sin `55AA`, herramienta ausente |
+| Reproducibilidad ISO | mismo SHA-256 en dos ejecuciones consecutivas (ambos modos) |
+| Pruebas negativas | ISO9660=m, SquashFS inválido, kernel sin `55AA`, herramienta ausente, glibc estático, `--scratch /`, El Torito sin UEFI |
 
 Rust no se empaquetó completo aquí: `/tmp` dispone de ~386 MB y la descarga +
 staging + imagen superan ese presupuesto. Se validaron manifiestos, URLs,
@@ -84,6 +87,7 @@ Rutas relevantes del contenedor: `/usr/share/syslinux/{isohdpfx.bin,isolinux.bin
 extensions/
 ├── README.md
 ├── lib/common.sh                       # helpers: fetch/verify/apk/mksquashfs
+├── tests/negative-guards.sh            # tests: scratch/glibc/GRUB/El Torito
 ├── rust-toolchain/
 │   ├── README.md
 │   ├── manifest.env                    # versiones + SHA-256 upstream
@@ -166,7 +170,7 @@ Paquetes pinneados (12): `docker-engine 28.3.3-r5`, `docker-cli 28.3.3-r5`,
 `libxtables`, `libseccomp` y `ca-certificates-bundle 20261020-r0` (se prefiere
 el bundle ya generado; no se ejecuta `update-ca-certificates`).
 
-Mecanismo (`supervisor/tiny-docker-activate.c`, C estático ~20 KiB):
+Mecanismo (`supervisor/tiny-docker-activate.c`, C estático ~38 KiB):
 
 ```text
 boot → activate.sh → supervisor (bind /run/docker.sock, bloquea en accept)
@@ -191,7 +195,12 @@ dockerd muere, y el socket es equivalente a root.
 
 **Build real:** imagen 71,843,840 B (68.5 MiB), SHA-256
 `9cd952cb01bfed9095b514b13ba24595c22314b7361bd23d44a9c6db5bb6143a`.
-El script habría abortado si el supervisor tuviera `NEEDED` o strings de glibc.
+El guard `ta_reject_glibc` es fail-closed: aborta si `readelf -d` muestra
+`NEEDED`, si hay intérprete ELF, o si `strings` contiene `GLIBC_*`,
+`libc.so.6`, `ld-linux-x86-64` o `GNU C Library`. Se comprobó con un binario
+glibc estático real (`gcc -static -s`: 0 cadenas `GNU C Library` pero sí
+`GLIBC_*`/`libc.so.6`/`ld-linux`), que fue rechazado, y con un binario musl
+estático, que fue aceptado.
 
 ### 4.4 OpenCode
 
@@ -201,8 +210,12 @@ Se descarga además `SHA256SUMS` (SHA-256 pinneado) y se exige que el archivo
 aparezca listado con el mismo digest. El binario upstream resultó ser **musl
 dinámico** (`interpreter /lib/ld-musl-x86_64.so.1`, 273,118,632 B), no estático:
 la receta acepta únicamente intérpretes cuya ruta contenga `ld-musl` y aborta
-ante glibc. El loader lo aporta el userland base Alpine/musl; se documenta como
-dependencia. Se empaqueta `ca-certificates-bundle` de Alpine v3.22 para TLS.
+ante cualquier otro. Para binarios dinámicos el intérprete ELF es la prueba
+autoritativa; no se escanean cadenas (el binario upstream contiene rutas como
+`libc.so.6` embebidas que darían un falso positivo). Solo los binarios sin
+intérprete pasan por `ta_reject_glibc`. El loader lo aporta el userland base
+Alpine/musl; se documenta como dependencia. Se empaqueta
+`ca-certificates-bundle` de Alpine v3.22 para TLS.
 
 **Build real:** 124,370,944 B (118.6 MiB), SHA-256
 `a67efd6de5dc32e216f757b265d2bed497cfb13554fb92f95f17ced0425bfe7c`;
@@ -253,10 +266,18 @@ GRUB EFI standalone ─► FAT image (EFI/BOOT/BOOTX64.EFI)
 6. Initramfs zstd (`28 B5 2F FD`) y listado con `init`, `bin/busybox` y las
    imágenes esperadas.
 7. GRUB EFI es `MZ`; la FAT contiene `EFI/BOOT/BOOTX64.EFI` (`mdir`).
-8. ISO: firma `CD001` en 0x8001, MBR `55AA` y **dos** entradas El Torito
-   (BIOS + UEFI). Cualquier fallo aborta.
-9. Salida: `.iso`, `.iso.sha256` y `.manifest.txt` con hashes de todas las
-   entradas, cmdline y versiones de herramientas.
+8. El `grub.cfg` generado y el extraído de la ISO contienen
+   `search --no-floppy --set=tiny_root --file /boot/bzImage` (con fallback por
+   label); `grub-script-check` valida la sintaxis. Sin ese `search`, UEFI no
+   encontraría el kernel porque `grub-mkstandalone` fija
+   `prefix=(memdisk)/boot/grub`.
+9. La ISO contiene `/boot/bzImage`, `/boot/initramfs.cpio.zst`,
+   `/boot/grub/grub.cfg` y `/boot/efi.img`; se extrae `efi.img` y se verifica
+   su FAT. Además, firma `CD001` en 0x8001, MBR `55AA` y **una** entrada El
+   Torito BIOS y **una** UEFI (se comprueban por separado; cualquier fallo
+   aborta).
+10. Salida: `.iso`, `.iso.sha256` y `.manifest.txt` con hashes de todas las
+    entradas, cmdline y versiones de herramientas.
 
 ### 5.4 Línea de comandos generada
 
@@ -277,7 +298,7 @@ de core-rs en arranque temprano.
 ```sh
 docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.22 sh -c '
   apk add --no-cache bash curl squashfs-tools gcc musl-dev file &&
-  TINYALPINE_EXT_SCRATCH=/scratch TINYALPINE_EXT_OUT=/out \
+  TINYALPINE_EXT_SCRATCH=/tmp/scratch TINYALPINE_EXT_OUT=/out \
     bash extensions/docker/build-docker.sh'
 ```
 
@@ -290,12 +311,15 @@ sha256      9cd952cb01bfed9095b514b13ba24595c22314b7361bd23d44a9c6db5bb6143a
 compression zstd -Xcompression-level 19
 ```
 
+Se repitió el 2026-12-13 tras cambiar el guard: mismo tamaño y SHA-256;
+supervisor de 38,120 B estático aceptado por `ta_reject_glibc`.
+
 ### 6.2 OpenCode, build completo
 
 También en `alpine:3.22` con `bash curl squashfs-tools binutils file`:
 
 ```sh
-TINYALPINE_EXT_SCRATCH=/oc TINYALPINE_EXT_OUT=/oc-out \
+TINYALPINE_EXT_SCRATCH=/tmp/oc TINYALPINE_EXT_OUT=/oc-out \
   bash extensions/opencode/build-opencode.sh
 ```
 
@@ -308,6 +332,9 @@ TINYALPINE_EXT_SCRATCH=/oc TINYALPINE_EXT_OUT=/oc-out \
 - Imagen: **124,370,944 B**, SHA-256
   `a67efd6de5dc32e216f757b265d2bed497cfb13554fb92f95f17ced0425bfe7c`.
 
+Se repitió el 2026-12-13 con el guard basado en intérprete: mismo binario y
+misma imagen (tamaño y SHA-256 idénticos).
+
 ### 6.3 ISO, extremo a extremo con entradas sintéticas
 
 Se generaron un `bzImage` sintético de 1 MiB (con `55AA`+`HdrS`), un root
@@ -316,10 +343,12 @@ fueron el busybox musl de Alpine (dinámico, con su loader copiado). Se
 ejecutaron ambos modos:
 
 ```text
-embedded: initramfs 1,281,118 B → ISO 8,388,608 B
-          sha256 19efd8deef125c5d999e87a63c36a0194748a7ee052ae94af2ebc41a5783206c
+embedded: initramfs 1,313,729 B → ISO 8,388,608 B
+          sha256 79598fa11c9fae32e86dc5fb867b4a7e8947c961cb488cd410a7b2517770aa44
+embedded+extra: initramfs 1,789,271 B → ISO 9,437,184 B
+          sha256 71d1393e43697cac20df8b870637001591b666097af4c2183c1c1147f441254e
 medium:   initramfs   836,979 B → ISO 9,437,184 B
-          sha256 d1257c80509b93422896412b0724efdd045daf307975046408801c42c26fe5db
+          sha256 6639218f694bb78420e9252cf4a787e0fd7a4db40c78fcaaabdb72e6e59bbdf5
 ```
 
 Verificación con `xorriso -report_el_torito plain`:
@@ -337,7 +366,30 @@ produjeron exactamente los mismos SHA-256 en ambos modos. También se probó
 `--root-dir` (rootdir sintético con `/sbin/init`): genera su propio
 `root.sqfs` y una ISO de 8 MiB correcta.
 
+Para F1 se extrajo el `grub.cfg` real de la ISO y se validó con
+`grub-script-check`; contiene `search --no-floppy --set=tiny_root --file
+/boot/bzImage`, fallback por label y las rutas `linux`/`initrd` correctas. La
+ISO también se extrajo para comprobar `/boot/efi.img` y su contenido FAT. El
+arranque real **no** se ejecutó: `qemu-system-x86_64` y OVMF no están en este
+host. Comando exacto para CI (una vez instalados `qemu-system-x86_64` y
+`edk2-ovmf`):
+
+```sh
+qemu-system-x86_64 -m 2048 -enable-kvm \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \
+  -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+  -cdrom /tmp/final/out-emb1/tinyalpine-tinyalpine.iso -boot d -nographic
+```
+
+Para BIOS basta `qemu-system-x86_64 -m 2048 -cdrom ... -boot d -nographic`;
+el firmware OVMF debe aceptar `BOOTX64.EFI` sin firma (Secure Boot off).
+
 ### 6.4 Pruebas negativas
+
+Estas comprobaciones están automatizadas en `extensions/tests/negative-guards.sh`
+(12 casos: scratch, glibc/musl estático, GRUB, El Torito); se ejecutó con éxito
+tanto en el host como en el contenedor `alpine:3.22`. La tabla resume los
+resultados observados durante la validación:
 
 | Caso | Resultado |
 |---|---|
@@ -345,6 +397,11 @@ produjeron exactamente los mismos SHA-256 en ambos modos. También se probó
 | root que no es SquashFS | aborta: `not a SquashFS image (magic=6e6f7473)` |
 | kernel sin firma `55AA` | aborta: `not a bootable x86 image` |
 | `xorriso` ausente del PATH | aborta con rc=3 y lista de herramientas |
+| binario glibc estático (`gcc -static -s`) en `ta_reject_glibc` | aborta por `GLIBC_*`/`libc.so.6`/`ld-linux` |
+| binario musl estático en `ta_reject_glibc` | aceptado |
+| `--clean --scratch /` (y `/etc`, `relative`, `/tmp`) en las 4 herramientas | aborta con rc=2; no borra nada |
+| `grub.cfg` sin `search` (`ta_check_grub_cfg`) | aborta: no localiza el medio |
+| xorriso simulado que solo reporta BIOS | aborta: `no El Torito UEFI entry found` |
 
 ### 6.5 Incidencias encontradas y corregidas durante la validación
 
@@ -374,6 +431,29 @@ produjeron exactamente los mismos SHA-256 en ambos modos. También se probó
 10. `--root-dir` se empaquetaba antes de crear `$WORK`, por lo que
     `mksquashfs` no podía escribir `root.sqfs`; se crea el árbol de trabajo
     antes de `prepare_root` (probado con un rootdir sintético).
+11. **(F1)** El `grub.cfg` EFI usaba rutas absolutas sin fijar `root`, pero
+    `grub-mkstandalone` fija `prefix=(memdisk)/boot/grub`; UEFI no habría
+    encontrado el kernel. Ahora hace `search --no-floppy --set=tiny_root
+    --file /boot/bzImage` (fallback por label) y `set root=$tiny_root`; se
+    valida el `grub.cfg` de origen y el extraído de la ISO, además de la FAT
+    de `efi.img`.
+12. **(F2)** El guard `strings | grep 'GNU C Library'` no detectaba glibc
+    estático. Se sustituyó por `ta_reject_glibc` (`readelf NEEDED`/
+    intérprete + `GLIBC_*`, `libc.so.6`, `ld-linux`, `GNU C Library`) y se
+    probó con binarios glibc y musl estáticos.
+13. **(F3)** `--clean`/`--scratch` admitían `/` o rutas de sistema. Se añadió
+    `ta_guard_scratch`: ruta absoluta, sin symlink, canonicalizada y bajo
+    `/tmp`, `/var/tmp`, `$TMPDIR` o `$HOME` (subdirectorio estricto). Las 4
+    herramientas devuelven rc=2 ante `/`, `/etc`, `/tmp` exacto o rutas
+    relativas.
+14. **(F5)** `verify_iso` solo avisaba si faltaba UEFI. Ahora exige por
+    separado al menos una entrada BIOS y una UEFI, y verifica los archivos
+    `/boot/*` de la ISO y la FAT de la imagen EFI.
+15. **(F4/NIT)** README ya no afirma que todo sea GPLv2-compatible: aclara
+    `gcc`/`g++` GPLv3+ como herramienta separada y OpenCode MIT sin LICENSE
+    en el release. `--check` devuelve 3 si faltan herramientas, los errores de
+    uso devuelven 2, se añade el prefijo Debian `/usr/lib/ISOLINUX` y el
+    manifiesto solo consulta `mksquashfs -version` si está presente.
 
 ---
 
@@ -385,7 +465,7 @@ produjeron exactamente los mismos SHA-256 en ambos modos. También se probó
 | `tinyalpine-rust-...sqfs` | ~200–250 MB | estimado; tope 500 MB |
 | `tinyalpine-opencode-2.5.1.sqfs` | 124,370,944 B (118.6 MiB) | **medido** |
 | ISO sintética (kernel 1 MiB) | 8.0 / 9.0 MiB | **medido** |
-| `initramfs.cpio.zst` sintético | 1.25 MB / 0.82 MB | **medido** |
+| `initramfs.cpio.zst` sintético | 1.31 MB / 0.82 MB | **medido** |
 
 El tamaño real de Rust se escribirá en su manifiesto al construirlo.
 
@@ -433,10 +513,20 @@ iso-builder/build-iso.sh --check
 
 ## 9. Riesgos y límites reales
 
-- **Sin arranque en firmware/QEMU.** `qemu-system-x86_64` no está disponible y
-  no se instaló nada en el host. La ISO se validó estructuralmente (El Torito,
-  MBR, ISO9660, imágenes), no con un arranque real. Es el principal pendiente
-  para CI con QEMU/OVMF.
+- **Sin arranque real en firmware/QEMU.** `qemu-system-x86_64` y OVMF no están
+  disponibles y no se instaló nada en el host. La ISO se validó
+  estructuralmente (El Torito BIOS+UEFI, MBR, ISO9660, `grub.cfg` extraído y
+  `grub-script-check`, FAT de `efi.img`), no con un arranque real. El comando
+  exacto de QEMU/OVMF está en §6.3. Es el principal pendiente para CI.
+- **OpenRC/pgrep/nohup en Docker.** El hook
+  `etc/local.d/50-docker-activate.start` asume que la base pivota a OpenRC;
+  `activate.sh` usa `pgrep` y `nohup`. La extracción de `.apk` no ejecuta
+  scripts ni instala OpenRC: si la base no lo aporta, hay que lanzar el
+  supervisor desde el init o adaptar el hook.
+- **Scratch restringido.** `--scratch`/`--clean` solo aceptan subdirectorios
+  absolutos de `/tmp`, `/var/tmp`, `$TMPDIR` o `$HOME`; `/`, `/etc`, `/tmp`
+  exacto, symlinks y rutas relativas se rechazan con rc=2. En contenedores hay
+  que usar, por ejemplo, `/tmp/scratch` en vez de `/scratch`.
 - **Rust sin build completo.** El host tiene ~386 MB en `/tmp`; los tarballs +
   staging + imagen superan ese espacio. Se validaron manifiestos, URLs y lógica;
   el build completo queda para un host con ~3 GB libres.
