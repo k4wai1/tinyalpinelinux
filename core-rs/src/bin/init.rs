@@ -503,7 +503,7 @@ fn loop_get_free() -> io::Result<i32> {
     let control = Path::new("/dev/loop-control");
     if control.exists() {
         let fd = open_c(control, libc::O_RDWR | libc::O_CLOEXEC)?;
-        let number = unsafe { libc::ioctl(fd.raw(), LOOP_CTL_GET_FREE) };
+        let number = unsafe { libc::ioctl(fd.raw(), LOOP_CTL_GET_FREE as _) };
         if number >= 0 {
             return Ok(number);
         }
@@ -532,7 +532,7 @@ fn attach_loop(image: &Path) -> io::Result<String> {
     let number = loop_get_free()?;
     let path = format!("/dev/loop{number}");
     let loop_fd = open_c(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC)?;
-    let rc = unsafe { libc::ioctl(loop_fd.raw(), LOOP_SET_FD, img.raw() as libc::c_ulong) };
+    let rc = unsafe { libc::ioctl(loop_fd.raw(), LOOP_SET_FD as _, img.raw() as libc::c_ulong) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn zram_size_is_quarter_capped_and_aligned() {
-        assert_eq!(choose_zram_size(2_048_000, 4096), 512 * 1024 * 1024);
+        assert_eq!(choose_zram_size(2_097_152, 4096), 512 * 1024 * 1024);
         assert_eq!(choose_zram_size(65_536, 4096), 16 * 1024 * 1024);
         assert_eq!(choose_zram_size(1_000_000, 4096) % 4096, 0);
     }
