@@ -128,11 +128,8 @@ impl AlpineVersion {
     pub fn parse(input: &str) -> Self {
         let raw = input.trim().to_string();
         let (epoch, body) = split_epoch(&raw);
-        Self {
-            raw,
-            epoch,
-            body: body.to_string(),
-        }
+        let body = body.to_string();
+        Self { raw, epoch, body }
     }
 
     /// Original spelling as given to [`AlpineVersion::parse`].

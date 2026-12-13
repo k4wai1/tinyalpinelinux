@@ -191,6 +191,10 @@ check_mode() {
     'CONFIG_ZRAM_DEF_COMP="zstd"' \
     'CONFIG_TMPFS=y' \
     'CONFIG_SQUASHFS=y' \
+    'CONFIG_SQUASHFS_ZSTD=y' \
+    '# CONFIG_SQUASHFS_XZ is not set' \
+    '# CONFIG_SQUASHFS_LZ4 is not set' \
+    '# CONFIG_SQUASHFS_ZLIB is not set' \
     'CONFIG_OVERLAY_FS=y' \
     'CONFIG_BLK_DEV_LOOP=y'; do
     if grep -qxF "$key" "$FRAGMENT"; then
@@ -338,6 +342,17 @@ assert_config() {
       fail=1
     fi
   done
+  for entry in \
+    '# CONFIG_SQUASHFS_XZ is not set' \
+    '# CONFIG_SQUASHFS_LZ4 is not set' \
+    '# CONFIG_SQUASHFS_ZLIB is not set'; do
+    if grep -qxF "$entry" "$BUILD_DIR/.config"; then
+      log "config OK: $entry"
+    else
+      warn "config MISMATCH: expected '$entry'"
+      fail=1
+    fi
+  done
   if [ "$fail" -ne 0 ]; then
     warn "final .config does not satisfy the TinyAlpine invariants"
     warn "see $BUILD_DIR/.config"
@@ -389,6 +404,20 @@ install_modules() {
   log "installing modules into $STAGE"
   make -C "$KDIR" O="$BUILD_DIR" modules_install \
     INSTALL_MOD_PATH="$STAGE" >/dev/null || die "modules_install failed"
+
+  local moddir="$STAGE/lib/modules/$VERSION"
+  if command -v depmod >/dev/null 2>&1; then
+    log "generating module dependency database with depmod"
+    depmod -b "$STAGE" "$VERSION" || die "depmod failed for $STAGE"
+    [ -f "$moddir/modules.dep" ] \
+      || die "depmod did not produce $moddir/modules.dep"
+    log "modules.dep OK"
+  elif [ "${TINYALPINE_ALLOW_NO_DEPMOD:-0}" = "1" ]; then
+    warn "depmod missing; continuing due to TINYALPINE_ALLOW_NO_DEPMOD=1 (modules will not autoload)"
+  else
+    die "depmod missing: install kmod on the build host, or set TINYALPINE_ALLOW_NO_DEPMOD=1 to skip"
+  fi
+
   cp "$BUILD_DIR/.config" "$STAGE/boot/config-${VERSION}-${ARCH}"
   cp "$BZIMAGE" "$STAGE/boot/bzImage"
   [ -f "$BUILD_DIR/System.map" ] && cp "$BUILD_DIR/System.map" "$STAGE/boot/System.map"

@@ -88,6 +88,8 @@ impl std::error::Error for ApkError {}
 pub type Result<T> = std::result::Result<T, ApkError>;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// Upper bound on decompressed signature/control metadata (guards zip bombs).
+const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// One gzip member found in a byte stream.
 #[derive(Debug, Clone)]
@@ -265,6 +267,167 @@ pub fn decode_gzip_member(raw: &[u8], start: usize) -> Result<GzipMember> {
         compressed: start..trailer + 8,
         data: out,
     })
+}
+
+/// Read one gzip member from `file` starting at byte `start` without loading
+/// the whole container into memory.
+///
+/// Only the decompressed member payload is buffered (bounded by
+/// [`MAX_METADATA_BYTES`] for signature/control members). The returned end
+/// offset is the first byte after the 8-byte gzip trailer, so callers can seek
+/// to the next member. CRC32/ISIZE are verified exactly as in the in-memory
+/// variant.
+fn read_gzip_member_stream(file: &mut File, start: u64) -> Result<(GzipMember, u64)> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut header = [0u8; 10];
+    file.read_exact(&mut header)?;
+    if header[0..2] != GZIP_MAGIC {
+        return Err(ApkError::Format("magic gzip inválido".into()));
+    }
+    if header[2] != 8 {
+        return Err(ApkError::Unsupported(format!(
+            "método de compresión gzip {}",
+            header[2]
+        )));
+    }
+    let flags = header[3];
+    let mut offset = start + 10;
+    if flags & 0x04 != 0 {
+        let mut extra = [0u8; 2];
+        file.read_exact(&mut extra)?;
+        let xlen = u64::from(u16::from_le_bytes(extra));
+        offset += 2 + xlen;
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    if flags & 0x08 != 0 {
+        offset = skip_nul_stream(file, offset)?;
+    }
+    if flags & 0x10 != 0 {
+        offset = skip_nul_stream(file, offset)?;
+    }
+    if flags & 0x02 != 0 {
+        offset += 2;
+    }
+    let data_start = offset;
+    file.seek(SeekFrom::Start(data_start))?;
+
+    let mut decoder = Decompress::new(false);
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut chunk = [0u8; 64 * 1024];
+
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Err(ApkError::Format("miembro gzip truncado".into()));
+        }
+        let chunk_start = file.seek(SeekFrom::Current(0))? - read as u64;
+        let mut pos = 0usize;
+        loop {
+            if pos >= read {
+                break;
+            }
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let status = decoder
+                .decompress(&chunk[pos..read], &mut buffer, FlushDecompress::None)
+                .map_err(|e| ApkError::Format(format!("DEFLATE: {e}")))?;
+            let consumed = (decoder.total_in() - before_in) as usize;
+            let produced = (decoder.total_out() - before_out) as usize;
+            out.extend_from_slice(&buffer[..produced]);
+            if out.len() > MAX_METADATA_BYTES {
+                return Err(ApkError::Format(
+                    "metadatos gzip exceden el límite de 16 MiB".into(),
+                ));
+            }
+            pos += consumed;
+
+            if status == Status::StreamEnd {
+                let trailer_abs = chunk_start + pos as u64;
+                let mut trailer = [0u8; 8];
+                let available = read - pos;
+                if available >= 8 {
+                    trailer.copy_from_slice(&chunk[pos..pos + 8]);
+                } else {
+                    trailer[..available].copy_from_slice(&chunk[pos..read]);
+                    file.seek(SeekFrom::Start(chunk_start + read as u64))?;
+                    file.read_exact(&mut trailer[available..])?;
+                }
+                let expected_crc = u32::from_le_bytes([
+                    trailer[0], trailer[1], trailer[2], trailer[3],
+                ]);
+                let expected_size =
+                    u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+                if crc32(&out) != expected_crc {
+                    return Err(ApkError::Checksum("CRC32 gzip no coincide".into()));
+                }
+                if (out.len() as u32) != expected_size {
+                    return Err(ApkError::Checksum("ISIZE gzip no coincide".into()));
+                }
+                let end = trailer_abs + 8;
+                return Ok((
+                    GzipMember {
+                        compressed: start as usize..end as usize,
+                        data: out,
+                    },
+                    end,
+                ));
+            }
+
+            if consumed == 0 && produced == 0 {
+                return Err(ApkError::Format("DEFLATE truncado".into()));
+            }
+        }
+    }
+}
+
+fn skip_nul_stream(file: &mut File, mut offset: u64) -> Result<u64> {
+    let mut byte = [0u8; 1];
+    loop {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut byte)?;
+        if byte[0] == 0 {
+            return Ok(offset + 1);
+        }
+        offset += 1;
+    }
+}
+
+fn hash_file_range<D: Digest>(
+    path: &Path,
+    range: &Range<usize>,
+    hasher: &mut D,
+) -> Result<()> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(range.start as u64))?;
+    let mut remaining = range.len();
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len());
+        let read = file.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(ApkError::Format("rango de fichero truncado".into()));
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read;
+    }
+    Ok(())
+}
+
+fn sha1_file_range(path: &Path, range: &Range<usize>) -> Result<[u8; 20]> {
+    let mut hasher = Sha1::new();
+    hash_file_range(path, range, &mut hasher)?;
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&hasher.finalize());
+    Ok(out)
+}
+
+fn sha256_file_range(path: &Path, range: &Range<usize>) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hash_file_range(path, range, &mut hasher)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    Ok(out)
 }
 
 fn skip_nul(raw: &[u8], mut cursor: usize) -> Result<usize> {
@@ -772,16 +935,38 @@ pub struct ApkContainer {
 }
 
 impl ApkContainer {
-    /// Read, split and parse a `.apk` file.
+    /// Read, split and parse a `.apk` file in streaming mode.
+    ///
+    /// Signature and control members are decompressed in memory (bounded by
+    /// [`MAX_METADATA_BYTES`]); the data member is never materialised: only its
+    /// compressed range and SHA-256 are computed by reading the file in chunks.
     pub fn open(path: &Path) -> Result<Self> {
-        let raw = fs::read(path)?;
-        let members = split_apk_members(&raw)?;
-        let signature = parse_signature(&members.signature_tar)?;
-        let control = parse_control(&members.control_tar)?;
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let (signature_member, signature_end) = read_gzip_member_stream(&mut file, 0)?;
+        let (control_member, control_end) =
+            read_gzip_member_stream(&mut file, signature_end)?;
+
+        let data_start = control_end;
+        if data_start + 2 > file_len {
+            return Err(ApkError::Format("falta el miembro de datos".into()));
+        }
+        file.seek(SeekFrom::Start(data_start))?;
+        let mut magic = [0u8; 2];
+        file.read_exact(&mut magic)?;
+        if magic != GZIP_MAGIC {
+            return Err(ApkError::Format(
+                "el miembro de datos no empieza con cabecera gzip".into(),
+            ));
+        }
+
+        let signature = parse_signature(&signature_member.data)?;
+        let control = parse_control(&control_member.data)?;
         let control_checksum =
-            Checksum::sha1(&sha1_digest(&raw[members.control_compressed.clone()]))
+            Checksum::sha1(&sha1_file_range(path, &control_member.compressed)?)
                 .ok_or_else(|| ApkError::Checksum("SHA-1 interno".into()))?;
-        let data_sha256 = sha256_digest(&raw[members.data_compressed.clone()]);
+        let data_range = data_start as usize..file_len as usize;
+        let data_sha256 = sha256_file_range(path, &data_range)?;
         let datahash_matches = control
             .pkginfo
             .datahash
@@ -791,9 +976,9 @@ impl ApkContainer {
             path: path.to_path_buf(),
             signature,
             control,
-            signature_range: members.signature_compressed,
-            control_range: members.control_compressed,
-            data_range: members.data_compressed,
+            signature_range: signature_member.compressed,
+            control_range: control_member.compressed,
+            data_range,
             control_checksum,
             data_sha256,
             datahash_matches,
@@ -805,6 +990,7 @@ impl ApkContainer {
         let Some(signature) = &self.signature else {
             return Ok(SignatureStatus::Missing);
         };
+        validate_key_name(&signature.key_name)?;
         let key_path = keys_dir.join(&signature.key_name);
         if !key_path.is_file() {
             return Ok(SignatureStatus::KeyMissing(
@@ -842,6 +1028,22 @@ impl ApkContainer {
     }
 }
 
+/// A signature key reference must be a bare basename inside the keys directory.
+fn validate_key_name(key_name: &str) -> Result<()> {
+    if key_name.is_empty()
+        || key_name == "."
+        || key_name == ".."
+        || key_name.contains('/')
+        || key_name.contains('\\')
+        || key_name.chars().any(char::is_control)
+    {
+        return Err(ApkError::Signature(format!(
+            "nombre de clave no permitido: {key_name:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_signature(tar: &[u8]) -> Result<Option<ApkSignature>> {
     for entry in parse_tar(tar)? {
         if let Some(key_name) = entry.name.strip_prefix(".SIGN.RSA.") {
@@ -876,6 +1078,7 @@ pub fn verify_index_signature(index_path: &Path, keys_dir: &Path) -> Result<Sign
     let Some(signature) = parse_signature(&members.signature_tar)? else {
         return Ok(SignatureStatus::Missing);
     };
+    validate_key_name(&signature.key_name)?;
     let key_path = keys_dir.join(&signature.key_name);
     if !key_path.is_file() {
         return Ok(SignatureStatus::KeyMissing(
@@ -928,18 +1131,6 @@ fn read_range(path: &Path, range: &Range<usize>) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; range.len()];
     file.read_exact(&mut buffer)?;
     Ok(buffer)
-}
-
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&Sha1::digest(data));
-    out
-}
-
-fn sha256_digest(data: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&Sha256::digest(data));
-    out
 }
 
 fn parse_sha256_hex(text: &str) -> Option<[u8; 32]> {
