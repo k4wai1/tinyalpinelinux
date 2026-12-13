@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=TinyAPK Package Manager
+GenericName=Package Manager
+Comment=Install and remove Alpine packages as SquashFS extensions
+Exec=foot -e tiny-apk
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;
+Keywords=tinyalpine;apk;package;install;remove;extension;
+StartupNotify=false

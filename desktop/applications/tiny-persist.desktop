@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=TinyPersist Backup
+GenericName=Persistent Storage
+Comment=Save and restore the writable overlay to a persistent device
+Exec=foot -e tiny-persist
+Icon=drive-harddisk
+Terminal=false
+Categories=System;FileTools;
+Keywords=tinyalpine;persist;backup;restore;overlay;usb;
+StartupNotify=false

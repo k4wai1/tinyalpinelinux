@@ -17,12 +17,13 @@ desktop/
 ├── tiny-ui/                       # canvas software, fuente 8x8, wl_shm, keymap, logo
 ├── tiny-launcher/                 # lanzador layer-shell (wl_shm + wlr-layer-shell)
 ├── tiny-panel/                    # barra layer-shell de extensiones/persistencia
+├── applications/                  # entradas .desktop de las TUI (se abren en foot)
 ├── session.sh                     # arranque sin systemd
 ├── ext-toggle.sh                  # hook por defecto del panel (SquashFS)
 ├── tinyalpine-desktop.conf        # ejemplo /etc/tinyalpine/desktop.conf
 ├── tinyalpine-launcher.conf       # ejemplo /etc/tinyalpine/launcher.conf
 ├── extensions.conf                # ejemplo /etc/tinyalpine/extensions.conf
-└── packaging/                     # .desktop e instalación del icono
+└── packaging/                     # .desktop, icono e instalación de entradas
 ```
 
 ## Compilación
@@ -74,9 +75,18 @@ install -m644 desktop/mangowc/config.conf        /etc/tinyalpine/mango/config.co
 install -m644 desktop/tinyalpine-desktop.conf    /etc/tinyalpine/desktop.conf
 install -m644 desktop/tinyalpine-launcher.conf   /etc/tinyalpine/launcher.conf
 install -m644 desktop/extensions.conf            /etc/tinyalpine/extensions.conf
+# entradas de las TUI del sistema (tiny-apk, tiny-persist, tiny-net, tiny-sys)
+desktop/packaging/install-applications.sh
 # icono: assets/icon.svg es la fuente canónica, no se modifica
 desktop/packaging/install-icon.sh assets/icon.svg
 ```
+
+Las cuatro entradas `desktop/applications/*.desktop` se instalan en
+`/etc/tinyalpine/applications` (el primer directorio que escanea el launcher).
+Todas usan `Exec=foot -e <binario>` y `Terminal=false`: `tiny-launcher` ya no
+envolvería el comando en otra terminal. Los binarios `tiny-apk`, `tiny-persist`,
+`tiny-net` y `tiny-sys` los construye `core-rs/`; si todavía no están en `PATH`,
+la entrada aparece igualmente y `foot` informa del error al abrirla.
 
 `tinyalpine-session` arranca MangoWC, espera el socket `wayland-*` y lanza el
 panel. El launcher se abre con `SUPER+d` (bajo demanda) o se precarga con
