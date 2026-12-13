@@ -37,17 +37,20 @@ pub struct Modifiers {
 
 impl Modifiers {
     /// Linux evdev modifier masks, as used by the Wayland protocol.
-    pub const SHIFT: u32 = 1;
-    pub const CONTROL: u32 = 4;
-    pub const ALT: u32 = 8;
+    ///
+    /// XKB assigns `Shift` to bit 0, `Lock` (Caps Lock) to bit 1, `Control`
+    /// to bit 2 and `Mod1` to bit 3. `locked` and `depressed` share the same
+    /// bit positions, but Caps Lock is only ever reported in `locked`.
+    pub const SHIFT: u32 = 1 << 0;
+    pub const LOCK: u32 = 1 << 1;
+    pub const CONTROL: u32 = 1 << 2;
+    pub const ALT: u32 = 1 << 3;
 
     pub fn apply(&mut self, depressed: u32, locked: u32) {
         self.shift = depressed & Self::SHIFT != 0;
         self.ctrl = depressed & Self::CONTROL != 0;
         self.alt = depressed & Self::ALT != 0;
-        // Caps Lock is bit 1 of the locked modifier mask in the Wayland
-        // protocol (the same bit position as Shift in `depressed`).
-        self.caps = locked & Self::SHIFT != 0;
+        self.caps = locked & Self::LOCK != 0;
     }
 
     pub fn translate(&self, keycode: u32) -> Key {
@@ -176,5 +179,35 @@ mod tests {
         assert_eq!(translate(28, false, false), Key::Enter);
         assert_eq!(translate(103, false, false), Key::Up);
         assert_eq!(translate(108, false, false), Key::Down);
+    }
+
+    #[test]
+    fn modifiers_apply_reads_lock_bit_for_caps() {
+        let mut mods = Modifiers::default();
+        mods.apply(0, 0);
+        assert!(!mods.shift && !mods.ctrl && !mods.alt && !mods.caps);
+
+        mods.apply(Modifiers::SHIFT | Modifiers::CONTROL | Modifiers::ALT, 0);
+        assert!(mods.shift && mods.ctrl && mods.alt);
+        assert!(!mods.caps, "a depressed Shift must not enable Caps Lock");
+
+        mods.apply(0, Modifiers::LOCK);
+        assert!(mods.caps, "locked bit 1 (XKB Lock) must enable Caps Lock");
+        assert!(!mods.shift && !mods.ctrl && !mods.alt);
+
+        // The old bug: bit 0 in `locked` is Shift, not Caps Lock.
+        mods.apply(0, Modifiers::SHIFT);
+        assert!(!mods.caps, "locked Shift bit must not enable Caps Lock");
+    }
+
+    #[test]
+    fn caps_lock_changes_only_letter_case() {
+        let mut mods = Modifiers::default();
+        mods.apply(0, Modifiers::LOCK);
+        assert_eq!(mods.translate(30), Key::Char('A'));
+        assert_eq!(mods.translate(2), Key::Char('1'));
+
+        mods.apply(Modifiers::SHIFT, Modifiers::LOCK);
+        assert_eq!(mods.translate(30), Key::Char('a'));
     }
 }

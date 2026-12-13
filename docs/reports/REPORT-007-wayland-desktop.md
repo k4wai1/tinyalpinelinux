@@ -221,7 +221,8 @@ UI). Un botón **Apps** abre el launcher.
   scratchpad `ALT+z`, overview `SUPER+Tab`, salir `SUPER+Shift+q`.
 - Variables de entorno Wayland para clientes (`MOZ_ENABLE_WAYLAND`,
   `QT_QPA_PLATFORM=wayland`, etc.).
-- `layer_rule` sin animación para `tiny-panel` y `tiny-launcher`.
+- `layer_animations=0` y `layer_shadows=0` (además de `blur_layer=0`) para
+  `tiny-panel` y `tiny-launcher`; MangoWC no usa una directiva `layer_rule`.
 
 Build recomendado (detalle en `desktop/mangowc/README.md`):
 

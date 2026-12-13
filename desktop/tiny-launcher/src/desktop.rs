@@ -99,6 +99,16 @@ fn walk(dir: &Path, depth: usize, visit: &mut impl FnMut(&Path)) {
 
 fn parse_file(path: &Path) -> Option<DesktopEntry> {
     let text = fs::read_to_string(path).ok()?;
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("application");
+    parse_desktop(&text, id)
+}
+
+/// Parse the body of a desktop entry. `id` is the file stem, used as a stable
+/// identity for deduplication and for the fallback initial in the UI.
+fn parse_desktop(text: &str, id: &str) -> Option<DesktopEntry> {
     let mut in_entry = false;
     let mut name = String::new();
     let mut generic = String::new();
@@ -162,14 +172,9 @@ fn parse_file(path: &Path) -> Option<DesktopEntry> {
     if argv.is_empty() {
         return None;
     }
-    let id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("application")
-        .to_string();
 
     Some(DesktopEntry {
-        id,
+        id: id.to_string(),
         name,
         generic,
         keywords,
@@ -305,5 +310,23 @@ mod tests {
     #[test]
     fn exec_rejects_empty() {
         assert_eq!(parse_exec("   "), None);
+    }
+
+    #[test]
+    fn shipped_system_tuis_launch_in_foot() {
+        let entries = [
+            ("tiny-apk", include_str!("../../applications/tiny-apk.desktop")),
+            ("tiny-persist", include_str!("../../applications/tiny-persist.desktop")),
+            ("tiny-net", include_str!("../../applications/tiny-net.desktop")),
+            ("tiny-sys", include_str!("../../applications/tiny-sys.desktop")),
+        ];
+        for (id, raw) in entries {
+            let entry = parse_desktop(raw, id)
+                .unwrap_or_else(|| panic!("{id}.desktop is not a valid Application entry"));
+            assert_eq!(entry.id, id);
+            assert_eq!(entry.argv, vec!["foot".to_string(), "-e".to_string(), id.to_string()]);
+            assert!(!entry.terminal, "{id} runs foot itself; Terminal must stay false");
+            assert!(!entry.name.is_empty());
+        }
     }
 }

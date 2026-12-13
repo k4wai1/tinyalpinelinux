@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=TinySys System Monitor
+GenericName=System Monitor
+Comment=Inspect processes, memory, mounts and extension state
+Exec=foot -e tiny-sys
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=tinyalpine;system;monitor;process;memory;mount;
+StartupNotify=false
