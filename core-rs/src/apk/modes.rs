@@ -23,6 +23,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Package lifecycle policy.
@@ -406,6 +409,317 @@ impl EphemeralSession {
     }
 }
 
+/// File-backed reference counter shared between processes.
+///
+/// Every mount key owns a small `ref-<fnv64>.count` file under `dir`
+/// (by default `/run/tiny-apk`). Mutations are serialized with an exclusive
+/// `flock(2)`, so two `tiny-apk` processes cannot both observe "1 user" and
+/// race into an early unmount. A stale counter (a mount whose process died) is
+/// reset by [`SharedSession::acquire`] when the mountpoint is gone.
+#[derive(Debug, Clone)]
+pub struct FileRefStore {
+    dir: PathBuf,
+}
+
+impl FileRefStore {
+    /// Create a store rooted at `dir` (created lazily on first mutation).
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Root directory that holds the lock+count files.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn fnv1a(key: &str) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// Lock+count file for `key`.
+    pub fn path_for(&self, key: &str) -> PathBuf {
+        self.dir
+            .join(format!("ref-{:016x}.count", Self::fnv1a(key)))
+    }
+
+    fn open_raw(&self, key: &str) -> Result<(fs::File, PathBuf), String> {
+        fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("cannot create {}: {error}", self.dir.display()))?;
+        let path = self.path_for(key);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        Ok((file, path))
+    }
+
+    fn open_locked(&self, key: &str) -> Result<(fs::File, PathBuf), String> {
+        let (file, path) = self.open_raw(key)?;
+        // flock() blocks until the exclusive lock is granted; the kernel
+        // releases it automatically when the file descriptor is closed.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "cannot lock {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((file, path))
+    }
+
+    fn read_count(file: &mut fs::File) -> Result<usize, String> {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("cannot seek refcount: {error}"))?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|error| format!("cannot read refcount: {error}"))?;
+        Ok(text.trim().parse::<usize>().unwrap_or(0))
+    }
+
+    fn write_count(file: &mut fs::File, value: usize) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("cannot seek refcount: {error}"))?;
+        file.set_len(0)
+            .map_err(|error| format!("cannot truncate refcount: {error}"))?;
+        file.write_all(format!("{value}\n").as_bytes())
+            .map_err(|error| format!("cannot write refcount: {error}"))?;
+        file.flush()
+            .map_err(|error| format!("cannot flush refcount: {error}"))
+    }
+
+    /// Add one reference and return the new count, under `LOCK_EX`.
+    pub fn acquire(&self, key: &str) -> Result<usize, String> {
+        let (mut file, _path) = self.open_locked(key)?;
+        let count = Self::read_count(&mut file)?.saturating_add(1);
+        Self::write_count(&mut file, count)?;
+        Ok(count)
+    }
+
+    /// Drop one reference and return the remaining count, under `LOCK_EX`.
+    ///
+    /// Releasing an already-empty counter is a no-op returning `0`.
+    pub fn release(&self, key: &str) -> Result<usize, String> {
+        let (mut file, _path) = self.open_locked(key)?;
+        let count = Self::read_count(&mut file)?.saturating_sub(1);
+        Self::write_count(&mut file, count)?;
+        Ok(count)
+    }
+
+    /// Run `action` while holding the exclusive lock for `key`.
+    ///
+    /// `action` receives the current count and returns `(new_count, value)`.
+    /// The counter is only written when the action succeeds, so a failed mount
+    /// or unmount leaves the previous state intact. Because mount/unmount run
+    /// inside the lock, two processes cannot race between "read 0" and
+    /// "mount" (double mount) or "read 1" and "unmount" (early unmount).
+    pub fn with_lock<T>(
+        &self,
+        key: &str,
+        action: impl FnOnce(usize) -> Result<(usize, T), String>,
+    ) -> Result<T, String> {
+        let (mut file, _path) = self.open_locked(key)?;
+        let current = Self::read_count(&mut file)?;
+        let (new_count, value) = action(current)?;
+        Self::write_count(&mut file, new_count)?;
+        Ok(value)
+    }
+
+    /// Current reference count (locked read; missing file means `0`).
+    pub fn count(&self, key: &str) -> Result<usize, String> {
+        let (mut file, _path) = self.open_locked(key)?;
+        Self::read_count(&mut file)
+    }
+
+    /// Force the counter back to zero (used to clear a stale reference file).
+    pub fn reset(&self, key: &str) -> Result<(), String> {
+        let (mut file, _path) = self.open_locked(key)?;
+        Self::write_count(&mut file, 0)
+    }
+
+    /// Try to take the exclusive lock without blocking.
+    ///
+    /// Returns `Ok(false)` when another open file description already holds
+    /// the lock. This exists so tests (and stale-mount recovery) can prove the
+    /// inter-process exclusion without forking.
+    pub fn try_lock_exclusive(&self, key: &str) -> Result<bool, String> {
+        let (file, _path) = self.open_raw(key)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(true)
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                Ok(false)
+            } else {
+                Err(format!("flock failed: {error}"))
+            }
+        }
+    }
+}
+
+impl Default for FileRefStore {
+    fn default() -> Self {
+        Self::new("/run/tiny-apk")
+    }
+}
+
+/// Guard against unmounting a shared mount that is no longer there.
+pub trait MountProbe {
+    /// True when `mountpoint` is currently listed as a mount point.
+    fn is_mounted(&self, mountpoint: &Path) -> bool;
+}
+
+/// [`MountProbe`] backed by `/proc/mounts`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcMounts;
+
+impl MountProbe for ProcMounts {
+    fn is_mounted(&self, mountpoint: &Path) -> bool {
+        mountpoint_is_mounted(mountpoint)
+    }
+}
+
+/// True when `mountpoint` appears in `/proc/mounts`.
+pub fn mountpoint_is_mounted(mountpoint: &Path) -> bool {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    let needle = mountpoint.to_string_lossy();
+    text.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|field| field == needle)
+    })
+}
+
+/// Cross-process ephemeral/ondemand session built on [`FileRefStore`].
+///
+/// The mount happens only when the shared counter transitions `0 -> 1`; the
+/// unmount happens only when it transitions `1 -> 0`, under the same `flock`.
+#[derive(Debug, Clone)]
+pub struct SharedSession {
+    refs: FileRefStore,
+}
+
+impl SharedSession {
+    /// New session using `dir` for its lock+count files.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            refs: FileRefStore::new(dir),
+        }
+    }
+
+    /// Reference store backing this session.
+    pub fn refs(&self) -> &FileRefStore {
+        &self.refs
+    }
+
+    /// Acquire one reference, mounting first if needed.
+    ///
+    /// The whole decision runs under the file lock, so concurrent processes
+    /// cannot double-mount or clobber each other's in-flight reference. Stale
+    /// state is handled in both directions:
+    /// * counter `> 0` but mountpoint gone: the counter is reset before mounting;
+    /// * counter `0` but mountpoint present: the leftover mount is reused (the
+    ///   next `release` at zero will unmount it).
+    pub fn acquire<O: MountOps, P: MountProbe>(
+        &mut self,
+        ops: &mut O,
+        probe: &P,
+        plan: &EphemeralPlan,
+    ) -> Result<usize, String> {
+        if plan.mode == LifecycleMode::Offline {
+            return Err("offline is not a mount lifecycle mode".into());
+        }
+        let key = plan.mount_key();
+        self.refs.with_lock(&key, |count| {
+            let mounted = probe.is_mounted(&plan.mountpoint);
+            let base = if count > 0 && !mounted { 0 } else { count };
+            if base == 0 && !mounted {
+                ops.mount(plan)?;
+            }
+            let next = base.saturating_add(1);
+            Ok((next, next))
+        })
+    }
+
+    /// Release one reference, unmounting only at `0` for auto-unmount modes.
+    ///
+    /// The release and the conditional unmount happen under the same lock, so
+    /// no peer can acquire between "count reached 0" and "unmount". If the
+    /// unmount fails the counter is left unchanged rather than losing a ref.
+    ///
+    /// Returns `(remaining_refs, unmounted)`.
+    pub fn release<O: MountOps, P: MountProbe>(
+        &mut self,
+        ops: &mut O,
+        probe: &P,
+        plan: &EphemeralPlan,
+    ) -> Result<(usize, bool), String> {
+        let key = plan.mount_key();
+        self.refs.with_lock(&key, |count| {
+            let remaining = count.saturating_sub(1);
+            let mut unmounted = false;
+            if plan.mode.auto_unmount() && remaining == 0 {
+                if probe.is_mounted(&plan.mountpoint) {
+                    ops.unmount(plan)?;
+                }
+                // Nothing left to unmount also counts as done: a crashed peer
+                // may already have cleaned it up.
+                unmounted = true;
+            }
+            Ok((remaining, (remaining, unmounted)))
+        })
+    }
+
+    /// Acquire, run and (for ephemeral) release a plan.
+    pub fn run<O: MountOps, P: MountProbe>(
+        &mut self,
+        ops: &mut O,
+        probe: &P,
+        plan: &EphemeralPlan,
+    ) -> Result<SessionOutcome, String> {
+        let count = self.acquire(ops, probe, plan)?;
+        let run_result = ops.run(plan);
+        if !plan.mode.auto_unmount() {
+            let exit_code = run_result?;
+            return Ok(SessionOutcome {
+                exit_code,
+                remaining_refs: count,
+                unmounted: false,
+            });
+        }
+        let release_result = self.release(ops, probe, plan);
+        let (remaining_refs, unmounted) = match release_result {
+            Ok(values) => values,
+            Err(error) => {
+                if run_result.is_ok() {
+                    return Err(error);
+                }
+                (0, false)
+            }
+        };
+        let exit_code = run_result?;
+        Ok(SessionOutcome {
+            exit_code,
+            remaining_refs,
+            unmounted,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +910,203 @@ mod tests {
         assert!(mount.iter().any(|arg| arg == "loop,ro"));
         assert_eq!(plan.umount_argv(), vec!["umount", "/run/tinyapk/zlib"]);
         assert_eq!(plan.run_argv(), vec!["/bin/true"]);
+    }
+
+    use std::cell::Cell;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tinyalpine-refs-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[derive(Default)]
+    struct TrackingOps {
+        log: Rc<RefCell<Vec<String>>>,
+        mounted: Rc<Cell<bool>>,
+        fail_mount: bool,
+    }
+
+    impl MountOps for TrackingOps {
+        fn mount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
+            if self.fail_mount {
+                return Err("mount failed".into());
+            }
+            self.log.borrow_mut().push(format!("mount {}", plan.package));
+            self.mounted.set(true);
+            Ok(())
+        }
+
+        fn unmount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
+            self.log.borrow_mut().push(format!("umount {}", plan.package));
+            self.mounted.set(false);
+            Ok(())
+        }
+
+        fn run(&mut self, plan: &EphemeralPlan) -> Result<i32, String> {
+            self.log.borrow_mut().push(format!("run {}", plan.package));
+            Ok(0)
+        }
+    }
+
+    struct TrackingProbe {
+        mounted: Rc<Cell<bool>>,
+    }
+
+    impl MountProbe for TrackingProbe {
+        fn is_mounted(&self, _mountpoint: &Path) -> bool {
+            self.mounted.get()
+        }
+    }
+
+    #[test]
+    fn file_ref_store_counts_under_lock() {
+        let dir = unique_dir("counts");
+        let store = FileRefStore::new(&dir);
+        let key = "/run/tinyapk/ephemeral/pkg";
+        assert_eq!(store.count(key).unwrap(), 0);
+        assert_eq!(store.acquire(key).unwrap(), 1);
+        assert_eq!(store.acquire(key).unwrap(), 2);
+        assert_eq!(store.count(key).unwrap(), 2);
+        assert_eq!(store.release(key).unwrap(), 1);
+        assert_eq!(store.release(key).unwrap(), 0);
+        assert_eq!(store.release(key).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_ref_store_lock_is_exclusive_between_descriptors() {
+        let dir = unique_dir("flock");
+        let store = FileRefStore::new(&dir);
+        let key = "/run/tinyapk/ephemeral/pkg";
+        // Materialize the lock file, then hold LOCK_EX on a separate descriptor.
+        store.acquire(key).unwrap();
+        let path = store.path_for(key);
+        let held = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let rc = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "failed to take the probe lock");
+        // A second open file description cannot take the lock while held.
+        assert!(!store.try_lock_exclusive(key).unwrap());
+        drop(held);
+        assert!(store.try_lock_exclusive(key).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_session_keeps_mount_while_other_process_holds_ref() {
+        let dir = unique_dir("shared");
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mounted = Rc::new(Cell::new(false));
+        let probe = TrackingProbe {
+            mounted: mounted.clone(),
+        };
+        let mut ops_a = TrackingOps {
+            log: log.clone(),
+            mounted: mounted.clone(),
+            fail_mount: false,
+        };
+        let mut ops_b = TrackingOps {
+            log: log.clone(),
+            mounted: mounted.clone(),
+            fail_mount: false,
+        };
+        let plan = plan("firefox", LifecycleMode::Ephemeral);
+        // Two independent sessions model two `tiny-apk` processes sharing /run.
+        let mut process_a = SharedSession::new(&dir);
+        let mut process_b = SharedSession::new(&dir);
+
+        assert_eq!(process_a.acquire(&mut ops_a, &probe, &plan).unwrap(), 1);
+        assert!(mounted.get());
+        assert_eq!(process_b.acquire(&mut ops_b, &probe, &plan).unwrap(), 2);
+        assert_eq!(log.borrow().iter().filter(|l| l.starts_with("mount")).count(), 1);
+
+        // First user exits: must NOT unmount because one reference remains.
+        let (remaining, unmounted) = process_a.release(&mut ops_a, &probe, &plan).unwrap();
+        assert_eq!(remaining, 1);
+        assert!(!unmounted);
+        assert!(mounted.get());
+        assert_eq!(log.borrow().iter().filter(|l| l.starts_with("umount")).count(), 0);
+
+        // Last user exits: exactly now the mount goes away.
+        let (remaining, unmounted) = process_b.release(&mut ops_b, &probe, &plan).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(unmounted);
+        assert!(!mounted.get());
+        assert_eq!(log.borrow().iter().filter(|l| l.starts_with("umount")).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_session_recovers_stale_mount_and_stale_counter() {
+        // Counter 0 but mountpoint still mounted: reuse, then unmount at zero.
+        let dir = unique_dir("stale-mount");
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mounted = Rc::new(Cell::new(true));
+        let probe = TrackingProbe {
+            mounted: mounted.clone(),
+        };
+        let mut ops = TrackingOps {
+            log: log.clone(),
+            mounted: mounted.clone(),
+            fail_mount: false,
+        };
+        let mut session = SharedSession::new(&dir);
+        let plan = plan("pkg", LifecycleMode::Ephemeral);
+        assert_eq!(session.acquire(&mut ops, &probe, &plan).unwrap(), 1);
+        assert_eq!(log.borrow().iter().filter(|l| l.starts_with("mount")).count(), 0);
+        let (remaining, unmounted) = session.release(&mut ops, &probe, &plan).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(unmounted);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Counter > 0 but mountpoint gone: the stale refs are reset and the
+        // first new user mounts again.
+        let dir = unique_dir("stale-counter");
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mounted = Rc::new(Cell::new(false));
+        let probe = TrackingProbe {
+            mounted: mounted.clone(),
+        };
+        let mut ops = TrackingOps {
+            log: log.clone(),
+            mounted: mounted.clone(),
+            fail_mount: false,
+        };
+        let mut session = SharedSession::new(&dir);
+        session.refs().acquire(&plan.mount_key()).unwrap();
+        session.refs().acquire(&plan.mount_key()).unwrap();
+        assert_eq!(
+            session.acquire(&mut ops, &probe, &plan).unwrap(),
+            1,
+            "stale counter must be reset, not inherited"
+        );
+        assert_eq!(log.borrow().iter().filter(|l| l.starts_with("mount")).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_session_rolls_back_ref_on_mount_failure() {
+        let dir = unique_dir("mount-fail");
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mounted = Rc::new(Cell::new(false));
+        let probe = TrackingProbe {
+            mounted: mounted.clone(),
+        };
+        let mut ops = TrackingOps {
+            log,
+            mounted,
+            fail_mount: true,
+        };
+        let mut session = SharedSession::new(&dir);
+        let plan = plan("broken", LifecycleMode::Ephemeral);
+        assert!(session.acquire(&mut ops, &probe, &plan).is_err());
+        assert_eq!(session.refs().count(&plan.mount_key()).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

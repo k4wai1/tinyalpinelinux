@@ -14,6 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const NEWROOT: &str = "/newroot";
 const RUNTIME: &str = "/run/tinyalpine";
 const BOOTED_MARKER: &str = "/run/tinyalpine/booted";
+// Second marker written into the composed (overlay) root. Unlike the /run
+// marker it survives the root move and lets stage 2 be detected even if /run
+// is reset, provided the overlay root itself is mounted.
+const ROOT_BOOTED_MARKER: &str = "/etc/tinyalpine/.booted";
 const STAGE2_INIT: &str = "/etc/tinyalpine/rc.init";
 
 const LOOP_SET_FD: libc::c_ulong = 0x4C00;
@@ -391,6 +395,7 @@ struct Cmdline {
     persist: Option<String>,
     persist_fstype: Option<String>,
     init: Option<String>,
+    stage: Option<u32>,
 }
 
 fn parse_cmdline(text: &str) -> Cmdline {
@@ -407,6 +412,10 @@ fn parse_cmdline(text: &str) -> Cmdline {
         } else if let Some(v) = token.strip_prefix("tinyalpine.persist=") {
             if !v.is_empty() {
                 cmd.persist = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("tinyalpine.stage=") {
+            if let Ok(stage) = v.parse::<u32>() {
+                cmd.stage = Some(stage);
             }
         } else if let Some(v) = token.strip_prefix("tinyalpine.init=") {
             if !v.is_empty() {
@@ -781,11 +790,49 @@ fn mount_devices(root: &Path) {
     }
 }
 
-fn mark_booted() -> io::Result<()> {
-    if let Some(parent) = Path::new(BOOTED_MARKER).parent() {
+fn write_marker(path: &str) -> io::Result<()> {
+    if let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(BOOTED_MARKER, b"1\n")
+    fs::write(path, b"1\n")
+}
+
+fn mark_booted() -> io::Result<()> {
+    write_marker(BOOTED_MARKER)?;
+    // Best effort: /etc lives on the volatile overlay upper and should be
+    // writable, but a failure must not prevent the hand-off to stage 2.
+    if let Err(error) = write_marker(ROOT_BOOTED_MARKER) {
+        warn(&format!(
+            "cannot write stage2 root marker {ROOT_BOOTED_MARKER}: {error}"
+        ));
+    }
+    Ok(())
+}
+
+/// True when `/` is the composed overlay/SquashFS root rather than the
+/// ramfs used by the initramfs. Stage 2 is only entered once this holds.
+fn root_is_composed() -> bool {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let _source = fields.next();
+        match (fields.next(), fields.next()) {
+            (Some("/"), Some("overlay")) | (Some("/"), Some("squashfs")) => true,
+            _ => false,
+        }
+    })
+}
+
+/// Pure stage-2 decision, kept separate so it can be unit-tested.
+fn detect_stage2(
+    cmdline_stage2: bool,
+    runtime_marker: bool,
+    root_marker: bool,
+    root_composed: bool,
+) -> bool {
+    root_composed && (cmdline_stage2 || runtime_marker || root_marker)
 }
 
 fn switch_root(real_init: &str) -> io::Result<()> {
@@ -830,6 +877,9 @@ fn switch_root(real_init: &str) -> io::Result<()> {
 }
 
 fn stage2() -> Result<(), InitError> {
+    if !root_is_composed() {
+        warn("stage2 requested but / is not an overlay/SquashFS mount");
+    }
     info("TinyAlpine init stage2: root already composed, handing over");
     if Path::new(STAGE2_INIT).is_file() {
         info(&format!("exec stage2 init {STAGE2_INIT}"));
@@ -843,7 +893,9 @@ fn stage2() -> Result<(), InitError> {
 }
 
 fn run() -> Result<(), InitError> {
-    if Path::new(BOOTED_MARKER).exists() {
+    // Fast path: in stage 2 /run is already the composed root's tmpfs.
+    let runtime_marker = Path::new(BOOTED_MARKER).exists();
+    if runtime_marker {
         return stage2();
     }
     info("starting TinyAlpine early init");
@@ -851,13 +903,24 @@ fn run() -> Result<(), InitError> {
         warn("not running as PID 1; continuing for test/debug purposes");
     }
     early_mounts().ctx("early mounts")?;
+    let cmdline_text = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let cmd = parse_cmdline(&cmdline_text);
+    // Robust stage-2 detection for the second exec of this binary from the
+    // composed root: cmdline flag, root marker or runtime marker, but only
+    // when / is actually the overlay/SquashFS root.
+    if detect_stage2(
+        cmd.stage == Some(2),
+        runtime_marker,
+        Path::new(ROOT_BOOTED_MARKER).exists(),
+        root_is_composed(),
+    ) {
+        return stage2();
+    }
     match setup_zram() {
         Ok(Some(device)) => info(&format!("zram ready: {device}")),
         Ok(None) => warn("no zram device configured"),
         Err(e) => warn(&format!("zram setup failed: {e}")),
     }
-    let cmdline_text = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    let cmd = parse_cmdline(&cmdline_text);
     let real_init = cmd
         .init
         .clone()
@@ -937,6 +1000,28 @@ mod tests {
     fn cmdline_respects_generic_init() {
         let cmd = parse_cmdline("init=/bin/sh");
         assert_eq!(cmd.init.as_deref(), Some("/bin/sh"));
+    }
+
+    #[test]
+    fn cmdline_parses_stage_flag() {
+        assert_eq!(parse_cmdline("tinyalpine.stage=2").stage, Some(2));
+        assert_eq!(parse_cmdline("tinyalpine.stage=one").stage, None);
+        assert_eq!(parse_cmdline("").stage, None);
+    }
+
+    #[test]
+    fn stage2_requires_a_composed_root() {
+        // Any marker/flag alone is not enough: the overlay must be mounted.
+        assert!(!detect_stage2(true, false, false, false));
+        assert!(!detect_stage2(false, true, false, false));
+        assert!(!detect_stage2(false, false, true, false));
+        assert!(detect_stage2(true, false, false, true));
+        assert!(detect_stage2(false, true, false, true));
+        assert!(detect_stage2(false, false, true, true));
+        // No signal at all stays in stage 1 even on an overlay root.
+        assert!(!detect_stage2(false, false, false, true));
+        // And an uncomposed root with no signals stays in stage 1.
+        assert!(!detect_stage2(false, false, false, false));
     }
 
     #[test]

@@ -13,6 +13,36 @@ export PATH
 mkdir -p /dev /media /ext
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
+# Load any bundled kernel modules. The Sprint 4 kernel has ATA/AHCI as modules
+# (=m), so /dev/sr0 only appears after libata/libahci/ahci are loaded. Modules
+# are flat in /lib/modules/tinyalpine and loaded with explicit insmod paths;
+# several passes resolve dependency order (libata before libahci before ahci)
+# without needing modprobe/modules.dep.
+load_modules() {
+    moddir=/lib/modules/tinyalpine
+    [ -d "$moddir" ] || return 0
+    pass=0
+    while [ "$pass" -lt 6 ]; do
+        for mod in "$moddir"/*.ko; do
+            [ -e "$mod" ] || continue
+            if insmod "$mod" 2>/dev/null; then
+                rm -f "$mod"
+            fi
+        done
+        set -- "$moddir"/*.ko
+        if [ -e "$1" ]; then pending=$#; else pending=0; fi
+        [ "$pending" -eq 0 ] && break
+        pass=$((pass + 1))
+    done
+    if [ "$pending" -ne 0 ]; then
+        echo "tinyalpine: $pending kernel module(s) could not be loaded" >&2
+        for mod in "$moddir"/*.ko; do
+            [ -e "$mod" ] && echo "  $mod" >&2
+        done
+    fi
+}
+load_modules
+
 found=0
 tries=0
 while [ "$tries" -lt 30 ]; do

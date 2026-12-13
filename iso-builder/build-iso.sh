@@ -19,9 +19,14 @@
 #                  the medium and hands over to core-rs init. Requires
 #                  CONFIG_ISO9660_FS=y (or the module inside the initramfs).
 #
+# Kernel modules (--module FILE) are forwarded to build-initramfs.sh so the
+# initramfs can carry drivers the kernel ships as =m (e.g. ATA/AHCI for a real
+# -cdrom boot).
+#
 # Usage:
 #   build-iso.sh --kernel FILE --init FILE --busybox FILE \
 #                (--root FILE | --root-dir DIR) [--extension FILE]... \
+#                [--module FILE]... \
 #                [--medium] [--kernel-config FILE] [options]
 #
 # Exit codes: 0 ok, 1 verification error, 2 usage error, 3 missing tools.
@@ -55,6 +60,7 @@ ALLOW_UNKNOWN_ISO=0
 MAX_EMBED_BYTES=134217728
 VOLID="TINYALPINE"
 EXTS=()
+MODULES=()
 
 SYSLINUX_DIR="${SYSLINUX_DIR:-}"
 if [ -z "$SYSLINUX_DIR" ]; then
@@ -77,6 +83,7 @@ while [ $# -gt 0 ]; do
     -r|--root)        [ $# -ge 2 ] || ta_die "--root needs a value" 2; ROOT="$2"; shift ;;
     --root-dir)       [ $# -ge 2 ] || ta_die "--root-dir needs a value" 2; ROOT_DIR="$2"; shift ;;
     -e|--extension)   [ $# -ge 2 ] || ta_die "--extension needs a value" 2; EXTS+=("$2"); shift ;;
+    -m|--module)      [ $# -ge 2 ] || ta_die "--module needs a value" 2; MODULES+=("$2"); shift ;;
     --kernel-config)  [ $# -ge 2 ] || ta_die "--kernel-config needs a value" 2; KERNEL_CONFIG="$2"; shift ;;
     -o|--out)         [ $# -ge 2 ] || ta_die "--out needs a value" 2; OUT_DIR="$2"; shift ;;
     --scratch)        [ $# -ge 2 ] || ta_die "--scratch needs a value" 2; SCRATCH="$2"; shift ;;
@@ -214,6 +221,10 @@ build_initramfs() {
       ta_die "embedded extensions total $total bytes > $MAX_EMBED_BYTES; use --medium (needs ISO9660=y) or --allow-large-embed"
     fi
   fi
+  local module
+  for module in "${MODULES[@]}"; do
+    args+=(--module "$module")
+  done
   ta_log "building initramfs ($MODE layout)"
   SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" bash "$SCRIPT_DIR/build-initramfs.sh" "${args[@]}"
 }
@@ -354,9 +365,12 @@ write_manifest() {
     echo "init         $(basename "$INIT_BIN") $(ta_sha256 "$INIT_BIN") $(stat -c '%s' "$INIT_BIN")"
     echo "busybox      $(basename "$BUSYBOX") $(ta_sha256 "$BUSYBOX") $(stat -c '%s' "$BUSYBOX")"
     echo "root         $(basename "$ROOT") $(ta_sha256 "$ROOT") $(ta_sqfs_bytes "$ROOT")"
-    local ext
+    local ext module
     for ext in "${EXTS[@]}"; do
       echo "extension    $(basename "$ext") $(ta_sha256 "$ext") $(ta_sqfs_bytes "$ext")"
+    done
+    for module in "${MODULES[@]}"; do
+      echo "module       $(basename "$module") $(ta_sha256 "$module") $(stat -c '%s' "$module")"
     done
     echo "xorriso      $(xorriso -version 2>&1 | awk 'NR == 1 {print}')"
     if ta_have mksquashfs; then
