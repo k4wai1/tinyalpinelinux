@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Rutas con estado mutable que requieren OverlayFS / montajes dedicados.
 //!
 //! En TinyAlpine el `lowerdir` (SquashFS) es de solo lectura. Toda escritura

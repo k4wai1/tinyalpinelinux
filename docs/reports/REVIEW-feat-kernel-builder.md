@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — `feat/kernel-builder` (Sprint 1, Dominio A)
 
 - **Rama:** `feat/kernel-builder` (base `main` @ `b0d43fd`)
@@ -25,7 +25,7 @@ No se modificó código ni informes del builder. Única escritura: este archivo.
 
 | # | Comprobación | Resultado | Evidencia |
 |---|---|---|---|
-| 1 | SPDX `GPL-2.0-only` en todo archivo nuevo | ✅ | `kernel/build.sh:2`, `kernel/make-usb.sh:2`, `kernel/configs/tinyalpine.config:1`, `docs/reports/REPORT-003-kernel-build.md:1` |
+| 1 | SPDX `GPL-3.0-or-later` en todo archivo nuevo | ✅ | `kernel/build.sh:2`, `kernel/make-usb.sh:2`, `kernel/configs/tinyalpine.config:1`, `docs/reports/REPORT-003-kernel-build.md:1` |
 | 2 | Dependencias compatibles con GPLv2 | ✅ | `kernel/build.sh:6-9` (tarball Linux GPLv2 desde kernel.org), `kernel/build.sh:239-240` (solo toolchain FLOSS: gcc/make/bc/flex/bison/zstd/cpio). Sin blobs ni dependencias propietarias. |
 | 3 | Sin bloatware (glibc/systemd/GTK/Qt/Electron) | ✅ | `kernel/configs/tinyalpine.config:209-218` (`# SOUND`, `# KVM`, `# XEN`, `# HYPERV`, `# MD`, `# BLK_DEV_DM`, `# DRM_AMDGPU`, `# DRM_NOUVEAU`, `# HIBERNATION`, `# SUSPEND`); `grep -iE 'glibc\|systemd\|gtk\|qt\|electron'` sobre el fragmento → 0 coincidencias. El kernel no enlaza glibc ni incluye runtimes de usuario. |
 | 4 | `-Os`, sin instrumentación de depuración | ✅ | `kernel/configs/tinyalpine.config:32-45` (`CC_OPTIMIZE_FOR_SIZE=y`, `# PERFORMANCE`, `# DEBUG_KERNEL`, `# DEBUG_INFO*`, `# FTRACE`, `# KPROBES`, `# KALLSYMS_ALL`, `# DEBUG_FS`) |

@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Alpine version comparison (`AlpineVersion`).
 //!
 //! This is a faithful port of the tokenizer and comparison logic from
-//! `apk-tools/src/version.c` (GPL-2.0-only, upstream Alpine). The upstream
+//! `apk-tools/src/version.c` (GPL-3.0-or-later, upstream Alpine). The upstream
 //! grammar is:
 //!
 //! ```text

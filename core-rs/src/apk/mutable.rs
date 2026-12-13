@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Mutable path table shared by `tiny-apk` and `tiny-persist`.
 //!
 //! The lower SquashFS layers are read-only. Every write must land either in the

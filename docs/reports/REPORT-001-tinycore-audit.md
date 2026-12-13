@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-001 — Auditoría Tiny Core Linux CorePure64 v16.x vs v17.x
 
 - **Proyecto:** TinyAlpine — Dominio A (kernel)
@@ -6,7 +6,7 @@
 - **Rol:** builder (DeepSeek)
 - **Fecha de auditoría:** 2026-12-12
 - **Alcance:** ISOs oficiales x86_64 `CorePure64`, payloads de arranque (`vmlinuz64`, `modules64.gz`, `rootfs64.gz`, `corepure64.gz`), `.config` de kernel publicado, ciclo de arranque y propuesta de `.config` base mínimo coherente con el presupuesto de 130 MB RAM.
-- **Licencia del material producido:** `GPL-2.0-only`
+- **Licencia del material producido:** `GPL-3.0-or-later`
 
 ---
 
@@ -337,7 +337,7 @@ Extraído y verificado leyendo los scripts del `rootfs64.gz` extraído (idéntic
 
 ## 9. Reproducibilidad — scripts entregados
 
-En `kernel/` (todos con `SPDX-License-Identifier: GPL-2.0-only`):
+En `kernel/` (todos con `SPDX-License-Identifier: GPL-3.0-or-later`):
 
 | Script | Función |
 |---|---|

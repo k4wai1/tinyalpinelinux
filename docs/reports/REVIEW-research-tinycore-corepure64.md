@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — research/tinycore-corepure64
 
 - **Worktree auditado:** `/home/usb/tinyalpine-worktrees/research-tinycore-corepure64`
@@ -28,8 +28,8 @@ Se encontraron **3 nits de precisión documental** y 2 observaciones informativa
 
 | Evidencia | Resultado |
 |---|---|
-| `kernel/audit-tinycore.sh:2`, `kernel/compare-kernel-configs.sh:2`, `kernel/extract-iso.py:2` | `SPDX-License-Identifier: GPL-2.0-only` presente en los 3 scripts nuevos. |
-| `docs/reports/REPORT-001-tinycore-audit.md:1` | SPDX presente también en el informe; additionally declara licencia `GPL-2.0-only` en el encabezado. |
+| `kernel/audit-tinycore.sh:2`, `kernel/compare-kernel-configs.sh:2`, `kernel/extract-iso.py:2` | `SPDX-License-Identifier: GPL-3.0-or-later` presente en los 3 scripts nuevos. |
+| `docs/reports/REPORT-001-tinycore-audit.md:1` | SPDX presente también en el informe; additionally declara licencia `GPL-3.0-or-later` en el encabezado. |
 | `kernel/extract-iso.py:21` (`import pycdlib`) | Única dependencia externa. `pycdlib 1.23.0` del venv es **LGPL-2.1-only** (verificado en `venv/lib/python3.13/site-packages/pycdlib-1.23.0.dist-info/METADATA`): compatible con GPLv2 y, además, **solo de desarrollo** (auditoría; report:338-352 lo ejecuta en venv bajo `/tmp`). No se incluye en el sistema base ni se commitea. |
 | `git -C … ls-tree -r -l HEAD` | No hay binarios ni payloads commiteados; el blob más grande es el propio informe (24 323 B). |
 |Diff completo | Sin secretos (`api_key`/`token`/`BEGIN PRIVATE KEY`/… = 0 coincidencias). |

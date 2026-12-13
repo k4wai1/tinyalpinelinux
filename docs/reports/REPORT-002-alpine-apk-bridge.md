@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-002 — Puente Alpine Linux (musl + apk) → TinyAlpine
 
 - **Rama:** `research/alpine-musl-apk`
