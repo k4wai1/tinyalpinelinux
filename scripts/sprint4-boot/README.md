@@ -67,13 +67,34 @@ scripts/sprint4-boot/run-text-512mb.sh
 scripts/sprint4-boot/run-desktop-512mb.sh
 ```
 
-## Why direct kernel boot instead of `-cdrom`
+Sprint 5 adds the real hybrid-ISO paths (`-cdrom`, not a direct kernel boot):
+
+```sh
+TA_QEMU_TIMEOUT=180 scripts/sprint4-boot/run-iso-bios-512mb.sh evidence/
+TA_QEMU_TIMEOUT=180 scripts/sprint4-boot/run-iso-uefi-512mb.sh evidence/
+```
+
+`run-iso-bios-512mb.sh` boots SeaBIOS → El Torito/GRUB; `run-iso-uefi-512mb.sh`
+boots OVMF (read-only CODE + writable VARS copy) → GRUB. Both grep the serial
+log for the boot markers and forbid a kernel panic. See
+`docs/reports/REPORT-013-hybrid-iso-and-tui-e2e.md`.
+
+## ATA/AHCI modules for a real `-cdrom` boot
 
 The 6.18.67 kernel is built with `CONFIG_ATA=m`, `CONFIG_SATA_AHCI=m` and
-`CONFIG_ATA_PIIX=m`, while the medium initramfs ships no modules. A QEMU
-`-cdrom` (IDE/SATA) is therefore invisible to the guest. The harnesses attach
-the ISO as a virtio-blk disk (`CONFIG_VIRTIO_BLK=y`) and boot the kernel and
-initramfs directly; `iso-builder/initramfs/init-media.sh` then mounts
-`/dev/vda` as ISO9660 and binds `/ext` for the Rust init. Booting the same ISO
-through BIOS/GRUB on real hardware still needs the ATA/AHCI drivers available
-to the initramfs (follow-up).
+`CONFIG_ATA_PIIX=m`, so a QEMU `-cdrom` (IDE/SATA) only appears once those
+modules are loaded. Pass them to the ISO builder and they are unpacked into
+`/lib/modules/tinyalpine` inside the initramfs:
+
+```sh
+iso-builder/build-iso.sh ... --medium \
+  --module modules/.../libata.ko.zst \
+  --module modules/.../libahci.ko.zst \
+  --module modules/.../ahci.ko.zst \
+  --module modules/.../ata_piix.ko.zst
+```
+
+`init-media.sh` loads them with repeated `insmod` passes (dependency order),
+then mounts the boot medium as ISO9660 and binds `/ext`. The older direct-boot
+harnesses (`run-text-512mb.sh`, `run-desktop-512mb.sh`) remain useful because
+they avoid the ATA dependency entirely by attaching the ISO as virtio-blk.
