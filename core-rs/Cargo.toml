@@ -21,8 +21,16 @@ path = "src/bin/init.rs"
 name = "tiny-persist"
 path = "src/bin/tiny-persist.rs"
 
+[[bin]]
+name = "tiny-apk"
+path = "src/bin/tiny-apk.rs"
+
 [dependencies]
 libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
 
 [profile.release]
 opt-level = "z"
