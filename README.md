@@ -133,12 +133,12 @@ verificar el SHA-256 releído. Ver [`kernel/make-usb.sh`](kernel/make-usb.sh).
 
 ## Licencia
 
-TinyAlpine se distribuye bajo **GNU General Public License v2.0**
+TinyAlpine se distribuye bajo **GNU General Public License v3.0 or later**
 (`GPL-3.0-or-later`). Todo archivo propio lleva la cabecera
 `SPDX-License-Identifier: GPL-3.0-or-later`. El texto de la licencia está en
-<https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>. Las dependencias de
+<https://www.gnu.org/licenses/gpl-3.0.html>. Las dependencias de
 terceros conservan sus licencias originales y se agregan como componentes
-separados, no enlazados con el código GPL-3.0-or-later-only: Rust (MIT/Apache-2.0),
+separados, no enlazados con el código `GPL-3.0-or-later`: Rust (MIT/Apache-2.0),
 Docker (Apache-2.0), Alpine (varias licencias libres) y OpenCode (MIT). El
 toolchain empaquetado incluye `gcc`/`g++` **GPLv3+ con excepción de runtime**;
 son herramientas ejecutables independientes, por lo que su agregación no
