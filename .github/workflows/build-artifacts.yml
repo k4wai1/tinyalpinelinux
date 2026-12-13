@@ -39,7 +39,7 @@ jobs:
         env:
           TINYALPINE_SCRATCH: ${{ runner.temp }}/kbuild
         run: |
-          ./kernel/build.sh -j"$(nproc)" --version "${{ inputs.kernel_version || '6.18.67' }}"
+          ./kernel/build.sh -j "$(nproc)" --version "${{ inputs.kernel_version || '6.18.67' }}"
           echo "--- outputs ---"
           ls -lh "$TINYALPINE_SCRATCH/out"
       - name: Upload kernel artifact
