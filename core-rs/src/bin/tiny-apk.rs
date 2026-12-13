@@ -34,7 +34,9 @@ use apk::container::{
 };
 use apk::index::{parse_apkindex, Dependency, IndexEntry};
 use apk::layer::{build_layer, ensure_disk_staging};
-use apk::modes::{EphemeralPlan, EphemeralSession, LifecycleMode, ModeTable, MountOps};
+use apk::modes::{
+    EphemeralPlan, LifecycleMode, ModeTable, MountOps, ProcMounts, SharedSession,
+};
 use apk::resolver::{RepoIndex, RepoPolicy, ResolveRequest, Resolver};
 use apk::search;
 use std::collections::BTreeSet;
@@ -47,6 +49,7 @@ const DEFAULT_CACHE: &str = "/var/cache/apk/tinyapk";
 const DEFAULT_KEYS: &str = "/etc/apk/keys";
 const DEFAULT_ARCH: &str = "x86_64";
 const DEFAULT_STATE: &str = "/var/lib/tinyapk";
+const DEFAULT_REFS: &str = "/run/tiny-apk";
 
 fn main() {
     if let Err(message) = run() {
@@ -639,9 +642,14 @@ fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
         ));
     }
 
+    // The reference counter lives in /run/tiny-apk so that concurrent
+    // processes sharing a mount cannot race into an early unmount. The
+    // counter is flock-protected; stale mounts/counters are recovered inside
+    // SharedSession.
     let mut ops = SystemMountOps;
-    let mut session = EphemeralSession::new();
-    let outcome = session.run(&mut ops, &plan)?;
+    let probe = ProcMounts;
+    let mut session = SharedSession::new(DEFAULT_REFS);
+    let outcome = session.run(&mut ops, &probe, &plan)?;
 
     let path = parsed.state.join("modes");
     let mut table = ModeTable::load(&path)?;

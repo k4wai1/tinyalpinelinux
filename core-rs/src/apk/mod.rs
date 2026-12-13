@@ -40,7 +40,8 @@ pub use index::{
 };
 pub use layer::{LayerSpec, MountPolicy, OverlayPlan, UpperSpec};
 pub use modes::{
-    EphemeralPlan, EphemeralSession, LifecycleMode, ModeTable, MountOps, MountRefs, SessionOutcome,
+    FileRefStore, EphemeralPlan, EphemeralSession, LifecycleMode, ModeTable, MountOps, MountProbe,
+    MountRefs, ProcMounts, SessionOutcome, SharedSession,
 };
 pub use mutable::{classify, policy_for, PathClass};
 pub use resolver::{
