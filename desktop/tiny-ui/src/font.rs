@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Access to the embedded 8x8 bitmap font.
 //!
-//! `font8x8` is MIT licensed (GPLv2-compatible) and ships the glyph data as
+//! `font8x8` is MIT licensed (compatible with GPL-3.0-or-later) and ships the glyph data as
 //! plain bytes, so no fontconfig, FreeType, Pango or Cairo is required. Only
 //! the Basic Latin subset is used; non-ASCII characters render as `?`.
 
