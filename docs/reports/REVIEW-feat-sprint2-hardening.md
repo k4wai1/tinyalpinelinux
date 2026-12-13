@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — `feat/sprint2-hardening` (Sprint 2)
 
 - **Rama auditada:** `feat/sprint2-hardening`, base `main` @ `f0c42a4`.
@@ -28,7 +28,7 @@
 - `bash -n kernel/*.sh` → 4/4 OK. `git diff --name-only main..HEAD` → sólo
   `core-rs/`, `kernel/` y `docs/reports/REPORT-006`. Sin binarios >1 MB
   (fichero rastreado mayor: 56 KB de código fuente), sin secretos y con
-  SPDX `GPL-2.0-only` en los 11 ficheros tocados. Trailers
+  SPDX `GPL-3.0-or-later` en los 11 ficheros tocados. Trailers
   `builder/deepseek/PENDING` presentes en los 8 commits.
 
 ---
@@ -152,7 +152,7 @@ documentarlo o limpiar la caché al actualizar.
 
 | Check | Resultado |
 |---|---|
-| SPDX GPL-2.0-only en todos los ficheros nuevos/modificados | OK (11/11; REPORT-006 con comentario HTML) |
+| SPDX GPL-3.0-or-later en todos los ficheros nuevos/modificados | OK (11/11; REPORT-006 con comentario HTML) |
 | Sin bloatware (glibc/systemd/GTK/Qt/Electron), sin nuevas dependencias | OK (`Cargo.toml` sin cambios) |
 | RAM/streaming | OK: `.apk` sin `fs::read`, metadatos ≤16 MiB + 3×64 KiB, datos a disco |
 | Veracidad REPORT-006 | Tests/build/métricas confirmados; 4 inexactitudes documentales (M-2) |

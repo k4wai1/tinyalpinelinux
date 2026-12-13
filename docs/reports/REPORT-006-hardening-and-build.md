@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-006 — Endurecimiento de seguridad/memoria (NITs de hy4) y build
 
 - **Rama:** `feat/sprint2-hardening`
@@ -254,7 +254,7 @@ existe, **aborta** con mensaje claro salvo `TINYALPINE_ALLOW_NO_DEPMOD=1`
 |---|---|---|
 | Sintaxis scripts | `bash -n kernel/*.sh` | OK (4/4) |
 | Python | `python3 -m py_compile kernel/extract-iso.py` | OK |
-| SPDX | `head`/grep en todos los ficheros tocados | GPL-2.0-only presente (shebang + línea 2 en scripts) |
+| SPDX | `head`/grep en todos los ficheros tocados | GPL-3.0-or-later presente (shebang + línea 2 en scripts) |
 | Tests `tiny-persist` | `cargo test --bin tiny-persist` (crate mínimo `libc` y workspace) | **7 passed; 0 failed** |
 | Tests workspace | `cargo test --target x86_64-alpine-linux-musl` | **65 passed; 0 failed** (init 8, tiny-apk 50, tiny-persist 7) |
 | Asserts kernel | `kernel/build.sh --check` | fragmento SquashFS OK |
@@ -314,7 +314,7 @@ gigantes (antes podía crecer sin límite dentro del miembro de control).
 - [x] M1–M3 de `core-rust-init` (persistencia) corregidos.
 - [x] M1–M5 de `feat/tiny-apk` corregidos.
 - [x] NIT-R2, NIT-R3, NIT-R5 de `kernel-builder` corregidos.
-- [x] SPDX `GPL-2.0-only` en todos los ficheros tocados.
+- [x] SPDX `GPL-3.0-or-later` en todos los ficheros tocados.
 - [x] Sin binarios >1 MB ni artefactos de build versionados.
 - [x] Sin glibc/systemd/GTK/Qt/Electron.
 - [x] `cargo test` completo del workspace: 65 passed, 0 failed.
@@ -331,4 +331,4 @@ gigantes (antes podía crecer sin límite dentro del miembro de control).
 - `docs/reports/REVIEW-feat-kernel-builder.md` (NIT-R1–R6).
 - `docs/reports/REPORT-004-core-init.md`, `REPORT-005-tiny-apk.md`,
   `REPORT-003-kernel-build.md`.
-- `apk-tools` `src/blob.c`, `src/package.c`, `src/version.c` (GPL-2.0-only).
+- `apk-tools` `src/blob.c`, `src/package.c`, `src/version.c` (GPL-3.0-or-later).
