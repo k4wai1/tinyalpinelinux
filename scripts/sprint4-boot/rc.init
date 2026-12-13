@@ -1,0 +1,152 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# TinyAlpine stage-2 init: runs as PID 1 after /sbin/init (Rust) composed the
+# overlay root. Brings up the volatile system, runs the core-rs tools, proves
+# an ephemeral SquashFS loop mount and, with tinyalpine.desktop=1, starts the
+# MangoWC + foot session.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+exec >/dev/console 2>&1
+
+echo
+echo "===== TinyAlpine stage2 init (BusyBox ash, PID $$) ====="
+date -u
+echo "cmdline: $(cat /proc/cmdline)"
+hostname tinyalpine 2>/dev/null || true
+
+echo "--- mounts (root/overlay/tmpfs) ---"
+mount | grep -E ' on / |overlay|squashfs|tmpfs' || true
+
+echo "--- zramctl ---"
+zramctl 2>&1 || cat /sys/block/zram0/disksize 2>/dev/null || true
+
+echo "--- free -m ---"
+free -m
+
+echo "--- virtual block devices ---"
+ls -l /dev/zram0 /dev/loop-control /dev/loop0 /dev/dri 2>&1 || true
+
+echo "--- ephemeral SquashFS loop mount test ---"
+mkdir -p /mnt/test
+LOOPDEV=$(losetup -f --show /usr/share/tinyalpine/test.sqfs 2>/dev/null)
+echo "loop device: ${LOOPDEV:-none}"
+if [ -n "$LOOPDEV" ] && mount -t squashfs -o ro "$LOOPDEV" /mnt/test 2>/dev/null; then
+    cat /mnt/test/hello.txt
+    echo "LOOP_SQUASHFS_OK"
+    umount /mnt/test
+else
+    echo "LOOP_SQUASHFS_FAIL"
+fi
+[ -n "$LOOPDEV" ] && losetup -d "$LOOPDEV" 2>/dev/null || true
+
+echo "--- tiny-sys zram ---"
+tiny-sys zram 2>&1 || echo "tiny-sys exit=$?"
+echo "--- tiny-persist help ---"
+tiny-persist --help 2>&1 | head -6 || true
+echo "--- tiny-apk help ---"
+tiny-apk --help 2>&1 | head -6 || true
+echo "--- tiny-net status ---"
+tiny-net status 2>&1 | head -20 || echo "tiny-net exit=$?"
+
+if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
+    echo "===== desktop: MangoWC + foot ====="
+    export XDG_RUNTIME_DIR=/run/user/0
+    mkdir -p "$XDG_RUNTIME_DIR" /run/seatd /run/tinyalpine/log
+    chmod 700 "$XDG_RUNTIME_DIR"
+
+    # wlroots' libinput backend enumerates devices through udev; without a
+    # running udevd the udev database is empty and libinput sees no devices.
+    mkdir -p /run/udev
+    /sbin/udevd --daemon >/run/tinyalpine/log/udevd.log 2>&1 || true
+    /bin/udevadm trigger --action=add >/dev/null 2>&1 || true
+    /bin/udevadm settle --timeout=5 >/dev/null 2>&1 || true
+
+    echo "--- DRM/KMS devices ---"
+    ls -l /dev/dri 2>&1 || true
+    echo "--- evdev input devices ---"
+    ls -l /dev/input 2>&1 || true
+
+    # seatd 0.9.x listens on /run/seatd.sock by default; there is no -s flag.
+    seatd -g root >/run/tinyalpine/log/seatd.log 2>&1 &
+    SEATD_PID=$!
+    i=0
+    while [ "$i" -lt 50 ]; do
+        [ -S /run/seatd.sock ] && break
+        kill -0 "$SEATD_PID" 2>/dev/null || break
+        sleep 0.1; i=$((i+1))
+    done
+    if [ ! -S /run/seatd.sock ]; then
+        echo "seatd did not create /run/seatd.sock"
+        tail -n 20 /run/tinyalpine/log/seatd.log 2>/dev/null || true
+    fi
+    export SEATD_SOCK=/run/seatd.sock LIBSEAT_BACKEND=seatd
+    export WLR_RENDERER=pixman WLR_RENDERER_ALLOW_SOFTWARE=1
+    export TINYALPINE_LOG_DIR=/run/tinyalpine/log
+    MANGO_BIN=/usr/bin/mango PANEL_BIN=/usr/bin/tiny-panel \
+        LAUNCHER_BIN=/usr/bin/tiny-launcher PANEL_CONFIG=/etc/tinyalpine/desktop.conf \
+        LAUNCHER_CONFIG=/etc/tinyalpine/launcher.conf \
+        MANGO_CONFIG=/etc/tinyalpine/mango/config.conf \
+        /usr/bin/tinyalpine-session &
+    SESSION_PID=$!
+
+    sock=; i=0
+    while [ "$i" -lt 100 ]; do
+        sock=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -1)
+        [ -n "$sock" ] && break
+        kill -0 "$SESSION_PID" 2>/dev/null || break
+        sleep 0.2; i=$((i+1))
+    done
+    if [ -n "$sock" ]; then
+        # A socket may appear just before the compositor aborts; require the
+        # session and the socket to still be alive one second later.
+        sleep 1
+        if ! kill -0 "$SESSION_PID" 2>/dev/null || [ ! -S "$sock" ]; then
+            sock=
+        fi
+    fi
+    if [ -n "$sock" ]; then
+        export WAYLAND_DISPLAY=$(basename "$sock")
+        echo "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
+        foot -e /bin/sh -c 'echo "TinyAlpine foot running on MangoWC"; uname -a; echo; free -m; sleep 3600' \
+            >/run/tinyalpine/log/foot.log 2>&1 &
+        FOOT_PID=$!
+        sleep 8
+        echo "--- foot.log ---"
+        head -n 20 /run/tinyalpine/log/foot.log 2>/dev/null || true
+        echo "--- foot process ---"
+        if kill -0 "$FOOT_PID" 2>/dev/null; then
+            echo "foot pid $FOOT_PID alive"
+            grep -E 'Name|State|Threads' "/proc/$FOOT_PID/status" 2>/dev/null || true
+            printf 'wchan: '; cat "/proc/$FOOT_PID/wchan" 2>/dev/null || true; echo
+            ls -l "/proc/$FOOT_PID/fd" 2>/dev/null | head -n 12 || true
+        else
+            echo "foot pid $FOOT_PID exited"
+        fi
+        echo "--- session.log ---"
+        tail -n 30 /run/tinyalpine/log/session.log 2>/dev/null || true
+        echo "--- seatd.log ---"
+        tail -n 10 /run/tinyalpine/log/seatd.log 2>/dev/null || true
+        echo "--- RSS (VmRSS kB) ---"
+        for p in mango tiny-panel foot; do
+            for pid in $(pidof "$p" 2>/dev/null); do
+                echo "$p[$pid]: $(grep VmRSS /proc/$pid/status 2>/dev/null)"
+            done
+        done
+        echo "--- free -m (desktop) ---"
+        free -m
+        echo "DESKTOP_READY"
+    else
+        echo "DESKTOP_FAIL: no Wayland socket"
+        tail -n 40 /run/tinyalpine/log/session.log 2>/dev/null || true
+        echo "--- seatd.log ---"
+        tail -n 20 /run/tinyalpine/log/seatd.log 2>/dev/null || true
+    fi
+    echo "===== desktop test holding (QEMU will be stopped by the harness) ====="
+    while :; do sleep 3600; done
+else
+    echo "===== text console boot verified ====="
+    echo "BOOT_TEXT_OK"
+    sync
+    poweroff -f
+fi
