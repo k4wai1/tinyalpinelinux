@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# glibc-exec - run an ELF binary against the isolated glibc loader.
+#
+# usage: glibc-exec PROGRAM [ARGS...]
+#
+# The loader and its libraries live in /opt/glibc/lib *inside the same
+# SquashFS extension* as this script. The extension root is resolved from the
+# script's own path, so the image can be mounted anywhere (overlay, loopback
+# under /run/tinyalpine/lower, or an unsquashfs test tree) without touching the
+# 100% musl base. Nothing runs until this wrapper is invoked.
+
+set -eu
+
+if [ "$#" -lt 1 ]; then
+    echo "usage: glibc-exec PROGRAM [ARGS...]" >&2
+    exit 2
+fi
+
+case "$0" in
+    */*) self_dir=$(dirname -- "$0") ;;
+    *)   self_dir=$(dirname -- "$(command -v -- "$0")") ;;
+esac
+self=$(CDPATH= cd -- "$self_dir" && pwd -P)
+root=$(CDPATH= cd -- "$self/../.." && pwd -P)
+libdir=${TINYALPINE_GLIBC_LIBDIR:-$root/opt/glibc/lib}
+loader=$libdir/ld-linux-x86-64.so.2
+
+if [ ! -x "$loader" ]; then
+    echo "glibc-exec: loader not found at $loader" >&2
+    echo "glibc-exec: set TINYALPINE_GLIBC_LIBDIR or mount the glibc extension" >&2
+    exit 127
+fi
+
+exec "$loader" --library-path "${libdir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$@"

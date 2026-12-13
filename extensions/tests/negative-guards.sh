@@ -51,6 +51,10 @@ expect_fail "scratch relative" ta_guard_scratch relative
 ln -s "$TMP" "$TMP/link"
 expect_fail "scratch symlink" ta_guard_scratch "$TMP/link"
 
+# The new recipes must reject dangerous scratch paths before touching tools.
+expect_fail "glibc-loader rejects --scratch /" \
+  "$SCRIPT_DIR/../glibc-loader/build-glibc-loader.sh" --scratch /
+
 good="$TMP/good.cfg"
 bad="$TMP/bad.cfg"
 cat > "$good" <<'EOF'
