@@ -405,10 +405,14 @@ install_modules() {
   make -C "$KDIR" O="$BUILD_DIR" modules_install \
     INSTALL_MOD_PATH="$STAGE" >/dev/null || die "modules_install failed"
 
-  local moddir="$STAGE/lib/modules/$VERSION"
+  # The effective release includes CONFIG_LOCALVERSION (e.g. "-tinyalpine"),
+  # so read it from the build instead of assuming it equals $VERSION.
+  local krel moddir
+  krel="$(cat "$BUILD_DIR/include/config/kernel.release" 2>/dev/null || printf '%s' "$VERSION")"
+  moddir="$STAGE/lib/modules/$krel"
   if command -v depmod >/dev/null 2>&1; then
-    log "generating module dependency database with depmod"
-    depmod -b "$STAGE" "$VERSION" || die "depmod failed for $STAGE"
+    log "generating module dependency database with depmod ($krel)"
+    depmod -b "$STAGE" "$krel" || die "depmod failed for $STAGE"
     [ -f "$moddir/modules.dep" ] \
       || die "depmod did not produce $moddir/modules.dep"
     log "modules.dep OK"

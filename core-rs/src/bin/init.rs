@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NEWROOT: &str = "/newroot";
 const RUNTIME: &str = "/run/tinyalpine";
+const BOOTED_MARKER: &str = "/run/tinyalpine/booted";
+const STAGE2_INIT: &str = "/etc/tinyalpine/rc.init";
 
 const LOOP_SET_FD: libc::c_ulong = 0x4C00;
 const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
@@ -779,24 +781,71 @@ fn mount_devices(root: &Path) {
     }
 }
 
+fn mark_booted() -> io::Result<()> {
+    if let Some(parent) = Path::new(BOOTED_MARKER).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(BOOTED_MARKER, b"1\n")
+}
+
 fn switch_root(real_init: &str) -> io::Result<()> {
     let root = Path::new(NEWROOT);
+    // The kernel mounts the initramfs root shared; mount moves into a shared
+    // parent are rejected with EINVAL. Make the whole tree private first.
+    if let Err(e) = mount_fs(
+        None,
+        Path::new("/"),
+        None,
+        libc::MS_REC | libc::MS_PRIVATE,
+        None,
+    ) {
+        warn(&format!("cannot make root mount private: {e}"));
+    }
     move_mounts(root);
     mount_devices(root);
-    let put_old = root.join(".oldroot");
-    fs::create_dir_all(&put_old)?;
     chdir(root)?;
-    pivot_root(".", ".oldroot")?;
-    let old = cstr("/.oldroot")?;
-    unsafe {
-        libc::umount2(old.as_ptr(), libc::MNT_DETACH);
+    // initramfs is rootfs: it can be neither pivot_root()ed nor unmounted
+    // (Documentation/filesystems/ramfs-rootfs-initramfs.rst). Move the newly
+    // composed root onto / instead, then chroot into it.
+    if let Err(e) = mount_fs(Some(NEWROOT), Path::new("/"), None, libc::MS_MOVE, None) {
+        warn(&format!("cannot move {NEWROOT} onto /: {e}; trying pivot_root"));
+        let put_old = root.join(".oldroot");
+        fs::create_dir_all(&put_old)?;
+        pivot_root(NEWROOT, "/newroot/.oldroot")?;
+        let old = cstr("/.oldroot")?;
+        unsafe {
+            libc::umount2(old.as_ptr(), libc::MNT_DETACH);
+        }
+    }
+    let dot = cstr(".")?;
+    if unsafe { libc::chroot(dot.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     chdir(Path::new("/"))?;
-    info("pivot_root complete");
+    if let Err(e) = mark_booted() {
+        warn(&format!("cannot write stage2 marker {BOOTED_MARKER}: {e}"));
+    }
+    info("switch root complete");
     exec_real_init(real_init)
 }
 
+fn stage2() -> Result<(), InitError> {
+    info("TinyAlpine init stage2: root already composed, handing over");
+    if Path::new(STAGE2_INIT).is_file() {
+        info(&format!("exec stage2 init {STAGE2_INIT}"));
+        exec_path(STAGE2_INIT, &[STAGE2_INIT]);
+        return Err(InitError::new("stage2", io::Error::last_os_error()));
+    }
+    Err(InitError::new(
+        "stage2",
+        io::Error::new(io::ErrorKind::NotFound, format!("{STAGE2_INIT} missing")),
+    ))
+}
+
 fn run() -> Result<(), InitError> {
+    if Path::new(BOOTED_MARKER).exists() {
+        return stage2();
+    }
     info("starting TinyAlpine early init");
     if unsafe { libc::getpid() } != 1 {
         warn("not running as PID 1; continuing for test/debug purposes");
