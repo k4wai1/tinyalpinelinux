@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "tiny-launcher"
+description = "Toolkit-free Wayland application launcher for TinyAlpine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tiny-launcher"
+path = "src/main.rs"
+
+[dependencies]
+tiny-ui = { path = "../tiny-ui" }
+wayland-client.workspace = true
+wayland-protocols-wlr.workspace = true

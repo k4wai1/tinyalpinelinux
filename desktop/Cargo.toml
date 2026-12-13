@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+resolver = "2"
+members = ["tiny-ui", "tiny-launcher", "tiny-panel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["TinyAlpine Project"]
+repository = "https://example.invalid/tinyalpine"
+publish = false
+
+[workspace.dependencies]
+libc = "0.2"
+memmap2 = "0.9"
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

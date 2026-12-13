@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=TinyAlpine Launcher
+GenericName=Application Launcher
+Comment=Launch applications on the TinyAlpine Wayland desktop
+Exec=tiny-launcher
+Icon=tinyalpine
+Terminal=false
+Categories=System;Utility;
+Keywords=tinyalpine;launcher;run;
+StartupNotify=false
