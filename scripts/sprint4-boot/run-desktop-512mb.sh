@@ -56,8 +56,8 @@ fi
 mon quit
 for _ in $(seq 1 20); do kill -0 "$QPID" 2>/dev/null || break; sleep 0.5; done
 kill "$QPID" 2>/dev/null || true
-wait "$QPID"
-qemu_rc=$?
+qemu_rc=0
+wait "$QPID" || qemu_rc=$?
 if [ "$qemu_rc" -eq 124 ]; then
     state=timeout
     echo "state=$state (hard timeout ${TIMEOUT}s)"
