@@ -14,9 +14,14 @@
 #   media              : only a pre-init wrapper is installed; it mounts the
 #                        boot medium and bind-mounts /media/ext to /ext.
 #
+# Kernel modules (--module FILE) are unpacked (zstd) into /lib/modules/tinyalpine
+# inside the initramfs; init-media.sh insmods them repeatedly until their
+# dependencies resolve. This is how the ATA/AHCI modules (=m in the Sprint 4
+# kernel) become available for a real -cdrom boot.
+#
 # Usage:
 #   build-initramfs.sh --init FILE --busybox FILE [--extension FILE]...
-#                      [--media] --out FILE [--allow-glibc]
+#                      [--module FILE]... [--media] --out FILE [--allow-glibc]
 #
 # Exit codes: 0 ok, 1 verification error, 2 usage error, 3 missing tools.
 
@@ -34,6 +39,7 @@ OUT=""
 MEDIA=0
 ALLOW_GLIBC=0
 EXTS=()
+MODULES=()
 
 usage() {
   awk 'NR == 1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "${BASH_SOURCE[0]}"
@@ -45,6 +51,7 @@ while [ $# -gt 0 ]; do
     --init)          [ $# -ge 2 ] || ta_die "--init needs a value" 2; INIT_BIN="$2"; shift ;;
     --busybox)       [ $# -ge 2 ] || ta_die "--busybox needs a value" 2; BUSYBOX="$2"; shift ;;
     --extension)     [ $# -ge 2 ] || ta_die "--extension needs a value" 2; EXTS+=("$2"); shift ;;
+    --module)        [ $# -ge 2 ] || ta_die "--module needs a value" 2; MODULES+=("$2"); shift ;;
     --media)         MEDIA=1 ;;
     --allow-glibc)   ALLOW_GLIBC=1 ;;
     --out)           [ $# -ge 2 ] || ta_die "--out needs a value" 2; OUT="$2"; shift ;;
@@ -105,7 +112,7 @@ install_busybox() {
   collect_libs "$BUSYBOX"
   for applet in sh mount umount mkdir sleep echo cat ls chmod ln mknod \
                 test "[" "[[" true false poweroff reboot switch_root \
-                findfs blkid dd sync; do
+                insmod modprobe lsmod findfs blkid dd sync rm wc ls; do
     ln -sf busybox "$STAGE/bin/$applet"
   done
   [ -e "$STAGE/bin/sh" ] || ta_die "busybox sh applet not linked"
@@ -133,6 +140,36 @@ install_extensions() {
     if [ -e "$STAGE/ext/$name" ]; then ta_die "duplicate extension name: $name"; fi
     cp -a "$ext" "$STAGE/ext/$name"
     ta_log "embedded extension: $name ($(ta_sqfs_bytes "$ext") bytes)"
+  done
+}
+
+# install_modules MODULE...
+# Unpack each module (zstd-compressed .ko.zst or plain .ko) into
+# /lib/modules/tinyalpine inside the initramfs. The flat directory is on
+# purpose: init-media.sh uses insmod with explicit paths, not modprobe, so
+# modules.dep and the kernel version directory are not required.
+install_modules() {
+  local module name target
+  for module in "${MODULES[@]}"; do
+    [ -f "$module" ] || ta_die "kernel module not found: $module"
+    name="$(basename "$module")"
+    case "$name" in
+      *.ko.zst) name="${name%.zst}" ;;
+      *.ko) ;;
+      *) ta_die "not a kernel module (.ko/.ko.zst): $module" ;;
+    esac
+    case "$name" in
+      *[[:space:]]*) ta_die "module name contains whitespace: $name" ;;
+    esac
+    target="$STAGE/lib/modules/tinyalpine/$name"
+    mkdir -p "$(dirname "$target")"
+    if [ -e "$target" ]; then ta_die "duplicate module name: $name"; fi
+    case "$module" in
+      *.zst) zstd -dc "$module" > "$target" || ta_die "cannot decompress $module" ;;
+      *)     cp -a "$module" "$target" ;;
+    esac
+    [ -s "$target" ] || ta_die "empty module: $target"
+    ta_log "module: $name ($(stat -c '%s' "$target") bytes)"
   done
 }
 
@@ -176,11 +213,21 @@ verify_archive() {
         || ta_die "extension missing from archive: $basename"
     done
   fi
+  if [ "${#MODULES[@]}" -ne 0 ]; then
+    local mod name
+    for mod in "${MODULES[@]}"; do
+      name="$(basename "$mod")"
+      case "$name" in *.ko.zst) name="${name%.zst}" ;; esac
+      grep -qxE "(\./)?lib/modules/tinyalpine/$name" "$WORK/listing" \
+        || ta_die "kernel module missing from archive: $name"
+    done
+  fi
 }
 
 install_busybox
 install_init
 install_extensions
+install_modules
 reproducible_times
 make_cpio
 
