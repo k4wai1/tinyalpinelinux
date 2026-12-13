@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 128" width="460" height="128" role="img" aria-labelledby="tinyalpine-title tinyalpine-desc">
+  <title id="tinyalpine-title">TinyAlpine Logo</title>
+  <desc id="tinyalpine-desc">Minimalist geometric emblem and wordmark for TinyAlpine: an Alpine blue hexagon framing a modular mountain peak and a central core nucleus.</desc>
+
+  <!-- Emblem Mark (can be extracted standalone via #mark) -->
+  <g id="mark">
+    <!-- Alpine Hexagon Base -->
+    <polygon points="116.0,64.0 90.0,109.03 38.0,109.03 12.0,64.0 38.0,18.97 90.0,18.97" fill="#0D597F"/>
+
+    <!-- Primary Alpine Crest Module -->
+    <polygon points="35.13,83.0 64.0,33.0 75.75,53.35 67.12,58.33 64.0,52.92 46.63,83.0" fill="#FFFFFF"/>
+
+    <!-- Detachable Modular Extension Block -->
+    <polygon points="78.0,57.25 92.87,83.0 81.37,83.0 69.38,62.23" fill="#7DD3FC"/>
+
+    <!-- Minimal Volatile Core Nucleus -->
+    <circle cx="64.0" cy="76.5" r="6.5" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Minimalist Technical Wordmark -->
+  <g id="wordmark" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', 'Liberation Sans', sans-serif">
+    <text x="136" y="75" font-size="42" letter-spacing="-0.8" fill="#0F172A">
+      <tspan font-weight="300" fill="#334155">tiny</tspan><tspan font-weight="700" fill="#0D597F">alpine</tspan>
+    </text>
+    <text x="138" y="96" font-size="11.5" font-weight="500" letter-spacing="2.6" fill="#64748B">MODULAR • MUSL • APK</text>
+  </g>
+</svg>

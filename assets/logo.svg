@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 412 128" width="412" height="128" role="img" aria-labelledby="tinyalpine-title tinyalpine-desc">
+  <title id="tinyalpine-title">TinyAlpine</title>
+  <desc id="tinyalpine-desc">Logo minimalista de TinyAlpine: hexágono azul Alpine con cima modular y núcleo central volátil, acompañado del logotipo tipográfico geométrico tinyalpine.</desc>
+
+  
+  <g id="mark">
+    
+    <polygon points="116.0,64.0 90.0,109.03 38.0,109.03 12.0,64.0 38.0,18.97 90.0,18.97" fill="#0D597F" />
+
+    
+    <polygon points="35.13,83.0 64.0,33.0 75.88,53.57 67.25,58.55 64.0,52.92 46.63,83.0" fill="#FFFFFF" />
+
+    
+    <polygon points="78.12,57.47 92.87,83.0 81.37,83.0 69.5,62.45" fill="#7DD3FC" />
+
+    
+    <circle cx="64.0" cy="76.5" r="6.5" fill="#FFFFFF" />
+  </g>
+
+  
+  <g id="wordmark" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    
+    <g stroke="#334155" stroke-width="3.8">
+      <path d="M143 43 V73.5 Q143 80 149.5 80 H152 M136 54 H151" />
+      <path d="M162 54 V80" />
+      <path d="M174 80 V54 M174 63.5 A9 9.5 0 0 1 192 63.5 V80" />
+      <path d="M203 54 L212 79 M221 54 L208.5 88.5 Q206.5 93 201.5 93" />
+    </g>
+    <circle cx="162" cy="44.2" r="2.3" fill="#334155" />
+
+    
+    <g stroke="#0D597F" stroke-width="5.8">
+      <circle cx="247" cy="67" r="12.2" />
+      <path d="M259.2 54.8 V80" />
+      <path d="M273.5 41 V80" />
+      <path d="M287 54.8 V93" />
+      <circle cx="299.2" cy="67" r="12.2" />
+      <path d="M323 54.8 V80" />
+      <path d="M337 80 V54.8 M337 65.5 A10.5 10.5 0 0 1 358 65.5 V80" />
+      <path d="M370 66.5 H393.5 A12.2 12.2 0 1 0 390.57 75.16" />
+    </g>
+    <circle cx="323" cy="43.5" r="3.3" fill="#0D597F" />
+  </g>
+</svg>
