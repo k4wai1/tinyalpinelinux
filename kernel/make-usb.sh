@@ -34,6 +34,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=lib/iso-check.sh
+. "$SCRIPT_DIR/lib/iso-check.sh"
+
 ISO=""
 DEV=""
 ASSUME_YES=0
@@ -52,71 +56,9 @@ usage() {
 }
 
 # ---------------------------------------------------------------------------
-# Hybrid ISO checks (ISO9660 PVD + El Torito + EFI boot image)
+# Hybrid ISO checks (ISO9660 PVD + El Torito + EFI boot image) live in
+# kernel/lib/iso-check.sh so the tests can source them directly.
 # ---------------------------------------------------------------------------
-byte_at() { # file offset
-  od -An -tu1 -j "$2" -N1 "$1" 2>/dev/null | tr -d ' \n'
-}
-
-u32_le_at() { # file offset -> little-endian u32
-  local b0 b1 b2 b3
-  b0="$(byte_at "$1" "$2")"
-  b1="$(byte_at "$1" $(( $2 + 1 )))"
-  b2="$(byte_at "$1" $(( $2 + 2 )))"
-  b3="$(byte_at "$1" $(( $2 + 3 )))"
-  [ -n "$b0" ] && [ -n "$b1" ] && [ -n "$b2" ] && [ -n "$b3" ] || return 1
-  echo $(( b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 ))
-}
-
-has_el_torito_id() { # volume descriptor offset
-  local id
-  id="$(dd if="$1" bs=1 skip=$(( $2 + 7 )) count=32 status=none 2>/dev/null \
-        | tr -d '\000' | sed 's/[[:space:]]*$//')"
-  [ "$id" = "EL TORITO SPECIFICATION" ]
-}
-
-check_hybrid_iso() {
-  local iso="$1" size="$2" base=32768 sector type off catalog
-  local cat_off has_boot=0 has_efi=0 eoff hdr id platform
-
-  for sector in $(seq 0 15); do
-    off=$(( base + sector * 2048 ))
-    [ "$off" -lt "$size" ] || return 1
-    type="$(byte_at "$iso" "$off")"
-    [ "$type" = "255" ] && break
-    if [ "$type" = "0" ] && has_el_torito_id "$iso" "$off"; then
-      catalog="$(u32_le_at "$iso" $(( off + 71 )))" || return 1
-      cat_off=$(( catalog * 2048 ))
-      [ "$cat_off" -gt 0 ] && [ $(( cat_off + 64 )) -le "$size" ] || return 1
-      # Scan the first 16 catalog blocks (validation/default/section entries).
-      for eoff in $(seq 0 15); do
-        off=$(( cat_off + eoff * 32 ))
-        hdr="$(od -An -tu1 -j "$off" -N2 "$iso" 2>/dev/null | tr -s ' ' | sed 's/^ //')"
-        set -- $hdr
-        id="${1:-}"
-        platform="${2:-}"
-        [ "$id" = "1" ] || [ "$id" = "136" ] || continue
-        [ "$id" = "136" ] && has_boot=1
-        if [ "$id" = "1" ] && [ "$platform" = "239" ]; then
-          has_efi=1
-        fi
-      done
-      break
-    fi
-  done
-
-  [ -n "${catalog:-}" ] || { warn "no El Torito boot record found"; return 1; }
-  [ "$has_boot" -eq 1 ] || { warn "El Torito catalog has no bootable entry"; return 1; }
-  # Hybrid UEFI may advertise the ESP through a second El Torito validation
-  # entry (platform 0xEF) or through a GPT header at LBA 1 ("EFI PART").
-  if [ "$has_efi" -eq 0 ]; then
-    if [ "$(dd if="$iso" bs=1 skip=512 count=8 status=none 2>/dev/null)" = "EFI PART" ]; then
-      has_efi=1
-    fi
-  fi
-  [ "$has_efi" -eq 1 ] || { warn "no EFI boot image (El Torito 0xEF entry or GPT)"; return 1; }
-  return 0
-}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -152,8 +94,8 @@ if [ "$FORCE_ISO" -eq 0 ]; then
     abort "no ISO9660 signature at 0x8001 (got '${sig:-none}'); use --force-iso to override"
   fi
   log "ISO9660 signature OK"
-  if ! check_hybrid_iso "$ISO_REAL" "$ISO_SIZE"; then
-    abort "ISO is not a hybrid BIOS/UEFI image (El Torito + EFI boot image required); use --force-iso to override"
+  if ! ta_iso_check_hybrid "$ISO_REAL" "$ISO_SIZE"; then
+    abort "ISO is not a hybrid BIOS/UEFI image (El Torito BIOS+EFI + MBR 0x55AA required); use --force-iso to override"
   fi
   log "hybrid El Torito/EFI boot structure OK"
 fi
