@@ -1,0 +1,23 @@
+# Licensing — Brave Origin is a separate upstream component
+
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+The build scripts, wrapper (`usr/bin/brave-origin`), desktop entry and
+metadata in this extension are licensed **GPL-3.0-or-later**.
+
+The `brave-origin` browser binaries and data are **not** relicensed. They are
+an unmodified official Brave Origin build, distributed under Brave's own
+terms: the open-source Chromium/Brave code is MPL-2.0 and the Brave-specific
+components include proprietary parts. They are aggregated as a separate,
+non-linked component on the same medium, exactly like any other third-party
+application installed next to TinyAlpine.
+
+Upstream license and notice files extracted from the official archive are
+copied into this directory as `upstream-*.LICENSE*`, `upstream-*.NOTICE*`, etc.
+If the archive did not include a license file, this note and the pinned
+upstream URL remain the authoritative reference:
+
+  https://github.com/brave/brave-browser/blob/master/LICENSE
+
+Removing or replacing these notices, or describing Brave as GPL-3.0, is not
+permitted. The TinyAlpine project claims no copyright over Brave.

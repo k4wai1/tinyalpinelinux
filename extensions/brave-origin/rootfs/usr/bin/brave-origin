@@ -1,0 +1,122 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# brave-origin - launch the packaged Brave Origin under the isolated glibc
+# loader. The TinyAlpine base stays musl; glibc lives in the sibling
+# glibc-loader extension (or at /opt/glibc if it is overlaid).
+#
+# Modes (first argument `--mode=X` or TINYALPINE_BRAVE_MODE):
+#   ondemand   default; starts only now, profile under /var/lib/brave-origin
+#   persistent same as ondemand but explicit
+#   ephemeral  throw-away profile under /run, removed on exit
+#
+# The HTTP cache is always forced outside tmpfs. Override the disk/USB location
+# with TINYALPINE_BRAVE_CACHE; paths under /tmp, /run and /dev/shm are rejected.
+
+set -eu
+
+MODE=${TINYALPINE_BRAVE_MODE:-ondemand}
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --mode=*) MODE=${1#--mode=}; shift ;;
+    esac
+fi
+
+case "$MODE" in
+    ondemand|persistent|ephemeral) ;;
+    *) echo "brave-origin: unknown mode '$MODE' (ondemand|persistent|ephemeral)" >&2; exit 2 ;;
+esac
+
+case "$0" in
+    */*) self_dir=$(dirname -- "$0") ;;
+    *)   self_dir=$(dirname -- "$(command -v -- "$0")") ;;
+esac
+SELF=$(CDPATH= cd -- "$self_dir" && pwd -P)
+ROOT=$(CDPATH= cd -- "$SELF/../.." && pwd -P)
+APP=$ROOT/opt/brave-origin/brave
+
+if [ ! -x "$APP" ]; then
+    echo "brave-origin: binary not found at $APP" >&2
+    exit 127
+fi
+
+find_glibc_libdir() {
+    local d
+    if [ -n "${TINYALPINE_GLIBC_LIBDIR:-}" ]; then
+        printf '%s\n' "$TINYALPINE_GLIBC_LIBDIR"
+        return 0
+    fi
+    for d in "$ROOT/../glibc/opt/glibc/lib" /opt/glibc/lib "$ROOT/opt/glibc/lib"; do
+        if [ -x "$d/ld-linux-x86-64.so.2" ]; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+LIBDIR=$(find_glibc_libdir) || {
+    echo "brave-origin: isolated glibc loader not found" >&2
+    echo "brave-origin: mount tinyalpine-glibc-*.sqfs or set TINYALPINE_GLIBC_LIBDIR" >&2
+    exit 127
+}
+LOADER=$LIBDIR/ld-linux-x86-64.so.2
+
+CACHE=${TINYALPINE_BRAVE_CACHE:-/var/cache/brave-origin}
+case "$CACHE" in
+    /tmp|/tmp/*|/run|/run/*|/dev/shm|/dev/shm/*)
+        echo "brave-origin: cache path must not be on tmpfs: $CACHE" >&2
+        echo "brave-origin: set TINYALPINE_BRAVE_CACHE to a disk/USB path" >&2
+        exit 2
+        ;;
+esac
+
+if [ "$MODE" = ephemeral ]; then
+    DATA=$(mktemp -d "${TMPDIR:-/run}/brave-origin.XXXXXX")
+    trap 'rm -rf "$DATA"' EXIT INT TERM HUP
+else
+    DATA=${TINYALPINE_BRAVE_DATA:-/var/lib/brave-origin}
+fi
+
+mkdir -p "$DATA" "$CACHE"
+chmod 0700 "$DATA" "$CACHE"
+
+# Best effort: refuse a cache that lands on tmpfs even if the path looked fine.
+if command -v stat >/dev/null 2>&1; then
+    fstype=$(stat -f -c %T "$CACHE" 2>/dev/null || true)
+    case "$fstype" in
+        tmpfs|ramfs)
+            echo "brave-origin: refusing tmpfs cache ($fstype at $CACHE)" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+# Match the variables the upstream launcher sets so Brave's self-detection and
+# crash handling behave the same.
+export CHROME_WRAPPER="$SELF/brave-origin"
+export CHROME_VERSION_EXTRA="stable"
+export GNOME_DISABLE_CRASH_DIALOG="SET_BY_GOOGLE_CHROME"
+
+# Optional escape hatch for kernels without unprivileged user namespaces.
+if [ "${TINYALPINE_BRAVE_NO_SANDBOX:-0}" = "1" ]; then
+    set -- --no-sandbox "$@"
+fi
+
+run_brave() {
+    "$LOADER" --library-path "$LIBDIR:$ROOT/opt/brave-origin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$APP" \
+        --user-data-dir="$DATA" \
+        --disk-cache-dir="$CACHE" \
+        --disk-cache-size=268435456 \
+        --disable-dev-shm-usage \
+        --ozone-platform=wayland \
+        --password-store=basic \
+        --no-first-run \
+        --no-default-browser-check \
+        "$@"
+}
+
+status=0
+run_brave "$@" || status=$?
+exit "$status"

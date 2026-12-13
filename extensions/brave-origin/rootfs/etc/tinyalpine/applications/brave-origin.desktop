@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Brave Origin
+GenericName=Web Browser
+Comment=Privacy-focused Chromium browser (isolated glibc, ES/EN locales)
+Exec=brave-origin --mode=ondemand
+Icon=brave-browser
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=brave;browser;web;internet;chromium;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=brave-origin

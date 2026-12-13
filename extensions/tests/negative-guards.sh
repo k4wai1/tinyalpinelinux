@@ -54,6 +54,8 @@ expect_fail "scratch symlink" ta_guard_scratch "$TMP/link"
 # The new recipes must reject dangerous scratch paths before touching tools.
 expect_fail "glibc-loader rejects --scratch /" \
   "$SCRIPT_DIR/../glibc-loader/build-glibc-loader.sh" --scratch /
+expect_fail "brave-origin rejects --scratch /etc" \
+  "$SCRIPT_DIR/../brave-origin/build-brave-origin.sh" --scratch /etc
 
 good="$TMP/good.cfg"
 bad="$TMP/bad.cfg"
