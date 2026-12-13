@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! # tiny-apk
 //!
 //! Puente entre el ecosistema de paquetes de Alpine Linux (`musl` + `.apk`) y

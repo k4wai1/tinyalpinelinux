@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Versionado de Alpine (`AlpineVersion`).
 //!
 //! Formato observado en el índice v3.25: `1.38.0-r9`, `26.06-r0`,

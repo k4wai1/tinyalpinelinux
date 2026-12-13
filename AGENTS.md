@@ -1,16 +1,16 @@
 # AGENTS.md — TinyAlpine Orchestration & Engineering Protocol
 
 ## 1. Misión y Restricciones Duras del Proyecto
-**TinyAlpine** fusiona la arquitectura volátil en RAM y persistencia explícita de **Tiny Core Linux (CorePure64)** con el ecosistema binario de **Alpine Linux (`musl` + `apk`)**, reescribiendo las herramientas base y el entorno gráfico mínimo en **Rust** bajo licencia **GPLv2**.
+**TinyAlpine** fusiona la arquitectura volátil en RAM y persistencia explícita de **Tiny Core Linux (CorePure64)** con el ecosistema binario de **Alpine Linux (`musl` + `apk`)**, reescribiendo las herramientas base y el entorno gráfico mínimo en **Rust** bajo licencia **GPL-3.0-or-later**.
 
 Todo agente que opere en este repositorio debe respetar estas restricciones sin excepción:
-1. **Licencia:** Todo código fuente, script y configuración debe incluir cabecera `SPDX-License-Identifier: GPL-2.0-only`. Prohibido incorporar dependencias incompatibles con GPLv2.
+1. **Licencia:** Todo código fuente, script y configuración debe incluir cabecera `SPDX-License-Identifier: GPL-3.0-or-later`. Prohibido incorporar dependencias incompatibles con GPL-3.0-or-later.
 2. **Target Único Base:** Binarios Rust compilados estáticamente contra `x86_64-unknown-linux-musl` (`RUSTFLAGS="-C target-feature=+crt-static -C opt-level=z -C lto=yes -C strip=symbols"`).
 3. **Presupuesto de Memoria (2 GB RAM total):**
    - Base completa (Kernel + Initramfs + MangoWC + Lanzador + Daemons base) $\le$ **130 MB RAM** en reposo.
    - ZRAM (`zstd`) obligatorio desde el arranque temprano.
    - **Prohibido** descomprimir paquetes `.apk` en `/` (`tmpfs`); toda extensión debe montarse en solo lectura vía SquashFS + *loopback* / `overlayfs`.
-4. **Cero Bloatware:** Prohibido usar `glibc`, `systemd`, `GTK`, `Qt`, `Electron` o runtimes pesados en el sistema base. UIs en Rust puro sobre protocolos Wayland (`xdg-shell`, `wlr-layer-shell`) para **MangoWC**.
+4. **Cero Bloatware:** Prohibido usar `glibc`, `systemd`, `GTK`, `Qt`, `Electron` o runtimes pesados en el sistema base. UIs en Rust puro sobre protocolos Wayland (`xdg-shell`, `wlr-layer-shell`) para **MangoWC**, compositor Wayland oficial del proyecto.
 
 ---
 
@@ -36,7 +36,7 @@ tinyalpine/
 ### Roles
 * **Agente Orquestador (Principal):** Descompone objetivos en tareas atómicas, crea los `git worktree` por rama, asigna parejas (Builder + Reviewer), monitoriza el estado de las ramas y ejecuta la integración final hacia `integration` y `main`. Nunca bloquea su ciclo esperando una revisión.
 * **Subagente Constructor (DeepSeek):** Implementa código, scripts o investigaciones dentro de su rama y worktree asignado. Realiza commits atómicos, verifica compilación/tests locales y emite un reporte de hallazgos.
-* **Subagente Revisor (hy4):** Audita cada commit de su rama asignada en paralelo. Evalúa: (1) cumplimiento GPLv2, (2) compilación limpia musl, (3) impacto en RAM/tamaño y (4) ausencia de regresiones.
+* **Subagente Revisor (hy4):** Audita cada commit de su rama asignada en paralelo. Evalúa: (1) cumplimiento GPL-3.0-or-later, (2) compilación limpia musl, (3) impacto en RAM/tamaño y (4) ausencia de regresiones.
 
 ### Protocolo de Ramas y Semáforo No Bloqueante
 * **Aislamiento físico:** Cada tarea paralela se ejecuta en `../tinyalpine-worktrees/<nombre-rama>` asociado a la rama `research/<tema>` o `feat/<modulo>`.
@@ -46,7 +46,7 @@ tinyalpine/
 * **Veredictos de hy4** (escritos en `docs/reports/REVIEW-<rama>.md` y en el último commit trailer):
   * `Review-Status: APPROVED` $\rightarrow$ Rama lista para que el Orquestador la fusione en `integration`.
   * `Review-Status: APPROVED-WITH-NITS` $\rightarrow$ Rama apta para merge; las mejoras menores se encolan como tarea futura sin frenar el avance.
-  * `Review-Status: BLOCKED` $\rightarrow$ Única señal que detiene el merge. Se dispara solo por: violación GPLv2, fallo de compilación musl, kernel panic / fallo de arranque en QEMU, o exceso grave de RAM. DeepSeek corrige sobre la misma rama mientras las demás ramas paralelas siguen trabajando.
+  * `Review-Status: BLOCKED` $\rightarrow$ Única señal que detiene el merge. Se dispara solo por: violación GPL-3.0-or-later, fallo de compilación musl, kernel panic / fallo de arranque en QEMU, o exceso grave de RAM. DeepSeek corrige sobre la misma rama mientras las demás ramas paralelas siguen trabajando.
 
 ### Convención de Commits
 ```text
@@ -96,7 +96,7 @@ Para que tu agente orquestador pueda ejecutar exactamente esta topología desde 
 
 ```bash
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 WORKTREE_BASE="../tinyalpine-worktrees"
@@ -135,7 +135,7 @@ En OpenCode V2 la herramienta para despachar subagentes es `subagent` (no `Task`
 |---|---|---|---|
 | `build` (Orquestador) | DeepSeek V4.1 Flash (free) | Total | Crea `git worktree`, lanza subagentes en paralelo con `subagent`, integra ramas aprobadas en `integration`. |
 | `builder` (Subagente) | `opencode/deepseek-v4.1-flash-free` | Escritura + Shell en su worktree | Investiga upstream, escribe Rust (musl), scripts de kernel y genera `REPORT-XXX.md`. |
-| `reviewer` (Subagente) | `opencode/hy4-flash-free` | Escritura solo en `docs/reports/` + Shell | Audita commits en paralelo (GPLv2, tamaño, RAM, musl) y escribe `REVIEW-<rama>.md`. |
+| `reviewer` (Subagente) | `opencode/hy4-flash-free` | Escritura solo en `docs/reports/` + Shell | Audita commits en paralelo (GPL-3.0-or-later, tamaño, RAM, musl) y escribe `REVIEW-<rama>.md`. |
 | `context-auditor` (Subagente) | Hereda del padre (no hay modelo de 4M en `opencode models`) | Solo lectura (`edit: deny`) | Analiza en una pasada configs del kernel, `APKINDEX` o el monorepo completo para detectar conflictos antes del merge. |
 
 ### Despacho paralelo (Turno 1)

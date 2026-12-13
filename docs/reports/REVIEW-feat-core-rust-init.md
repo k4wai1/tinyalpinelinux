@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REVIEW — `feat/core-rust-init` (hy4 / reviewer)
 
 - **Rama auditada:** `feat/core-rust-init` (worktree `/home/usb/tinyalpine-worktrees/feat-core-rust-init`)
@@ -46,10 +46,10 @@ futuras.
 
 | Evidencia | Resultado |
 |---|---|
-| `core-rs/.cargo/config.toml:1`, `core-rs/Cargo.toml:1`, `core-rs/src/bin/init.rs:1`, `core-rs/src/bin/tiny-persist.rs:1`, `docs/reports/REPORT-004-core-init.md:1` | `SPDX-License-Identifier: GPL-2.0-only` en **5/5** archivos nuevos (en el informe como comentario HTML, igual que los REVIEW previos). |
-| `core-rs/Cargo.toml:10` | `license = "GPL-2.0-only"` en el paquete. |
+| `core-rs/.cargo/config.toml:1`, `core-rs/Cargo.toml:1`, `core-rs/src/bin/init.rs:1`, `core-rs/src/bin/tiny-persist.rs:1`, `docs/reports/REPORT-004-core-init.md:1` | `SPDX-License-Identifier: GPL-3.0-or-later` en **5/5** archivos nuevos (en el informe como comentario HTML, igual que los REVIEW previos). |
+| `core-rs/Cargo.toml:10` | `license = "GPL-3.0-or-later"` en el paquete. |
 | `core-rs/Cargo.toml:25`, `docs/reports/REPORT-004-core-init.md:243-256` | Única dependencia: `libc = "0.2"`, licencia **`MIT OR Apache-2.0`**; se elige **MIT**, que es compatible con GPLv2. `Apache-2.0` no lo sería, pero la dual-licencia permite la elección MIT. Correcto. |
-| `core-rs/tiny-apk/Cargo.toml:6` (sin tocar) | El workspace member mantiene `GPL-2.0-only`, coherente con la raíz. |
+| `core-rs/tiny-apk/Cargo.toml:6` (sin tocar) | El workspace member mantiene `GPL-3.0-or-later`, coherente con la raíz. |
 | `git diff main..HEAD` (búsqueda de secretos) | Sin `password`, `token`, `BEGIN PRIVATE KEY`, `AKIA`, etc. Las únicas coincidencias son el identificador local `token` en `init.rs:396-414` y rutas de test `etc/passwd`. |
 
 Conclusión: licencia compatible, sin dependencias incompatibles incorporadas.

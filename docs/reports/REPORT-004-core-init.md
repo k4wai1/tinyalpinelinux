@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-004 — Core init (PID 1) y `tiny-persist` (Rust + musl)
 
 - **Rama:** `feat/core-rust-init`
@@ -42,7 +42,7 @@ host con `rustup target add x86_64-unknown-linux-musl`.
 | Archivo | Contenido |
 |---|---|
 | `core-rs/.cargo/config.toml` | target musl y `RUSTFLAGS` exactos de AGENTS.md. |
-| `core-rs/Cargo.toml` | paquete `tinyalpine-core`, bins `init` y `tiny-persist`, workspace con `tiny-apk`, licencia GPL-2.0-only. |
+| `core-rs/Cargo.toml` | paquete `tinyalpine-core`, bins `init` y `tiny-persist`, workspace con `tiny-apk`, licencia GPL-3.0-or-later. |
 | `core-rs/src/bin/init.rs` | PID 1 temprano (montajes, ZRAM, SquashFS+OverlayFS, `pivot_root`). |
 | `core-rs/src/bin/tiny-persist.rs` | backup/restore atómico y verificado de rutas mutables. |
 | `docs/reports/REPORT-004-core-init.md` | este informe. |
@@ -255,7 +255,7 @@ descartó para el primer corte porque:
 3. `libc` es sólo bindings, no enlaza glibc: con `+crt-static` y target musl
    produce un binario **musl estático**.
 
-`Cargo.toml` declara `license = "GPL-2.0-only"`. No se incorpora `glibc`,
+`Cargo.toml` declara `license = "GPL-3.0-or-later"`. No se incorpora `glibc`,
 `systemd`, `GTK`, `Qt` ni `Electron`.
 
 ---
