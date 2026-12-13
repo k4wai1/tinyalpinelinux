@@ -1,8 +1,8 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # TinyAlpine — Dominio C: escritorio Wayland
 
 Este directorio contiene la pila de escritorio mínima del Sprint 2. Todo el
-código nuevo es `GPL-2.0-only`, se compila para `x86_64-unknown-linux-musl` y
+código nuevo es `GPL-3.0-or-later`, se compila para `x86_64-unknown-linux-musl` y
 no enlaza GTK, Qt, Electron, glibc ni systemd.
 
 ## Contenido
@@ -47,7 +47,7 @@ El resultado es un ejecutable musl estático (`static-pie`, 0 entradas
 `NEEDED`), sin dependencias de `libwayland-client.so`, `libxkbcommon.so` ni
 fuentes externas.
 
-## Dependencias y licencias (todas compatibles GPLv2)
+## Dependencias y licencias (todas compatibles GPL-3.0-or-later)
 
 | Crate | Versión | Licencia | Por qué |
 |---|---|---|---|

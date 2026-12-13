@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `.desktop` discovery, parsing and exec handling.
 //!
 //! Only the small subset of the Desktop Entry Specification that a launcher

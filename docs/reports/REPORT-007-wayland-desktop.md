@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # REPORT-007 — Escritorio Wayland mínimo (MangoWC + launcher + panel)
 
 - **Rama:** `feat/desktop-mangowc`
@@ -317,7 +317,7 @@ Transitivas: `wayland-backend`, `wayland-scanner`, `rustix`, `bitflags`,
 `downcast-rs`, `smallvec`, `memoffset` (MIT/Apache-2.0). Versiones exactas
 fijadas en `desktop/Cargo.lock` (por ejemplo `wayland-protocols` 0.32.12, que
 mantiene el MSRV en 1.71; la 0.32.13 exige rustc 1.86). Ninguna GPLv3.
-MangoWC upstream es GPL-3.0 (ver R1).
+MangoWC upstream es GPL-3.0-or-later, compatible con la licencia del proyecto (GPL-3.0-or-later).
 
 ---
 
@@ -390,8 +390,8 @@ No requieren compositor: solo los `main` se conectan a Wayland.
 
 | ID | Riesgo | Impacto | Mitigación |
 |---|---|---|---|
-| R1 | MangoWC upstream es **GPL-3.0**; el repo es `GPL-2.0-only`. | Combinación de licencias en la imagen. | Configuración propia SPDX GPL-2.0-only; no se copia código de Mango. Requiere revisión legal del Orquestador antes de distribuir. |
-| R2 | MangoWC moderno exige wlroots 0.20 + scenefx + Pango/Cairo; el RSS real puede superar 45 MB en GPUs sin aceleración. | Presupuesto de RAM. | `-Dxwayland=disabled`, efectos off, medir RSS; evaluar un compositor GPLv2-compatible si el presupuesto no se cumple. |
+| R1 | ~~MangoWC upstream GPL-3.0 vs repo GPLv2~~ **Resuelto**. | — | El proyecto migró a `GPL-3.0-or-later`; MangoWC (GPL-3.0-or-later) es compatible y queda como compositor oficial. |
+| R2 | MangoWC moderno exige wlroots 0.20 + scenefx + Pango/Cairo; el RSS real puede superar 45 MB en GPUs sin aceleración. | Presupuesto de RAM. | `-Dxwayland=disabled`, efectos off, medir RSS; evaluar un compositor alternativo si el presupuesto no se cumple. |
 | R3 | Sin `libxkbcommon`: mapa US fijo, sin IME ni repetición de teclas de cliente. | Usuarios con otra distribución de teclado. | Documentado; se puede añadir `xkbcommon` (MIT) en una fase futura, aceptando la dependencia C. |
 | R4 | `wlr-layer-shell` no es protocolo estándar de `wayland-protocols`. | Solo funciona en compositores que lo implementen. | MangoWC lo implementa; se detecta al bindear y se sale con mensaje claro. |
 | R5 | Toggle de extensión no cambia el overlay ya montado. | “Activar” no surte efecto hasta reiniciar. | `ext-toggle.sh` monta la imagen para inspección; `init` aplica la lista al arrancar. Documentado en la UI/log. |

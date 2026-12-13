@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # MangoWC en TinyAlpine
 
 `config.conf` es la configuración mínima que TinyAlpine instala como
@@ -104,12 +104,10 @@ no se ejecutan clientes pesados. `foot` u otro terminal suman su propio RSS
 `/proc/<pid>/status` o `smem -tk` en el hardware real; las cifras son
 estimaciones, no mediciones.
 
-## Licencia (riesgo de integración)
+## Licencia
 
-El código de MangoWC upstream es **GPL-3.0**. Este repositorio es
-`GPL-2.0-only`. La configuración de este directorio es obra independiente y
-lleva SPDX `GPL-2.0-only`, pero **distribuir MangoWC junto con TinyAlpine en
-una misma imagen** es una combinación GPL-2.0-only + GPL-3.0 que requiere
-revisión legal del orquestador. Se documenta como riesgo abierto en
-`docs/reports/REPORT-007-wayland-desktop.md`; no se copia código de MangoWC en
-este repositorio.
+El código de MangoWC upstream es **GPL-3.0-or-later**. TinyAlpine es
+`GPL-3.0-or-later` desde la migración de licencia, por lo que distribuir MangoWC
+junto con TinyAlpine es **compatible**. La configuración de este directorio es
+obra independiente y lleva SPDX `GPL-3.0-or-later`; no se copia código de
+MangoWC en este repositorio.

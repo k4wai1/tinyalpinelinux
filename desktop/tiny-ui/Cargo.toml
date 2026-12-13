@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 [package]
 name = "tiny-ui"
 description = "Minimal software-rendered Wayland helpers for TinyAlpine (no toolkit)"

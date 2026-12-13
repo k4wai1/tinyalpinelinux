@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Install the TinyAlpine visual identity without modifying assets/.
 # Run as root from the repository root after `cargo build --release`.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration and extension-list handling for `tiny-panel`.
 //!
 //! `desktop.conf` is a plain `key=value` file. It deliberately uses absolute
@@ -127,7 +127,7 @@ pub fn load_extensions(path: &Path) -> Vec<Extension> {
 
 pub fn write_extensions(path: &Path, extensions: &[Extension]) -> io::Result<()> {
     let mut text = String::from(
-        "# SPDX-License-Identifier: GPL-2.0-only\n\
+        "# SPDX-License-Identifier: GPL-3.0-or-later\n\
          # TinyAlpine SquashFS extensions: nombre|imagen|activa\n\
          # Editado por tiny-panel; las lineas se ordenan al guardar.\n",
     );

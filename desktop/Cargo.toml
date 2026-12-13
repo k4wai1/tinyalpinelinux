@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 [workspace]
 resolver = "2"
 members = ["tiny-ui", "tiny-launcher", "tiny-panel"]
@@ -6,7 +6,7 @@ members = ["tiny-ui", "tiny-launcher", "tiny-panel"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "GPL-2.0-only"
+license = "GPL-3.0-or-later"
 authors = ["TinyAlpine Project"]
 repository = "https://example.invalid/tinyalpine"
 publish = false

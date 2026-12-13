@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! A tiny software canvas that writes directly into a `wl_shm` ARGB8888
 //! buffer. Coordinates are clipped, so callers never have to validate them.
 

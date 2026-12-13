@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `tiny-panel` — a layer-shell control bar for TinyAlpine.
 //!
 //! The panel is a single `zwlr_layer_surface_v1` anchored to the top edge.

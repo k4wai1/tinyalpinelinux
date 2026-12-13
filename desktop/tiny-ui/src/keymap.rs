@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal US-layout key map for raw `wl_keyboard` keycodes.
 //!
 //! Wayland delivers evdev keycodes (Linux `KEY_*` minus 8). Parsing an

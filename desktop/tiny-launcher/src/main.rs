@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `tiny-launcher` — a toolkit-free application launcher.
 //!
 //! It speaks the core Wayland protocol plus `zwlr_layer_shell_v1` directly:

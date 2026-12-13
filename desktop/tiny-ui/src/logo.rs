@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Procedural rendering of the TinyAlpine mark.
 //!
 //! This mirrors the geometry and colours of `assets/icon.svg` (read-only
