@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use std::env;
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,27 +181,127 @@ fn sanitize_rel(rel: &str) -> std::result::Result<PathBuf, String> {
     Ok(out)
 }
 
-fn ensure_no_symlink_parents(path: &Path) -> std::result::Result<(), String> {
-    let mut current = PathBuf::new();
-    let mut components: Vec<String> = Vec::new();
-    for component in path.components() {
-        if let Component::Normal(part) = component {
-            components.push(part.to_string_lossy().into_owned());
+/// Reject a manifest path that is not inside the mutable persistence domain.
+///
+/// `sanitize_rel` already rejects `.`/`..`, absolute paths and control
+/// characters; this additionally enforces the allowlist so a tampered
+/// `MANIFEST` cannot write into `/usr`, `/bin`, `/etc/ld.so.preload`, etc.
+fn validate_mutable_rel(rel: &str) -> std::result::Result<PathBuf, String> {
+    let rel = sanitize_rel(rel)?;
+    let text = rel.to_string_lossy();
+    if !is_mutable(&text) {
+        return Err(format!(
+            "manifest path outside mutable domain ({}): {text:?}",
+            MUTABLE_PATHS.join(", ")
+        ));
+    }
+    if is_excluded(&text) {
+        return Err(format!("manifest path in excluded domain: {text:?}"));
+    }
+    Ok(rel)
+}
+
+fn cstring(part: &OsStr) -> std::result::Result<CString, String> {
+    CString::new(part.as_bytes())
+        .map_err(|_| format!("path component with NUL byte: {:?}", part))
+}
+
+fn last_os_error(context: &str, path: &Path) -> String {
+    format!("{context} {}: {}", path.display(), io::Error::last_os_error())
+}
+
+/// Open the parent directory of `target` (an absolute sanitized path) without
+/// following any symlink, using `openat(O_NOFOLLOW|O_DIRECTORY)` from `/`.
+///
+/// Every component — including the first (e.g. `etc`) — is validated with
+/// `O_NOFOLLOW`, closing the previous check-then-use window. The returned
+/// directory handle is what the `*at` operations below act on, so a parent
+/// cannot be swapped between validation and use.
+fn open_parent_dir(target: &Path) -> std::result::Result<(fs::File, CString), String> {
+    let mut components: Vec<&OsStr> = Vec::new();
+    for component in target.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(part) => components.push(part),
+            _ => {
+                return Err(format!(
+                    "unsupported component in target path {}",
+                    target.display()
+                ));
+            }
         }
     }
     if components.is_empty() {
-        return Err(format!("invalid target path {}", path.display()));
+        return Err(format!("target path has no name: {}", target.display()));
     }
+    let mut dir = fs::File::open("/").map_err(|e| format!("cannot open /: {e}"))?;
     for part in &components[..components.len() - 1] {
-        current.push(part);
-        let probe = Path::new("/").join(&current);
-        if let Ok(meta) = fs::symlink_metadata(&probe) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to write through symlinked parent {}",
-                    probe.display()
-                ));
-            }
+        let name = cstring(part)?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "refusing to write through symlinked or non-directory parent {}: {}",
+                part.to_string_lossy(),
+                io::Error::last_os_error()
+            ));
+        }
+        dir = unsafe { fs::File::from_raw_fd(fd) };
+    }
+    let final_name = cstring(components[components.len() - 1])?;
+    Ok((dir, final_name))
+}
+
+fn openat_dir(parent: &fs::File, name: &CStr, target: &Path) -> Result<fs::File> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(PersistError::new(last_os_error(
+            "cannot open directory (no-follow)",
+            target,
+        )));
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn existing_entry_is_dir(parent: &fs::File, name: &CStr) -> Result<bool> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
+        return Err(PersistError::new(format!(
+            "fstatat failed: {error}"
+        )));
+    }
+    Ok(stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+}
+
+fn unlinkat_entry(parent: &fs::File, name: &CStr) -> Result<()> {
+    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(PersistError::new(format!("unlinkat failed: {error}")));
         }
     }
     Ok(())
@@ -361,7 +464,7 @@ fn parse_manifest(text: &str) -> std::result::Result<Vec<Entry>, String> {
             }
             _ => return Err(format!("unknown record at line {}", index + 2)),
         };
-        sanitize_rel(&entry.rel)?;
+        validate_mutable_rel(&entry.rel)?;
         entries.push(entry);
     }
     Ok(entries)
@@ -608,12 +711,30 @@ fn install_dirs(entries: &[Entry]) -> Result<Summary> {
     let mut dirs: Vec<&Entry> = entries.iter().filter(|e| e.kind == Kind::Dir).collect();
     dirs.sort_by_key(|e| e.rel.len());
     for entry in dirs {
-        let rel = sanitize_rel(&entry.rel).map_err(PersistError::new)?;
-        ensure_no_symlink_parents(&Path::new("/").join(&rel)).map_err(PersistError::new)?;
+        let rel = validate_mutable_rel(&entry.rel).map_err(PersistError::new)?;
         let target = Path::new("/").join(&rel);
-        fs::create_dir_all(&target)?;
-        let permissions = fs::Permissions::from_mode(entry.mode & 0o7777);
-        let _ = fs::set_permissions(&target, permissions);
+        let (parent, name) = open_parent_dir(&target).map_err(PersistError::new)?;
+        let mode = entry.mode & 0o7777;
+        let rc = unsafe {
+            libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode as libc::mode_t)
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(PersistError::new(format!(
+                    "mkdirat failed for {}: {error}",
+                    target.display()
+                )));
+            }
+        }
+        let dir = openat_dir(&parent, &name, &target)?;
+        let rc = unsafe { libc::fchmod(dir.as_raw_fd(), mode as libc::mode_t) };
+        if rc != 0 {
+            return Err(PersistError::new(last_os_error(
+                "set_permissions failed for directory",
+                &target,
+            )));
+        }
         summary.dirs += 1;
     }
     Ok(summary)
@@ -623,26 +744,39 @@ fn install_files(gen: &Path, entries: &[Entry]) -> Result<Summary> {
     let data_root = gen.join(DATA_DIR);
     let mut summary = Summary::default();
     for entry in entries.iter().filter(|e| e.kind == Kind::File) {
-        let rel = sanitize_rel(&entry.rel).map_err(PersistError::new)?;
+        let rel = validate_mutable_rel(&entry.rel).map_err(PersistError::new)?;
         let target = Path::new("/").join(&rel);
-        ensure_no_symlink_parents(&target).map_err(PersistError::new)?;
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.is_dir() {
-                return Err(PersistError::new(format!(
-                    "refusing to overwrite directory {} with a file",
-                    target.display()
-                )));
-            }
+        let (parent, final_name) = open_parent_dir(&target).map_err(PersistError::new)?;
+        if existing_entry_is_dir(&parent, &final_name)? {
+            return Err(PersistError::new(format!(
+                "refusing to overwrite directory {} with a file",
+                target.display()
+            )));
         }
         let source = data_root.join(&rel);
-        let file_name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tiny-persist");
-        let temp = target.with_file_name(format!(".{file_name}.tiny-persist.tmp"));
-        let _ = fs::remove_file(&temp);
+        let temp_name = CString::new(format!(".tiny-persist-{}.tmp", pid()))
+            .map_err(|_| PersistError::new("invalid temporary name"))?;
+        unlinkat_entry(&parent, &temp_name)?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                temp_name.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                0o600 as libc::mode_t,
+            )
+        };
+        if fd < 0 {
+            return Err(PersistError::new(last_os_error(
+                "cannot create temporary restore file for",
+                &target,
+            )));
+        }
+        let mut output = unsafe { fs::File::from_raw_fd(fd) };
         let mut input = fs::File::open(&source)?;
-        let mut output = fs::File::create(&temp)?;
         let mut buffer = [0u8; 64 * 1024];
         let mut size = 0u64;
         let mut hash = FNV_OFFSET;
@@ -656,19 +790,42 @@ fn install_files(gen: &Path, entries: &[Entry]) -> Result<Summary> {
             hash = fnv_update(hash, &buffer[..read]);
         }
         if size != entry.size || hash != entry.hash {
-            let _ = fs::remove_file(&temp);
+            drop(output);
+            let _ = unlinkat_entry(&parent, &temp_name);
             return Err(PersistError::new(format!(
                 "restore verification failed for {}",
                 entry.rel
             )));
         }
         output.sync_all()?;
-        let permissions = fs::Permissions::from_mode(entry.mode & 0o7777);
-        fs::set_permissions(&temp, permissions)?;
-        fs::rename(&temp, &target)?;
-        if let Some(parent) = target.parent() {
-            sync_dir(parent);
+        let mode = entry.mode & 0o7777;
+        let rc = unsafe { libc::fchmod(output.as_raw_fd(), mode as libc::mode_t) };
+        if rc != 0 {
+            drop(output);
+            let _ = unlinkat_entry(&parent, &temp_name);
+            return Err(PersistError::new(last_os_error(
+                "set_permissions failed for restored file",
+                &target,
+            )));
         }
+        drop(output);
+        let rc = unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                temp_name.as_ptr(),
+                parent.as_raw_fd(),
+                final_name.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            let _ = unlinkat_entry(&parent, &temp_name);
+            return Err(PersistError::new(format!(
+                "renameat failed for {}: {error}",
+                target.display()
+            )));
+        }
+        let _ = parent.sync_all();
         summary.files += 1;
         summary.bytes = summary.bytes.saturating_add(size);
     }
@@ -678,9 +835,9 @@ fn install_files(gen: &Path, entries: &[Entry]) -> Result<Summary> {
 fn install_links(entries: &[Entry]) -> Result<Summary> {
     let mut summary = Summary::default();
     for entry in entries.iter().filter(|e| e.kind == Kind::Symlink) {
-        let rel = sanitize_rel(&entry.rel).map_err(PersistError::new)?;
+        let rel = validate_mutable_rel(&entry.rel).map_err(PersistError::new)?;
         let target_path = Path::new("/").join(&rel);
-        ensure_no_symlink_parents(&target_path).map_err(PersistError::new)?;
+        let (parent, name) = open_parent_dir(&target_path).map_err(PersistError::new)?;
         let link_target = match entry.target.as_deref() {
             Some(t) if !t.is_empty() && !has_control_chars(t) => t,
             _ => {
@@ -690,16 +847,25 @@ fn install_links(entries: &[Entry]) -> Result<Summary> {
                 )));
             }
         };
-        if let Ok(meta) = fs::symlink_metadata(&target_path) {
-            if meta.is_dir() {
-                return Err(PersistError::new(format!(
-                    "refusing to replace directory {} with a symlink",
-                    target_path.display()
-                )));
-            }
-            fs::remove_file(&target_path)?;
+        if existing_entry_is_dir(&parent, &name)? {
+            return Err(PersistError::new(format!(
+                "refusing to replace directory {} with a symlink",
+                target_path.display()
+            )));
         }
-        std::os::unix::fs::symlink(link_target, &target_path)?;
+        unlinkat_entry(&parent, &name)?;
+        let link_c = CString::new(link_target.as_bytes())
+            .map_err(|_| PersistError::new(format!("unsafe symlink target for {}", entry.rel)))?;
+        let rc = unsafe {
+            libc::symlinkat(link_c.as_ptr(), parent.as_raw_fd(), name.as_ptr())
+        };
+        if rc != 0 {
+            return Err(PersistError::new(last_os_error(
+                "symlinkat failed for",
+                &target_path,
+            )));
+        }
+        let _ = parent.sync_all();
         summary.links += 1;
     }
     Ok(summary)
@@ -837,6 +1003,19 @@ mod tests {
     fn manifest_rejects_unknown_record() {
         let text = format!("{MANIFEST_HEADER}\nX\tfoo\n");
         assert!(parse_manifest(&text).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_paths_outside_mutable_domain() {
+        for evil in ["usr/bin/sh", "bin/busybox", "var/run/x", "opt/tool"] {
+            let text = format!("{MANIFEST_HEADER}\nD\t755\t{evil}\n");
+            assert!(
+                parse_manifest(&text).is_err(),
+                "manifest accepted out-of-domain path {evil}"
+            );
+        }
+        assert!(parse_manifest(&format!("{MANIFEST_HEADER}\nD\t755\tetc/foo\n")).is_ok());
+        assert!(parse_manifest(&format!("{MANIFEST_HEADER}\nD\t755\tvar/lib/docker\n")).is_ok());
     }
 
     #[test]
