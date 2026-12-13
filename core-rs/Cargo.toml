@@ -25,6 +25,14 @@ path = "src/bin/tiny-persist.rs"
 name = "tiny-apk"
 path = "src/bin/tiny-apk.rs"
 
+[[bin]]
+name = "tiny-net"
+path = "src/bin/tiny-net.rs"
+
+[[bin]]
+name = "tiny-sys"
+path = "src/bin/tiny-sys.rs"
+
 [dependencies]
 libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
