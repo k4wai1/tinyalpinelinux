@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[workspace]
+members = ["tiny-apk"]
+resolver = "2"
+
+[package]
+name = "tinyalpine-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+authors = ["TinyAlpine Project"]
+description = "TinyAlpine core: PID 1 early init and atomic persistence tooling (static musl)"
+repository = "https://example.invalid/tinyalpine"
+publish = false
+
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+
+[[bin]]
+name = "tiny-persist"
+path = "src/bin/tiny-persist.rs"
+
+[[bin]]
+name = "tiny-apk"
+path = "src/bin/tiny-apk.rs"
+
+[dependencies]
+libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
