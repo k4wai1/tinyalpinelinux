@@ -1,181 +1,135 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# REVIEW — `feat/extensions-and-iso` (Sprint 2, Dominios D + E)
+# REVIEW — `feat/extensions-and-iso` (reauditoría F1–F5, Sprint 2)
 
-- **Rama:** `feat/extensions-and-iso` (base `main` @ `f0c42a4`)
-- **Commits auditados:** `b96a5af`, `ddd543b`, `1d5ca08`
+- **Rama:** `feat/extensions-and-iso`
+- **Base:** `main` @ `484fe02` (relicenciamiento GPL-3.0-or-later)
+- **Commits auditados:** `f1cac51` (fix F1–F5 + hardening), `cabbcb1` (merge de `main`), `aeb8fdb` (relicenciamiento de la rama)
+- **Revisión anterior:** `f343dc1` → **BLOCKED** por F1
 - **Revisor:** `Agent-Role: reviewer`, `Agent-Model: hy4`
 - **Fecha:** 2026-12-13
-- **Veredicto:** **BLOCKED**
+- **Veredicto:** **APPROVED-WITH-NITS**
 
 ---
 
 ## 1. Alcance y método
 
-Se auditó el diff completo `main..HEAD` (24 archivos nuevos, 3045 líneas
-añadidas), los 3 trailers de commit, las 4 áreas exigidas (GPLv2, bloatware,
-RAM/almacenamiento, veracidad/corrección), la seguridad de los scripts y las
-rutas tocadas. No se modificó código ni informes del builder; la única escritura
-es este archivo.
+Se reauditó el diff `484fe02..HEAD` (26 archivos, todos con SPDX
+`GPL-3.0-or-later`), los trailers de los tres commits y el cierre real de los
+cinco hallazgos de `f343dc1`, buscando regresiones. No se modificó código,
+script ni informe del builder: la única escritura es este archivo.
 
-Validaciones ejecutadas en este worktree (sin push/checkout/merge y sin tocar
-el repo padre):
+Validaciones ejecutadas en `/home/usb/tinyalpine-worktrees/feat-extensions-and-iso`
+(sin push/checkout/switch/merge y sin tocar el repo padre u otros worktrees):
 
 | Comprobación | Resultado |
 |---|---|
-| `bash -n` sobre los 9 scripts `.sh` nuevos | 9/9 OK |
-| `gcc -fsyntax-only -static -Wall -Wextra` sobre el supervisor C | OK (0 warnings) |
-| `--check` de las 4 recetas/ensamblador | todos responden; ninguno instala nada; `mksquashfs`/`xorriso`/mtools/syslinux ausentes se reportan `MISSING` |
-| SPDX `GPL-3.0-or-later` en los 24 archivos nuevos | 24/24 |
-| `git ls-tree -r -l HEAD` buscando blobs >1 MB | 0 resultados |
-| Búsqueda de secretos (`password`, `secret`, `api_key`, `token=`, `PRIVATE KEY`, `AKIA`, `ghp_`) | 0 coincidencias |
-| `grep '^\+.*sudo'` en el diff | solo líneas de documentación para el usuario (`README.md:123-124`, `REPORT-008:574`); ningún script llama a `sudo` |
-| Rutas tocadas | `extensions/`, `iso-builder/`, `README.md`, `docs/reports/REPORT-008-extensions-iso.md` — todas dentro del dominio |
+| `bash -n` sobre los 9 scripts `.sh` del dominio | 9/9 OK |
+| `shellcheck -S warning` | no disponible en el host (no ejecutado) |
+| `extensions/tests/negative-guards.sh` | **12/12 passed, 0 failed** (rc=0) |
+| `ta_guard_scratch` directo: `/`, `/etc`, `/tmp`, relativa, symlink | 5/5 rc=2 |
+| Los 4 scripts con `--clean --scratch <inválido>` | 12/12 rc=2 (3 casos por script) |
+| Guard glibc real: `gcc -static -O2 -s` sobre C de prueba | 1 cadena `GLIBC_PRIVATE`, `libc.so.6`, `ld-linux` → **rechazado** (rc=1) |
+| Guard musl estático | no reproducible aquí (`musl-gcc` ausente); reportado por el builder, verificado por lógica del guard |
+| `grub-script-check` sobre el `grub.cfg` generado por la plantilla corregida | rc=0 |
+| `--check` de las 4 herramientas | manifiestos OK; `STATUS: NOT READY`, rc=3; nada instalado |
+| SPDX `GPL-3.0-or-later` en los 26 archivos del diff | 26/26; `LICENSE` es GPLv3 (texto "Version 3, 29 June 2007") |
+| Blobs >1 MB / `*.iso`,`*.sqfs`,`*.apk` versionados | 0 / 0 |
+| Secretos en el diff | 0 (solo las palabras en la tabla de este propio informe) |
+| `sudo` en scripts del dominio | 0 |
+| Rutas tocadas | `extensions/`, `iso-builder/`, `README.md`, `docs/reports/` — dentro del dominio |
 
-No había `xorriso`, `mksquashfs`, mtools, módulos GRUB EFI ni QEMU en el host,
-por lo que no se repetió el build de imágenes ni el arranque; el análisis de
-arranque UEFI de §3 es estático y se documenta como tal.
+No hay `xorriso`, `mksquashfs`, `qemu-system-x86_64`, OVMF ni `musl-gcc` en
+este host. Por tanto **no se repitió** el build de imágenes ISO/SquashFS ni un
+arranque real: F1 se valida estáticamente y con `grub-script-check` sobre la
+plantilla, y se documenta como pendiente de CI. Tampoco se descargaron imágenes
+Docker grandes.
+
+Trailers (`git log --format=full`): `f1cac51` = `builder`/`deepseek`/`PENDING`;
+`cabbcb1` = merge sin trailers (normal); `aeb8fdb` = `orchestrator`/`deepseek`/
+`APPROVED`. Correctos.
 
 ---
 
-## 2. Checklist de auditoría
+## 2. Checklist F1–F5
 
-| # | Comprobación | Resultado | Evidencia |
+| # | Hallazgo anterior | Estado | Evidencia (archivo:línea) |
 |---|---|---|---|
-| 1 | SPDX `GPL-3.0-or-later` en scripts/configs nuevos | ✅ | `extensions/lib/common.sh:2`, `extensions/docker/build-docker.sh:2`, `extensions/rust-toolchain/build-rust-toolchain.sh:2`, `extensions/opencode/build-opencode.sh:2`, `extensions/docker/manifest.env:1`, `extensions/rust-toolchain/manifest.env:1`, `extensions/opencode/manifest.env:1`, los 3 `packages.txt:1`, `extensions/docker/supervisor/tiny-docker-activate.c:1`, `iso-builder/build-iso.sh:2`, `iso-builder/build-initramfs.sh:2`, `iso-builder/initramfs/init-media.sh:2`, `README.md:1`, `docs/reports/REPORT-008-extensions-iso.md:1` |
-| 2 | README declara GPLv2 correctamente | ✅ | `README.md:11`, `:137-141` (GPLv2 / `GPL-3.0-or-later` con enlace al texto). Matizar la frase "todas compatibles" → hallazgo F4. |
-| 3 | Licencias de terceros no relicenciadas | ⚠️ | Rust MIT/Apache-2.0 y Docker Apache-2.0 son compatibles con GPLv2; OpenCode resulta ser **MIT** (verificado en `api.github.com/repos/anomalyco/opencode/license`, `spdx_id: MIT`). Pero el Release no trae LICENSE y `build-opencode.sh:159-166` solo avisa y empaqueta el binario → F4. El toolchain incluye `gcc/g++ 14.2.0` (`extensions/rust-toolchain/packages.txt:7-8`), GPLv3+ con excepción de runtime → la afirmación universal de compatibilidad es inexacta → F4. |
-| 4 | Sin bloatware en la base (glibc/systemd/GTK/Qt/Electron) | ✅ | Ninguna receta instala esos componentes; el supervisor se compila `-static` (`build-docker.sh:112`), OpenCode solo acepta intérprete `ld-musl` (`build-opencode.sh:120-133`), Rust usa el triple musl (`rust-toolchain/manifest.env:4`). `iso-builder/build-initramfs.sh:83-98` rechaza glibc salvo `--allow-glibc`. Debilidad del guard de glibc en Docker → F2. |
-| 5 | Docker con activación perezosa, 0 MB de daemon en reposo | ✅ | `tiny-docker-activate.c:43-48`, `:253-315` (bind + `accept` + `flock`, sin dockerd residente); `activate.sh:16-27` solo arma el supervisor; `50-docker-activate.start:4-5`. El proceso en reposo es el supervisor estático (~20 KiB reportados, `REPORT-008:§4.3`), no dockerd/containerd. `docker.env:5` fija `--iptables=false`. Contradicción documental sobre OpenRC → F8. |
-| 6 | Recetas SquashFS zstd, solo lectura | ✅ | `extensions/lib/common.sh:93-110` (`-noappend -comp zstd -Xcompression-level 19 -all-root -no-xattrs -processors 1`), `:112-118` (magic `hsqs`), `REPORT-008:§4.1`. Sin descompresión de `.apk` en `/`: `:80-89` extrae en staging del host y el resultado se monta como lower vía loop/overlay (`extensions/README.md:9-10`, `core-rs/src/bin/init.rs:397`). |
-| 7 | Initramfs/ISO con ZRAM zstd temprano | ✅ | `core-rs/src/bin/init.rs:358-382` (comp_algorithm=zstd), `:805-808`; `iso-builder/build-iso.sh:214` (`zswap.enabled=0` para no duplicar compresión); `build-initramfs.sh:145-159` (cpio reproducible), `:187` (`zstd -19 -T1`). |
-| 8 | Sin extensiones descomprimidas en tmpfs | ✅ | `build-initramfs.sh:122-135` copia los `.sqfs` **comprimidos** a `/ext`; `init-media.sh:21-45` monta ISO9660 y hace bind, nunca extrae. Tope duro de embed 128 MiB (`build-iso.sh:48`, `:199-201`). |
-| 9 | Tamaños reportados plausibles / coherentes con scripts | ✅ | Docker 71,843,840 B (`REPORT-008:§1`, `extensions/README.md:24-25`) vs `EXPECTED_SQFS_BYTES=72000000`, `MAX=250000000` (`extensions/docker/manifest.env:12-13`); OpenCode 124,370,944 B vs `EXPECTED=125000000`, `MAX=220000000` (`extensions/opencode/manifest.env:14-17`); Rust estimado 200–250 MB vs `EXPECTED=220000000`, `MAX=500000000` (`rust-toolchain/manifest.env:25-28`). Suma de `.apk` pinneados coherente con el tamaño medido. |
-| 10 | Flags xorriso para ISO híbrida BIOS+UEFI | ⚠️ | `build-iso.sh:300-309` incluye correctamente `-isohybrid-mbr`, `-b isolinux/isolinux.bin -no-emul-boot -boot-load-size 4 -boot-info-table`, `-eltorito-alt-boot -e boot/efi.img -no-emul-boot` y `-isohybrid-gpt-basdat`; `:315-322` verifica `CD001`, `55AA` y ≥2 entradas. Pero la configuración GRUB embebida no fija `root` → fallo de arranque UEFI → **F1 (bloqueante)**; el check de El Torito no exige plataforma UEFI → F5. |
-| 11 | Fail-closed ante herramientas/insumos ausentes | ✅/⚠️ | `extensions/lib/common.sh:23-31`, `:45-75` (hash antes de renombrar), `:112-118`; `build-iso.sh:95-113`, `:115-157`, `:312-322`. `--check` no instala nada (reproducido). Salvedades: F2 y F3. |
-| 12 | Descargas con verificación de hash | ✅ | `ta_fetch` valida SHA-256 pinned (`common.sh:47`, `:71-74`); Rust 3 tarballs + 29 `.apk` (`rust-toolchain/manifest.env:7-17`, `packages.txt:3-31`), Docker 12 `.apk` (`docker/packages.txt:3-14`), OpenCode asset + `SHA256SUMS` + `.apk` (`build-opencode.sh:98-107`, `manifest.env:6-8`). |
-| 13 | Seguridad de `rm -rf` | ⚠️ | Sin salvaguardas en `--clean` ni en `STAGE`/`UNPACK`/`WORK` derivados de `--scratch` → **F3**. El `trap` de `build-initramfs.sh:68-69` usa `mktemp` y es seguro. |
-| 14 | Sin binarios >1 MB / ISOs commiteadas / secretos | ✅ | `git ls-tree -r -l HEAD` → 0 blobs >1 MB; sin `*.iso`, `*.sqfs`, `*.apk`, `*.tgz` versionados; búsqueda de secretos → 0. |
-| 15 | Trailers builder/deepseek/PENDING en los 3 commits | ✅ | `git log --format=full main..HEAD`: los 3 llevan `Agent-Role: builder`, `Agent-Model: deepseek`, `Review-Status: PENDING`. |
-| 16 | README: logo, 2 GB, build y USB | ✅ | `README.md:3` (`assets/logo.svg`, presente en `assets/logo.svg`), `:23` y `:35` (2 GB / objetivo ≤130 MB), `:71-103` (guía de build), `:114-120` (USB con `make-usb.sh --dry-run`/`--verify`). |
-| 17 | Compilación musl / arranque QEMU | N/A / ⚠️ | No hay código Rust nuevo en esta rama (musl ya auditado en `REVIEW-feat-core-rust-init.md`). La compilación del supervisor es C: `gcc -fsyntax-only` OK; el build real en Alpine está reportado pero no reproducible aquí. Arránque: no ejecutado; F1 muestra un fallo UEFI por análisis estático. |
+| F1 | `grub.cfg` UEFI no localizaba el kernel (BLOQUEANTE) | **CERRADO** (boot real pendiente de CI, no bloquea) | `iso-builder/build-iso.sh:248-263` genera `search --no-floppy --set=tiny_root --file /boot/bzImage` (`:255`), fallback `--label "$VOLID"` (`:257`), `set root=$tiny_root` (`:259`) y `linux`/`initrd` (`:260-261`); módulos `search search_label search_fs_file iso9660 fat` en `:271-272`; validación del cfg generado en `:273` y del extraído de la ISO en `:350-353`; helper en `extensions/lib/common.sh:101-116`. `grub-mkstandalone` embebe el cfg en `(memdisk)/boot/grub`, coherente con `efi.img` que solo porta `EFI/BOOT/BOOTX64.EFI` (`:292-298`). Honestidad: `docs/reports/REPORT-008-extensions-iso.md:373-385` declara explícitamente que **no** hubo arranque UEFI y da el comando QEMU/OVMF exacto; reiterado en `:516-520` e `iso-builder/README.md:129-133`. |
+| F2 | Guard anti-glibc ineficaz | **CERRADO** | `extensions/lib/common.sh:79-99` (`ta_reject_glibc`): `readelf -d`→`NEEDED`, `readelf -l`→`interpreter` y cadenas `GLIBC_[0-9]/GLIBC_PRIVATE/libc.so.6/ld-linux/GNU C Library`. Llamado en `extensions/docker/build-docker.sh:118`. Reproducido aquí: binario glibc estático con 0 cadenas `GNU C Library` pero con `GLIBC_PRIVATE`/`libc.so.6`/`ld-linux` → rechazado. OpenCode dinámico: `extensions/opencode/build-opencode.sh:122-135` acepta **solo** intérpretes con `ld-musl`; justification en `REPORT-008:210-218` (intérprete ELF es autoritativo; el escaneo de cadenas daría falsos positivos). `REPORT-008:198-203` ya no afirma lo falso. |
+| F3 | `rm -rf` sin salvaguardas | **CERRADO** | Guard común `extensions/lib/common.sh:35-77`: ruta absoluta, no symlink, canonicalizada, subdirectorio **estricto** de `/tmp`, `/var/tmp`, `$TMPDIR` o `$HOME`, rc=2. Llamado antes de cualquier borrado en `extensions/docker/build-docker.sh:49` (vs. `:158`,`:178`), `extensions/rust-toolchain/build-rust-toolchain.sh:49` (vs. `:139`,`:205`,`:226`), `extensions/opencode/build-opencode.sh:44` (vs. `:147`,`:190`) e `iso-builder/build-iso.sh:90` (vs. `:92`,`:462-464`). Verificado: `/`, `/etc`, `/tmp` exacto, relativa y symlink → rc=2, incluidos los 4 scripts. Tests en `extensions/tests/negative-guards.sh:46-52`. |
+| F4 | Veracidad de licencias de terceros | **PARCIAL** (original cerrado; residual documental) | Cerrado: `gcc`/`g++` GPLv3+ como herramienta separada y OpenCode MIT sin LICENSE en el release → `README.md:141-147`, `extensions/README.md:89-98`, `extensions/opencode/build-opencode.sh:156-163`, `REPORT-008:452-456`. **Residual:** `README.md:136` todavía dice "**GNU General Public License v2.0**" y `:139` enlaza `old-licenses/gpl-2.0.html`; `:141` habla de código "GPL-3.0-or-later-only" (contradicción terminológica). Ver hallazgo MED-1. |
+| F5 | `verify_iso` no abortaba si faltaba UEFI | **CERRADO** | `extensions/lib/common.sh:118-128` exige ≥1 entrada BIOS **y** ≥1 UEFI por separado; `iso-builder/build-iso.sh:335-360` la invoca tras verificar `/boot/*`, extraer y revalidar `grub.cfg` y `efi.img`; `REPORT-008:274-278`, `:449-451`. Test negativo en `extensions/tests/negative-guards.sh:73-79`. |
 
 ---
 
 ## 3. Hallazgos por severidad
 
-### Bloqueante (BLOCKED)
+### Medio (no bloquea)
 
-- **F1 — El arranque UEFI no puede encontrar el kernel ni el initramfs**
-  (`iso-builder/build-iso.sh:235-242`, `:249-255`, `:271-275`).
-  `grub-mkstandalone` fija el prefijo en `(memdisk)/boot/grub` (comportamiento
-  documentado por GRUB: "hardcodes `$prefix` as `(memdisk)/boot/grub`"), por lo
-  que `root` queda apuntando al memdisk. El `grub.cfg` embebido usa rutas
-  absolutas `linux /boot/bzImage` e `initrd /boot/initramfs.cpio.zst`
-  (`:239-240`) **sin** `search --set=root` ni `set root=(...)`, y la imagen FAT
-  `efi.img` solo contiene `EFI/BOOT/BOOTX64.EFI` (`:271-275`). Esos archivos
-  viven en el ISO9660, no en el memdisk ni en la ESP: GRUB responderá
-  `file not found` y la rama UEFI no arrancará. La rama BIOS sí es correcta
-  (`isolinux.cfg:225-233` usa rutas relativas al ISO). El hecho de que el
-  módulo `search` esté incluido en `--modules` (`:249-250`) no basta: no se
-  invoca ninguna orden `search`. `REPORT-008:§5.3.7-8` y `:§6.3` solo validan
-  estructura (MZ, FAT, El Torito), no arranque.
-  **Corrección:** añadir `search --set=root --file /boot/bzImage` (o
-  `search --set=root --label TINYALPINE`) antes de `linux`/`initrd` en el
-  `grub.cfg` generado, y cerrar con prueba QEMU/OVMF. Es un fallo de arranque
-  de ISO, una de las cuatro causas permitidas para BLOCKED.
-
-### Altos / medios (no bloquean por sí solos)
-
-- **F2 — Guard de glibc ineficaz en el supervisor Docker**
-  (`extensions/docker/build-docker.sh:119-121`, `REPORT-008:§4.3`).
-  La comprobación `strings "$dst" | grep -F 'GNU C Library'` **no detecta** un
-  supervisor enlazado estáticamente contra glibc: al compilar el mismo `.c`
-  con `gcc -static -O2 -s` en este host se obtiene un binario con 0
-  ocurrencias de `"GNU C Library"` pero 66 cadenas `glibc` y 7 `GLIBC_` (y
-  `readelf -d` tampoco muestra `NEEDED`). Por tanto la afirmación
-  "habría abortado si ... strings de glibc" es falsa. La receta exige un host
-  Alpine en la documentación, pero el guard fail-closed no lo garantiza.
-  Sugerencia: buscar `GLIBC_`, `libc.so.6`, `ld-linux` y verificar que el
-  intérprete/paths sean musl.
-
-- **F3 — `rm -rf` sin salvaguardas en rutas controlables por el usuario**
-  (`extensions/docker/build-docker.sh:161`, `:181`;
-  `extensions/rust-toolchain/build-rust-toolchain.sh:137`, `:203`, `:224`;
-  `extensions/opencode/build-opencode.sh:150`, `:193`;
-  `iso-builder/build-iso.sh:78`, `:424-426`).
-  `SCRATCH` viene de `--scratch` o `TINYALPINE_EXT_SCRATCH`/`TINYALPINE_ISO_SCRATCH`
-  sin validación; `--clean --scratch /` ejecutaría `rm -rf /`. No hay
-  canonicalización, allowlist bajo `/tmp`, ni confirmación. Con valores por
-  defecto el riesgo es nulo, pero contradice el requisito "no `rm -rf` sin
-  salvaguardas". Sugerencia: exigir que la ruta resuelva a un subdirectorio
-  de `/tmp` (o del `TMPDIR`) y rechazar `/`, `.` y symlinks.
-
-- **F4 — Veracidad de licencias de terceros**
-  (`README.md:141`, `extensions/opencode/build-opencode.sh:159-166`,
-  `extensions/rust-toolchain/packages.txt:7-8`).
-  (a) "todas compatibles con GPLv2" es inexacto: `gcc`/`g++ 14.2.0` son
-  GPLv3+ con excepción de runtime. Agregarlos como herramienta separada es
-  agregación permitida, pero no debe afirmarse que todos los paquetes son
-  GPLv2-compatible. (b) OpenCode es MIT (confirmado en el repositorio
-  upstream) y MIT exige incluir el aviso de copyright/permiso en cada copia;
-  el release no trae LICENSE y la receta solo imprime un aviso. Sugerencia:
-  embedir el texto MIT desde una URL pinneada con hash, o documentar
-  explícitamente la excepción y quién la aprueba.
-
-- **F5 — Verificación El Torito más débil de lo reportado**
-  (`iso-builder/build-iso.sh:319-327`, `REPORT-008:§5.3.8`).
-  `verify_iso` exige `count >= 2` pero, si no aparece la cadena `UEFI`, solo
-  imprime un `ta_log` y sigue; el informe afirma "dos entradas El Torito
-  (BIOS+UEFI). Cualquier fallo aborta". Sugerencia: aborted si falta una
-  entrada BIOS o una UEFI (`grep -E 'BIOS|UEFI'` por separado).
+- **MED-1 — Residual de relicenciamiento en `README.md`.**
+  `README.md:136` afirma "TinyAlpine se distribuye bajo **GNU General Public
+  License v2.0**" y `:139` apunta a
+  `<https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>`, mientras que
+  `LICENSE` es GPLv3 y el SPDX de todo el árbol es `GPL-3.0-or-later`. `:141`
+  además dice "código GPL-3.0-or-later-only", etiqueta que no existe.
+  Corrección: texto "GNU General Public License v3.0 o posterior" + enlace
+  `<https://www.gnu.org/licenses/gpl-3.0.html>` y suprimir "-only".
+  No es una violación GPLv3: el texto licenciado y los SPDX son correctos; es
+  una afirmación documental falsa, por lo que no activa `BLOCKED`.
 
 ### Menores (NIT — no frenan el merge)
 
-- **NIT-R1 — Consistencia documental Docker/OpenRC.**
-  `REPORT-008:§9` dice "se evita systemd/OpenRC" para la extracción de `.apk`,
-  pero `extensions/docker/rootfs/etc/local.d/50-docker-activate.start:1-5`
-  depende de un hook OpenRC y `activate.sh:21` depende de `pgrep`, `:26` de
-  `nohup`. Aclarar que la base pivota a OpenRC y listar esas dependencias.
-
-- **NIT-R2 — `--check` devuelve 0 aunque el estado sea `NOT READY`**
-  (`extensions/docker/build-docker.sh:88-93` y equivalentes en Rust, OpenCode
-  e ISO). Es informativo y está documentado, pero un CI que solo mire el
-  código de salida lo interpretará como éxito. Sugerencia: `exit 3` cuando
-  faltan herramientas, como ya hace `require_tools` (`build-iso.sh:104-108`).
-
-- **NIT-R3 — Códigos de salida inconsistentes.**
-  La cabecera de `build-docker.sh:18-20` documenta 2 = error de uso y 3 =
-  herramientas ausentes, pero `ta_die` en el parser (`:39-44`) devuelve 1.
-
-- **NIT-R4 — Detección de syslinux en Debian.**
-  `build-iso.sh:52-53` prueba `/usr/share/syslinux` y `/usr/lib/syslinux`,
-  pero en Debian los archivos están en `/usr/lib/ISOLINUX`; `--check`
-  reporta `MISSING` aunque los archivos existan. Añadir ese prefijo.
-
-- **NIT-R5 — `mksquashfs -version` incondicional.**
-  `build-iso.sh:352` se ejecuta incluso en modo `--medium`, donde
-  `require_tools` no exige `mksquashfs` (`:101-103`); con `pipefail` puede
-  dejar el campo vacío en el manifiesto.
-
-- **NIT-R6 — Fecha/estado del informe.**
-  `REPORT-008:12-19` afirma "ISO validada con kernel/root sintéticos" y
-  "Rust validado estáticamente", coherente con lo reproducible aquí; sin
-  embargo `:§6.3` presume implícitamente arranque al hablar de "ISO
-  correcta" cuando solo se hicieron comprobaciones estructurales. Hacer
-  explícito que F1 impide declarar el arranque UEFI como válido.
+- **NIT-1 — Códigos de salida al construir.** La cabecera de
+  `extensions/docker/build-docker.sh:18-19` (y equivalentes) documenta 3 =
+  herramientas ausentes, pero `ta_require` (`extensions/lib/common.sh:23-31`)
+  usa `ta_die` con rc por defecto 1 (`:21`). `--check` sí devuelve 3
+  (verificado) y `build-iso.sh:108-121` también; conviene pasar 3 a
+  `ta_require` o ajustar la documentación.
+- **NIT-2 — `grub-script-check` no está en el pipeline.** `REPORT-008:271` y
+  `:370` dicen que el cfg extraído "se validó con `grub-script-check`", pero
+  `build-iso.sh` no invoca esa herramienta (solo `ta_check_grub_cfg`, que
+  comprueba cadenas). En este host el cfg generado por la plantilla pasó
+  `grub-script-check` con rc=0; lack de `xorriso` impidió repetir la extracción.
+  Sugerencia: invocarlo en `verify_iso` cuando esté disponible, o redactar el
+  informe como validación manual del builder.
+- **NIT-3 — `--volume-id` sin escapar.** `iso-builder/build-iso.sh:257` inserta
+  `$VOLID` literal en `--label "..."` y `:99` lo usa en la ruta de salida; un
+  valor con comillas o `../` podría romper el cfg o escribir fuera de
+  `OUT_DIR`. No afecta al valor por defecto `TINYALPINE`.
+- **Fuera de dominio (informativo):** `AGENTS.md:23` sigue describiendo
+  `LICENSE` como GPL v2.0; `core-rs/tiny-apk/Cargo.toml:18` habla de
+  compatibilidad GPLv2. Corresponden al Orquestador / otras ramas, no a esta.
 
 ---
 
-## 4. Veredicto
+## 4. Puntos generales bajo GPL-3.0-or-later
 
-**BLOCKED.** No hay violación GPLv2 de código propio (SPDX 24/24, sin
-relicenciamiento del proyecto), ni fallo de compilación musl nuevo, ni
-exceso grave de RAM (los topes de embed y de imagen son fail-closed y
-coherentes con los tamaños medidos). Pero F1 describe un fallo de arranque de
-la ISO en la rama UEFI: `grub.cfg` no selecciona el dispositivo raíz y el
-kernel/initramfs no están en el memdisk ni en la ESP. Es una de las cuatro
-causas autorizadas para bloquear. Corregir F1 (y, de paso, F2–F5) sobre esta
-misma rama y repetir la validación con QEMU/OVMF antes de fusionar en
+| Punto | Resultado | Evidencia |
+|---|---|---|
+| SPDX en archivos nuevos | ✅ | 26/26 archivos del diff `484fe02..HEAD` llevan `GPL-3.0-or-later`; `LICENSE` contiene el texto GPLv3. No hay `Cargo.lock` versionado en el árbol, por lo que no hay excepción que documentar aquí (el único registro es la recomendación pendiente en `REVIEW-feat-core-rust-init.md:170-172`, fuera de este dominio). |
+| Cero bloatware | ✅ | Sin `glibc`/`systemd`/GTK/Qt/Electron en la base: `extensions/rust-toolchain/packages.txt` usa Alpine musl; `extensions/docker/supervisor/tiny-docker-activate.c:262-315` (flock 262, bind/listen 294-295, spawn 315) mantiene 0 MB de dockerd en reposo; `activate.sh:16-27` solo arma el supervisor; guard de glibc en `build-initramfs.sh:83-98` y en `common.sh:79-99`. |
+| RAM / almacenamiento | ✅ | SquashFS zstd RO y determinista (`common.sh:186-205`, `:207-213`); ZRAM zstd temprano (`core-rs/src/bin/init.rs:366-376`, `build-iso.sh:227` con `zswap.enabled=0`); `.apk` extraídos en staging del host y montados como lower, nunca descomprimidos en `/` (`common.sh:172-184`, `iso-builder/build-initramfs.sh:122-135`, `init-media.sh:21-45`); tope duro de embed 128 MiB (`build-iso.sh:49`,`:212-214`). No hay exceso grave de RAM. |
+| Veracidad de REPORT-008 | ✅/⚠️ | Tamaños y hashes coherentes con los manifiestos y con lo ejecutado: Docker 71,843,840 B / `9cd952cb…6143a` (`REPORT-008:41`,`:196-197`,`:464` vs `docker/manifest.env:11-13`); OpenCode 124,370,944 B / `a67efd6d…5bfe7c` (`:42`,`:220-223`,`:466` vs `opencode/manifest.env:10-17`); Rust declarado **estimado**, no medido (`:48-50`,`:465`,`:470`). ISO sintética y reproducibilidad presentadas como validación estructural, no como arranque (`:338-385`). Única salvedad: NIT-2 sobre `grub-script-check`. |
+| Higiene | ✅ | 0 blobs >1 MB, 0 imágenes/binarios commiteados, 0 secretos, 0 `sudo` en scripts, rutas todas dentro del dominio. |
+
+---
+
+## 5. Veredicto
+
+**APPROVED-WITH-NITS.** Los cinco hallazgos de `f343dc1` están cerrados en el
+código (F1, F2, F3, F5) o solo con un residuo documental (F4). F1 está
+resuelta de forma razonable: el cfg embebido localiza el ISO9660 con `search
+--file`, tiene fallback por etiqueta, fija `root`, declara los módulos
+necesarios y se revalida tras extraerlo de la ISO. **No hubo arranque real con
+QEMU/OVMF** porque el firmware no está en el host; el builder lo declara
+honestamente y documenta el comando exacto: queda como pendiente de CI, no
+como bloqueo.
+
+No se da ninguna de las cuatro condiciones que autorizan `BLOCKED` según
+`AGENTS.md` §3: no hay violación GPLv3 de código propio (LICENSE y SPDX
+correctos), no hay fallo de compilación musl observado, no hay fallo de
+arranque observado (no se ejecutó) y no hay exceso grave de RAM. Los nits,
+incluido MED-1, se encolan para el builder sin frenar el merge a
 `integration`.
 
-**Revisor:** `Agent-Role: reviewer` · `Agent-Model: hy4` · `Review-Status: BLOCKED`
+**Revisor:** `Agent-Role: reviewer` · `Agent-Model: hy4` · `Review-Status: APPROVED-WITH-NITS`
