@@ -25,6 +25,11 @@ if [ -r /proc/cmdline ]; then
         esac
     done
 fi
+# Normalise a relative iso_file= to an absolute path inside the partition.
+case "$iso_file" in
+    ""|/*) ;;
+    *) iso_file="/$iso_file" ;;
+esac
 
 # Load any bundled kernel modules. The Sprint 4 kernel has ATA/AHCI as modules
 # (=m), so /dev/sr0 only appears after libata/libahci/ahci are loaded. Modules

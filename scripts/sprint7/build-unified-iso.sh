@@ -203,7 +203,14 @@ fi
 if [ -n "$MODULES_DIR" ]; then
     for m in libata libahci ahci ata_piix usbcore usb-common ehci-hcd ehci-pci xhci-hcd xhci-pci usb-storage r8169; do
         f="$(find "$MODULES_DIR" -type f -name "$m.ko.zst" -print -quit || true)"
-        [ -n "$f" ] && MODULES+=("$f")
+        if [ -z "$f" ]; then
+            f="$(find "$MODULES_DIR" -type f -name "$m.ko" -print -quit || true)"
+        fi
+        if [ -n "$f" ]; then
+            MODULES+=("$f")
+        elif [ "$m" = "r8169" ]; then
+            echo "build-unified-iso: WARNING: r8169 module not found under $MODULES_DIR; wired NIC support omitted" >&2
+        fi
     done
 fi
 

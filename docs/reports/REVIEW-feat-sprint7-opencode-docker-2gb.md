@@ -1,0 +1,62 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# REVIEW — `feat/sprint7-opencode-docker-2gb`
+
+- **Rama:** `feat/sprint7-opencode-docker-2gb`
+- **Worktree:** `/home/usb/tinyalpine-worktrees/feat-sprint7-opencode-docker-2gb`
+- **Commits auditados:** `f412c40` (docs), `9d584f8` (feat: r8169 + iso_file loopback + losetup + xorriso)
+- **Base declarada:** `c2b4fb2` (merge Sprint 6); el branch incluye además `b8035c3` (BPF/cgroup-bpf)
+- **Rol:** reviewer (`Agent-Role: reviewer`, `Agent-Model: hy4`)
+- **Fecha:** 2026-12-14
+- **Modo:** solo lectura + este informe. No se ejecutó QEMU/TCG, ni builds del kernel/Rust; no se hizo commit/push/checkout/reset/stash; no se modificó código.
+
+## Veredicto
+
+**APPROVED-WITH-NITS**
+
+No concurre ninguna de las cuatro causas de `BLOCKED` definidas en `AGENTS.md:49`: no hay violación GPL-3.0-or-later, no hay cambio que rompa la compilación musl, no se detecta fallo de arranque/kernel panic introducido por este diff (el camino directo USB `dd`/CD queda intacto) y el incremento de RAM es despreciable (unos cientos de KB de módulos en el initramfs; las extensiones pesadas siguen siendo SquashFS montadas en solo lectura). Los NITs son de robustez y documentación; ninguno frena el merge.
+
+## Matriz de verificación
+
+| # | Comprobación | Resultado | Evidencia |
+|---|---|---|---|
+| 1 | SPDX GPL-3.0-or-later en scripts/docs tocados | ✅ | Los 5 ficheros tocados llevan cabecera SPDX: `init-media.sh:2`, `build-initramfs.sh:2`, `build-unified-iso.sh:2`, `build-artifacts.yml:1`, `REPORT-015:1`. |
+| 2 | Sin API key ni host privado versionado | ✅ | `bash scripts/sprint7/test-no-secrets.sh` → `clean (173 tracked files scanned)`, exit 0. `git grep` repo-wide: solo aparecen **nombres** de variable (`OPUNL_API_KEY`, `OPUNL_BASE_URL`, …) en `scripts/sprint7/guest-hooks.sh:172-336` y en el propio test (`scripts/sprint7/test-no-secrets.sh:23-25`); ningún valor, token `sk-` ni el host del endpoint (`<endpoint-host>`). En `REPORT-015` el endpoint está redactado como `<endpoint-host>` (`:38`, `:208-209`). No se imprimió ningún valor sensible. |
+| 3 | `iso-builder/initramfs/init-media.sh` | ✅ con NITs | Ver detalle below. Parseo `iso_file` en `:20-27`; montaje ext4/ext2/vfat `ro` en `:67-72`; `losetup -r` en `:77`; ISO9660 `ro` + `/media/ext` en `:78`; limpieza loop+umount en `:82-86`; fallback `/dev/sdX`/`/dev/sr0` intacto en `:96-110`; bind `/media/ext → /ext` en `:117`. |
+| 4 | `scripts/sprint7/build-unified-iso.sh` | ✅ con NIT | Resolución `lib/modules` en `:203-208` (añade `usbcore …, r8169`); `find … -name "$m.ko.zst"` + `[ -n "$f" ] && MODULES+=` en `:205-206` — verificado que con `set -euo pipefail` un módulo ausente **no** aborta (comprobado con un snippet aislado, exit 0). `CONFIG_R8169=m` en `kernel/configs/tinyalpine.config:147`. El formato `.ko.zst` es correcto: `CONFIG_MODULE_COMPRESS_ZSTD=y` (`kernel/configs/tinyalpine.config:244`). |
+| 5 | `iso-builder/build-initramfs.sh` | ✅ | Applet `losetup` añadido en `:115`. `install_modules` (`:151-174`) y `verify_archive` (`:216-224`) siguen comprobando cada `.ko`/`.ko.zst` en `/lib/modules/tinyalpine/<name>`; sin regresión. Verificado con el busybox real del sprint (`BusyBox v1.37.0`, `/home/usb/tmp/sprint7/boot/busybox.static`) que `losetup` admite `-f`, `-r` y `-d`. |
+| 6 | `.github/workflows/build-artifacts.yml` | ✅ con NIT | Job `iso` con `needs: [kernel, rust]` (`:99-103`); `xorriso` instalado en `:107-108` **antes** de la verificación `:178-184`; argumentos a `build-unified-iso.sh` correctos en `:168-176`; artefactos `tinyalpine-unified-iso` con ISO+sha256+manifiesto en `:186-195`. Riesgo menor de trigger (NIT-3). |
+| 7 | RAM/tamaño y regresiones Sprint 6/7 | ✅ | Único delta persistente: symlink de applet `losetup` y unos pocos `.ko.zst` (r8169 ≈ centenas de KB) dentro del initramfs. `CONFIG_MII=y`, `CONFIG_PHYLIB=y`, `CONFIG_MDIO_BUS=y` en el config compilado (`/home/usb/tmp/sprint4/kernel-scratch/out/config-6.18.67-x86_64:1887,2145-2146`), luego `r8169.ko` carga sin módulos extra. Docker (≈69 MiB) y OpenCode (≈119 MiB) siguen como capas SquashFS medium, no en `/` ni en RAM; reposo 25–26 MB según `REPORT-015:251-252,284-286`. Sin regresión frente a Sprint 6. |
+| 8 | Coherencia de `REPORT-015` | ✅ con NIT | Endpoint redactado (`:38`, `:208-209`); evidencia honesta (prueba real de API cancelada por congelación del host bajo TCG, `:17-20`, `:213`); sección bare-metal completa (`:335-368`) con `dd` y con GRUB `loopback`+`iso_file=`; secretos descritos como fuera de git y vía 9p RO (`:47-50`, `:179-185`). NIT de staleness en `:46`. |
+
+## Detalle: `init-media.sh` (punto 3)
+
+- El parseo de `/proc/cmdline` (`:21-27`) se hace después de montar `/proc` (`:15`), que es necesario porque el script original no lo montaba. El bucle `case "$arg" in iso_file=*)` acepta la última ocurrencia, coherente con la línea simple que genera GRUB.
+- `attach_iso_file` (`:61-89`) itera particiones con los globs `/dev/sd?[0-9]* /dev/vd?[0-9]* /dev/nvme?n?p[0-9]*` (`:64`). En `sh` (busybox ash), si un patrón no coincide queda literal y `[ -b "$part" ]` lo descarta: seguro. Prueba ext4 → ext2 → vfat con `-o ro` (`:67`); no se corrompe el medio.
+- La ruta del fichero se construye como `"/host$iso_file"` (`:74`, `:77`). Con el ejemplo documentado (`iso_file=/boot/tinyalpine/tinyalpine.iso`, `REPORT-015:349,359`) resolve a `/host/boot/...`: correcto. Ver NIT-1 para paths relativos.
+- `losetup -f` (`:75`) con fallback `/dev/loop0` (`:76`), `losetup -r` (`:77`) y montaje ISO9660 `ro` validando `/media/ext` (`:78`). Si falla el montaje ISO, se desmonta `/media` y se libera el loop (`:82-83`); si no está el fichero o falla el montaje de partición, se desmonta `/host` (`:86`). No hay fuga de loop en la ruta de error.
+- **Arranque directo intacto:** sin `iso_file=`, `attach_iso_file` no se invoca (`:92-94`), `found` sigue 0 y el bucle `while [ "$found" -ne 1 ] && [ "$tries" -lt 30 ]` (`:96`) se comporta igual que el original; la única diferencia semántica es la condición `found -ne 1`, que es redundante en ausencia del parámetro. El `dd` a USB y el CD (`/dev/sr0`) siguen detectándose por ISO9660 en `:97-105`.
+
+## Detalle: CI (punto 6)
+
+- `build-unified-iso.sh` se ejecuta dentro de `alpine:3.22` y allí instala `xorriso` (`build-unified-iso.sh:150-154`); el `xorriso` del runner (`:107-108`) se usa solo para `-report_el_torito` (`:183`). Sin ordenación inversa.
+- Los mounts se mapean con la misma ruta absoluta dentro del contenedor (`build-unified-iso.sh:226-251`), y `MODULES_DIR` se deriva del tarball dentro del contenedor (`:164-166`) bajo `SCRATCH`, que sí está montado (`:237`). Por tanto los `--module` autodetectados son legibles por `build-iso.sh`.
+- Auto-detección de config: `find … -name 'config-*' -print -quit` (`:162`) coincide con `boot/config-${VERSION}-${ARCH}` generado por `kernel/build.sh:425,468`. Los módulos están en `lib/modules/...` del tarball. Riesgo bajo de fallo del job por rutas.
+
+## NITs priorizados
+
+- **NIT-1 (P1 – robustez del arranque loopback):** `iso-builder/initramfs/init-media.sh:74,77` asume que `iso_file` empieza por `/`. Un valor relativo produciría `/hostruta/...`, no encontraría el fichero y caería al shell (`:112-115`) sin pista clara. Normalizar con `case "$iso_file" in /*) ;; *) iso_file="/$iso_file" ;; esac` tras el parseo (`:27`). La documentación usa rutas absolutas, por lo que no es un fallo del commit actual.
+- **NIT-2 (P2 – degradación silenciosa):** `scripts/sprint7/build-unified-iso.sh:205` solo busca `$m.ko.zst`; `[ -n "$f" ] && MODULES+=("$f")` (`:206`) omite sin avisar. Con `CONFIG_MODULE_COMPRESS_ZSTD=y` es correcto, pero con un `--modules-dir` de módulos sin comprimir el ISO resultante se quedaría sin `r8169` y sin red cableada en bare-metal. Añadir búsqueda de `$m.ko` y un `warn` explícito si `r8169` no se resuelve.
+- **NIT-3 (P2 – CI/docs):** `.github/workflows/build-artifacts.yml:18-20` dispara `push` solo contra `feat/ci-build` (más `workflow_dispatch`): un merge a `integration`/`main` no validará el job `iso`. Añadir esas ramas o documentar `gh workflow run build-artifacts.yml --ref <rama>`. En coherencia, `REPORT-015:46` dice «Aún no ejecutado» aunque el run `49290170500` ya está en curso; actualizar el estado cuando termine.
+- **NIT-4 (P3):** `iso-builder/initramfs/init-media.sh:75-76` intenta un único `losetup -r` sobre `/dev/loop0` si `losetup -f` falla; si `loop0` está ocupado, se descarta el arranque loopback. Probar unos pocos dispositivos antes de caer al fallback.
+- **NIT-5 (P3):** `iso-builder/initramfs/init-media.sh:22` usa `for arg in $(cat /proc/cmdline)` (word-splitting); rutas `iso_file` con espacios no son soportadas. Aceptable para GRUB, pero documentarlo.
+- **NIT-6 (P3 – claridad documental):** `REPORT-015:275` agrupa «sin veth/bridge ni USER_NS» entre las limitaciones del *kernel provisional*, mientras `:122` lista `USER_NS` como `=y` en el fragmento (confirmado en `kernel/configs/tinyalpine.config:173`). Es compatible (provisional vs. CI), pero conviene explicitar «kernel provisional Sprint 4» en `:275` para evitar la aparente contradicción.
+
+## Notas finales
+
+- La prueba real de la API externa está honestamente marcada como cancelada (`REPORT-015:17-20,203-214`); no se afirma un `OPENCODE_API_OK` inexistente. El endpoint versionado es solo el placeholder `<endpoint-host>`.
+- Los marcadores `DOCKER_PULL_OK` y `USB_PERSIST_COLD_RESTORE_OK` se presentan con sus hashes/tamaños y se atribuyen a la ISO provisional; el reporte no sobredice `docker run`, que sigue supeditado al kernel de CI (`REPORT-015:97-125,273-286`). Coherente.
+- No se ejecutó QEMU ni ningún build pesado, conforme a las restricciones; la validación de arranque real con el kernel de CI queda para el run `49290170500`, tal como indica el propio reporte.
+
+Review-Status: APPROVED-WITH-NITS
+Agent-Role: reviewer
+Agent-Model: hy4
