@@ -430,15 +430,14 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
   `CONFIG_DRM_I915=y`; `EXT4_FS=y`, `BLK_DEV_LOOP=y`, `ISO9660_FS=y`.
 - Docker real (`docker run`, `veth`/`bridge`) sigue requiriendo el kernel de CI
   (BPF/cgroup-bpf); esa ISO de CI es la que se prueba en bare-metal.
-- **Entregable de esta sesión:** ISO de CI verificada en
-  `/home/usb/tmp/sprint7/iso-ci/tinyalpine-tinyalpine.iso`
-  (sha256 `af4db005f5a11ce4cf2598df31ef152cf14a10665a2e27be9d6595623facc125`,
-  El Torito BIOS+UEFI, `r8169.ko.zst` incluido). La prueba de arranque real en
-  el portátil queda **diferida a petición del usuario** (solo hay un USB, `/dev/kvm`
-  sin ACL y `sudo` requiere contraseña interactiva). Material listo en
-  `/home/usb/tmp/sprint7/loopback/`: `bzImage`, `initramfs.cpio.zst` e
-  `install-loopback-grub.sh` (crea `/boot/tinyalpine/`, añade `42_tinyalpine` a
-  GRUB y ejecuta `update-grub`).
+- **Entregable:** ISO de CI verificada, instalada por loopback en
+  `/boot/tinyalpine/tinyalpine.iso` (El Torito BIOS+UEFI, `r8169.ko.zst`
+  incluido) y arrancada desde GRUB con las cuatro entradas del instalador
+  `/home/usb/tmp/sprint7/loopback/install-tinyalpine-grub.sh` (respaldos en
+  `/root/grub-backup`, elimina la entrada Tiny Core, `update-grub` +
+  `grub-script-check`). El instalador `install-loopback-grub.sh` es la variante
+  mínima anterior (extrae `bzImage`/`initramfs`); esta sesión usa el de GRUB
+  `loopback` con `iso_uuid`.
 - Si el NIC no levanta con `r8169`, faltará el firmware
   `rtl_nic/rtl8411-1.fw`/`rtl8411-2.fw` (presente en el host, ausente en la ISO);
   se añadiría como extensión/firmware en un commit posterior.

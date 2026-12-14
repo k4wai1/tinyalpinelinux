@@ -108,3 +108,18 @@ Agent-Model: hy4
 Review-Status: APPROVED-WITH-NITS
 Agent-Role: reviewer
 Agent-Model: hy4
+
+---
+
+## Addendum — commit `b6f53d3`
+
+**Veredicto del delta: APPROVED-WITH-NITS.** Sin BLOCKED: no hay GPL, musl, panic/fallo de arranque (al contrario, evita caer al shell) ni RAM excesiva. Solo lectura; sin QEMU/TCG ni builds.
+
+- **Sintaxis/POSIX (✅):** `sh -n` y `dash -n` pasan. `iso_uuid=` se extrae con `${arg#iso_uuid=}` (`:26`); `findfs "UUID=$iso_uuid"` (`:103`) anida correctamente las comillas dentro de `$(...)`; no se usa `local` y las variables globales (`part`, `mounted`, `loop`) no colisionan. Los applets `findfs`, `blkid` y `losetup` están presentes en el initramfs (`iso-builder/build-initramfs.sh:115`).
+- **UUID y reintento (✅):** `attach_iso_file` (`:99-112`) prueba `findfs UUID=...` y, si no resolver o falla, escanea todas las particiones (`:108-110`). `try_attach_part` (`:69-94`) desmonta `/host` en **todos** los caminos de fallo (`:92`) y libera `/media` + el loop si el ISO no sirve (`:88-89`); en éxito deja `/host` montado y `/media/ext` disponible (`:84-86`) para el bind de `:144`. El bucle reintenta `attach_iso_file` al inicio de cada pasada (`:121-123`) hasta 60 iteraciones con `sleep 1` (`:120,136`), por lo que una partición que aparece tarde se acaba resolviendo con retorno 0.
+- **Sin regresiones (✅):** sin `iso_file=`, no se llama a `attach_iso_file` y la detección directa `/dev/sr0`/`/dev/sdX` por ISO9660 sigue intacta (`:124-133`); el bucle está acotado a 60, sin colgas infinitas, y no cambia el consumo de RAM.
+- **Secretos y documento (✅):** `test-no-secrets.sh` → `clean (174 tracked files scanned)`, exit 0. `REPORT-015:403-428` documenta `iso_uuid`, el reintento de 60 s y actualiza el ejemplo GRUB (`insmod loopback`, `iso_uuid=…`), coherente con el código. NIT P3: el reporte cita dos instaladores distintos (`install-tinyalpine-grub.sh` en `:428` e `install-loopback-grub.sh` en `:440`, ambos solo en `/home/usb/tmp/sprint7/loopback/`); conviene señalar cuál es el vigente. Persisten los P3 ya registrados: único fallback `/dev/loop0` (`:81-82`), word-splitting en `/proc/cmdline` (`:23`) y `exit` del shell como PID 1.
+
+Review-Status: APPROVED-WITH-NITS
+Agent-Role: reviewer
+Agent-Model: hy4
