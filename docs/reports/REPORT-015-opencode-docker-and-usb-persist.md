@@ -444,19 +444,37 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
 
 ### Modos de arranque (cmdline)
 
-- `tinyalpine.desktop=1` → sesión Wayland MangoWC + panel + foot.
-- `tinyalpine.shell=1` → consola interactiva (`exec /bin/sh`) en lugar del
-  `poweroff` de la autoprueba; `tiny-net`, `tiny-apk`, `tiny-persist` y
-  `tiny-sys` quedan en `PATH`. Si se combina con `tinyalpine.desktop=1` y el
-  compositor no arranca (`DESKTOP_FAIL`), imprime `DESKTOP_FALLBACK_CONSOLE` y
-  cae a consola en vez de quedarse colgado. (El ISO de CI instala un stub de
-  MangoWC, así que el escritorio real requiere compilarlo.)
+- `tinyalpine.desktop=1` → sesión Wayland MangoWC + panel + foot. La sesión
+  corre en segundo plano (sin `exec`); si el compositor no arranca o termina,
+  `rc.init` cae a una consola en `/dev/tty1` en vez de dejar morir a PID 1.
+- `tinyalpine.shell=1` → consola interactiva en `/dev/tty1` cuando no hay
+  escritorio o como fallback si este falla; `tiny-net`, `tiny-apk`,
+  `tiny-persist` y `tiny-sys` quedan en `PATH`.
+- `tinyalpine.mode=console` → fuerza consola: omite MangoWC aunque se pase
+  `tinyalpine.desktop=1` (igual que `nomodeset`).
 - `tinyalpine.nopersist=1` → desactiva la persistencia USB: ni restaura
   (`sprint7_usb_cold`) ni guarda, porque tiene prioridad sobre
   `tinyalpine.usb.persist=save`; imprime `USB_PERSIST_DISABLED`. Ninguna de las
   cuatro entradas de escritorio combina ambos flags.
-- `nomodeset loglevel=7` → diagnóstico sin KMS y con logs detallados.
+- `nomodeset loglevel=7` → diagnóstico sin KMS; al detectar `nomodeset` se
+  omite Wayland y se abre consola en `tty1` con logs detallados.
 
-Estas dos primeras opciones (`shell`, `nopersist`) se añadieron en
+PID 1 nunca sale: la consola se ejecuta dentro de un bucle `while :; do
+setsid /bin/sh -i </dev/tty1 >/dev/tty1; sleep 1; done`, así que un `exit` del
+shell solo reinicia la consola (antes un `exec /bin/sh` sin tty de entrada
+mataba a PID 1 y el kernel reiniciaba con *Attempted to kill init!*). La salida
+de etapa 2 se duplica a `tty0` (pantalla) y `ttyS0` (serie) con una FIFO +
+`tee`; si no se puede crear, cae a `/dev/console`. En las entradas GRUB se usa
+`console=ttyS0,115200 console=tty0` para que `tty0` sea la consola preferida si
+el fan-out no está disponible.
+
+En las entradas interactivas (`desktop=1`, `shell=1` o `mode=console`) se
+omiten las autopruebas largas (loop/tiny-apk/glibc, incluido el `sleep 8` del
+holder) y solo se restaura la persistencia si existe de verdad una partición
+`TAPERSIST` (comprobación `blkid` rápida), para que el prompt aparezca en pocos
+segundos; el arranque sin flags del harness QEMU conserva todas las
+autopruebas y el `poweroff`.
+
+Estas opciones (`shell`, `mode=console`, `nopersist`) se añadieron en
 `scripts/sprint4-boot/rc.init`; el resto del cmdline (`tinyalpine.ext=…`,
-`iso_file=…`) es el de la ISO.
+`iso_file=…`, `iso_uuid=…`) es el de la ISO.

@@ -6,15 +6,80 @@
 # glibc binary from the isolated extension and, with tinyalpine.desktop=1,
 # starts the MangoWC + foot session.
 #
-# All evidence is printed to /dev/console (serial in QEMU) with stable markers
-# so the harness/report can grep it. Nothing here touches real disk devices.
+# All evidence is printed to the physical console (tty0) and serial (ttyS0)
+# with stable markers so the harness/report can grep it. Nothing here touches
+# real disk devices.
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-exec >/dev/console 2>&1
+
+# /dev/console only reaches the *preferred* console (the last console= on the
+# kernel command line), which is ttyS0 here. On bare metal that makes the
+# screen go dark as soon as this script takes over. Mirror stage-2 output to
+# the physical tty0 and to ttyS0 when both exist (the CI harness greps the
+# serial log); fall back to /dev/console if the fan-out cannot be created.
+setup_console() {
+    if [ -c /dev/tty0 ] && [ -c /dev/ttyS0 ] \
+       && command -v tee >/dev/null 2>&1 \
+       && command -v mkfifo >/dev/null 2>&1 \
+       && command -v cat >/dev/null 2>&1; then
+        mkdir -p /run/tinyalpine 2>/dev/null || true
+        fifo=/run/tinyalpine/console.fifo
+        rm -f "$fifo" 2>/dev/null || true
+        if mkfifo "$fifo" 2>/dev/null; then
+            ( while :; do cat "$fifo" 2>/dev/null; sleep 1; done \
+                | tee /dev/tty0 /dev/ttyS0 >/dev/null 2>&1 ) &
+            exec >"$fifo" 2>&1
+            return 0
+        fi
+    fi
+    exec >/dev/console 2>&1
+}
+setup_console
+
+# Interactive boot entries skip the long self-test suite so the console prompt
+# appears in a few seconds. The QEMU harness boots without these flags and
+# still gets every evidence marker.
+interactive=0
+if grep -qE 'tinyalpine\.(mode=console|shell=1|desktop=1)' /proc/cmdline 2>/dev/null; then
+    interactive=1
+fi
 
 is_mounted() {
     grep -q " $1 " /proc/mounts 2>/dev/null
+}
+
+# Fast check for a USB persistence partition; sprint7_usb_cold waits up to 20 s
+# for a TAPERSIST device, which should not delay a normal boot.
+has_tapersist() {
+    for d in /dev/sd?1 /dev/sd[a-z]1; do
+        [ -b "$d" ] || continue
+        blkid "$d" 2>/dev/null | grep -q 'LABEL="TAPERSIST"' && return 0
+    done
+    return 1
+}
+
+# Interactive console on /dev/tty1. Never `exec` a shell from PID 1: if PID 1
+# exits the kernel panics ("Attempted to kill init!") and reboots. The loop
+# restarts the shell if it exits, so init stays alive forever.
+run_console() {
+    echo "CONSOLE_SHELL_READY"
+    echo "TinyAlpine console on tty1: tiny-net, tiny-apk, tiny-persist, tiny-sys."
+    tty=/dev/tty1
+    [ -c "$tty" ] || tty=/dev/console
+    if command -v setsid >/dev/null 2>&1; then
+        have_setsid=1
+    else
+        have_setsid=0
+    fi
+    while :; do
+        if [ "$have_setsid" -eq 1 ]; then
+            setsid /bin/sh -i <"$tty" >"$tty" 2>&1
+        else
+            /bin/sh -i <"$tty" >"$tty" 2>&1
+        fi
+        sleep 1
+    done
 }
 
 echo
@@ -48,6 +113,7 @@ tiny-sys --dry-run zram 2>&1 || echo "tiny-sys dry-run exit=$?"
 echo "--- tiny-sys service (dry-run) ---"
 tiny-sys --dry-run service seatd status 2>&1 || echo "tiny-sys service exit=$?"
 
+if [ "$interactive" -eq 0 ]; then
 echo "--- tiny-persist save/restore simulation (tmpfs only) ---"
 PERSIST_DIR=/run/tinyalpine/persist-test
 rm -rf "$PERSIST_DIR"
@@ -171,6 +237,7 @@ echo "--- tiny-persist help ---"
 tiny-persist --help 2>&1 | head -6 || true
 echo "--- tiny-net status ---"
 tiny-net status 2>&1 | head -20 || echo "tiny-net exit=$?"
+fi
 
 # Sprint 7 optional hooks (Docker, OpenCode external API, USB persistence).
 # The hook file is staged into the guest root by scripts/sprint7/build-unified-iso.sh.
@@ -187,12 +254,14 @@ if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     elif grep -q 'tinyalpine.usb.persist=save' /proc/cmdline; then
         sprint7_usb_save
     elif [ -d /sys/bus/usb/devices ] && \
-         [ "$(ls /sys/bus/usb/devices 2>/dev/null | wc -l)" -gt 1 ]; then
+         [ "$(ls /sys/bus/usb/devices 2>/dev/null | wc -l)" -gt 1 ] && \
+         has_tapersist; then
         sprint7_usb_cold
     fi
 fi
 
-if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
+if grep -q 'tinyalpine.desktop=1' /proc/cmdline && \
+   ! grep -qE 'nomodeset|tinyalpine\.mode=console' /proc/cmdline; then
     echo "===== desktop: MangoWC + foot ====="
     export XDG_RUNTIME_DIR=/run/user/0
     mkdir -p "$XDG_RUNTIME_DIR" /run/seatd /run/tinyalpine/log
@@ -299,20 +368,19 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
         tail -n 40 /run/tinyalpine/log/session.log 2>/dev/null || true
         echo "--- seatd.log ---"
         tail -n 20 /run/tinyalpine/log/seatd.log 2>/dev/null || true
-        if grep -q 'tinyalpine.shell=1' /proc/cmdline; then
-            echo "DESKTOP_FALLBACK_CONSOLE"
-            exec /bin/sh
-        fi
+        echo "DESKTOP_FALLBACK_CONSOLE"
+        run_console
     fi
-    echo "===== desktop test holding (QEMU will be stopped by the harness) ====="
-    while :; do sleep 3600; done
+    # The compositor can start and then exit (or crash later). Keep PID 1 in
+    # this script and fall back to a console instead of returning/exec'ing.
+    wait "$SESSION_PID"
+    echo "DESKTOP_EXITED: compositor session ended; falling back to console"
+    run_console
 else
     echo "===== text console boot verified ====="
     echo "BOOT_TEXT_OK"
-    if grep -q 'tinyalpine.shell=1' /proc/cmdline; then
-        echo "CONSOLE_SHELL_READY"
-        echo "TinyAlpine console: tiny-net, tiny-apk, tiny-persist, tiny-sys available."
-        exec /bin/sh
+    if grep -qE 'nomodeset|tinyalpine\.mode=console|tinyalpine\.shell=1' /proc/cmdline; then
+        run_console
     fi
     sync
     poweroff -f
