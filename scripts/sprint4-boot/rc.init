@@ -299,6 +299,10 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
         tail -n 40 /run/tinyalpine/log/session.log 2>/dev/null || true
         echo "--- seatd.log ---"
         tail -n 20 /run/tinyalpine/log/seatd.log 2>/dev/null || true
+        if grep -q 'tinyalpine.shell=1' /proc/cmdline; then
+            echo "DESKTOP_FALLBACK_CONSOLE"
+            exec /bin/sh
+        fi
     fi
     echo "===== desktop test holding (QEMU will be stopped by the harness) ====="
     while :; do sleep 3600; done

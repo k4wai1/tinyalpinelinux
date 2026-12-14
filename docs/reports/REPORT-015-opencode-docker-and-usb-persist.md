@@ -443,7 +443,10 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
 - `tinyalpine.desktop=1` → sesión Wayland MangoWC + panel + foot.
 - `tinyalpine.shell=1` → consola interactiva (`exec /bin/sh`) en lugar del
   `poweroff` de la autoprueba; `tiny-net`, `tiny-apk`, `tiny-persist` y
-  `tiny-sys` quedan en `PATH`.
+  `tiny-sys` quedan en `PATH`. Si se combina con `tinyalpine.desktop=1` y el
+  compositor no arranca (`DESKTOP_FAIL`), imprime `DESKTOP_FALLBACK_CONSOLE` y
+  cae a consola en vez de quedarse colgado. (El ISO de CI instala un stub de
+  MangoWC, así que el escritorio real requiere compilarlo.)
 - `tinyalpine.nopersist=1` → desactiva la persistencia USB: ni restaura
   (`sprint7_usb_cold`) ni guarda, porque tiene prioridad sobre
   `tinyalpine.usb.persist=save`; imprime `USB_PERSIST_DISABLED`. Ninguna de las
