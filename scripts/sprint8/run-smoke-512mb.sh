@@ -42,7 +42,7 @@ qemu-system-x86_64 \
     -kernel "$WORK/bzImage" \
     -initrd "$WORK/initramfs.cpio.zst" \
     -cdrom "$ISO" \
-    -nic user,model=rtl8139 \
+    -nic user,model=virtio-net-pci \
     -display none \
     -serial "file:$LOG" \
     -no-reboot \

@@ -27,7 +27,9 @@ setup_console() {
         fifo=/run/tinyalpine/console.fifo
         rm -f "$fifo" 2>/dev/null || true
         if mkfifo "$fifo" 2>/dev/null; then
-            ( while :; do cat "$fifo" 2>/dev/null; sleep 1; done \
+            # read is line-based so the last partial chunk is not stuck in a
+            # 4 KiB buffer when PID 1 powers off.
+            ( while IFS= read -r line; do printf '%s\n' "$line"; done <"$fifo" \
                 | tee /dev/tty0 /dev/ttyS0 >/dev/null 2>&1 ) &
             exec >"$fifo" 2>&1
             return 0
@@ -69,13 +71,18 @@ run_console() {
     echo "TinyAlpine console on tty1: tiny-net, tiny-apk, tiny-persist, tiny-sys."
     tty=/dev/tty1
     [ -c "$tty" ] || tty=/dev/console
-    if command -v cttyhack >/dev/null 2>&1; then
-        have_cttyhack=1
+    # setsid -c makes $tty the controlling terminal (TIOCSCTTY), so Ctrl+C
+    # delivers SIGINT to the foreground job; cttyhack would pick the preferred
+    # console (ttyS0) instead. BusyBox setsid has -c; fall back otherwise.
+    if setsid --help 2>&1 | grep -q -- '-c'; then
+        have_ctty=1
     else
-        have_cttyhack=0
+        have_ctty=0
     fi
     while :; do
-        if [ "$have_cttyhack" -eq 1 ]; then
+        if [ "$have_ctty" -eq 1 ]; then
+            setsid -c /bin/sh -i <"$tty" >"$tty" 2>&1
+        elif command -v cttyhack >/dev/null 2>&1; then
             setsid cttyhack /bin/sh -i <"$tty" >"$tty" 2>&1
         else
             setsid /bin/sh -i <"$tty" >"$tty" 2>&1
@@ -88,7 +95,7 @@ run_console() {
 # service alive. Started only when the runit binaries are in the rootfs.
 start_runsvdir() {
     command -v runsvdir >/dev/null 2>&1 || return 0
-    mkdir -p /run/service /run/runit
+    mkdir -p /run/service /run/runit /run/tinyalpine/log
     RUNSVDIR_PID=
     if ! pgrep -x runsvdir >/dev/null 2>&1; then
         runsvdir -P /run/service >/run/tinyalpine/log/runsvdir.log 2>&1 &
@@ -334,13 +341,13 @@ fi
 # tinyalpine.smoke=1; not part of a normal boot.
 run_smoke() {
     echo "===== smoke test ====="
-    echo "--- tty check (cttyhack on tty1) ---"
-    if command -v cttyhack >/dev/null 2>&1 && [ -c /dev/tty1 ]; then
-        setsid cttyhack /bin/sh -c 'tty' </dev/tty1 >/tmp/tty-smoke.out 2>&1 || true
+    echo "--- tty check (controlling tty on tty1) ---"
+    if [ -c /dev/tty1 ]; then
+        setsid -c /bin/sh -c 'tty' </dev/tty1 >/tmp/tty-smoke.out 2>&1 || true
+        cat /tmp/tty-smoke.out 2>/dev/null || true
     else
-        echo "(cttyhack or /dev/tty1 missing)"
+        echo "(/dev/tty1 missing)"
     fi
-    cat /tmp/tty-smoke.out 2>/dev/null || true
     echo "--- tiny-net status ---"
     tiny-net status 2>&1 || true
     echo "--- tiny-sys zram ---"
@@ -354,6 +361,9 @@ run_smoke() {
         echo "sv missing"
     fi
     echo "SMOKE_DONE"
+    # Give the console FIFO reader time to flush the last lines before the
+    # hard poweroff discards buffered output.
+    sleep 2
     sync
     poweroff -f
 }
