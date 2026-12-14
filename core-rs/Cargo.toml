@@ -39,6 +39,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 sha1 = { version = "0.10", features = ["oid"] }
 sha2 = { version = "0.10", features = ["oid"] }
 rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+ratatui = "0.27"
+crossterm = "0.27"
 
 [profile.release]
 opt-level = "z"
