@@ -281,13 +281,26 @@ de CI. (Nota: `extensions/docker` mantiene `DOCKERD_ARGS="--iptables=false"`, as
 que el arranque perezoso ya validado no depende de estas reglas; las opciones se
 activan para que un `docker run` con red por defecto funcione en bare-metal.)
 
+Segundo intento: run `49291113854` sobre `2915abb`. El job **kernel** pasó
+(7m46s, `bzImage` 9.15 MB, 30 módulos) y el job **rust** pasó, pero el job **iso**
+falló en el paso de extensiones porque `extensions/lib/common.sh:ta_guard_scratch`
+rechaza rutas fuera de `/tmp`, `/var/tmp`, `$TMPDIR` o `$HOME`: dentro del
+contenedor `alpine:3.22`, `HOME=/root`, y el workflow pasaba
+`TINYALPINE_EXT_SCRATCH=$RUNNER_TEMP/...` (`/home/runner/...`). El mismo guard se
+aplica en `iso-builder/build-iso.sh:103` al ensamblar (que corre con
+`-e HOME=/home/usb`). Corrección: usar scratch en `/tmp` del contenedor
+(`/tmp/scratch-*` y `/tmp/iso-scratch`), manteniendo `TINYALPINE_EXT_OUT` y
+`--out` en `$RUNNER_TEMP` (montados) para que los artefactos persistan. No cambia
+el contenido de las extensiones ni de la ISO, solo dónde se genera el scratch.
+
 ---
 
 ## 8. Limitaciones honestas
 
-- **Kernel provisional sin BPF/cgroup-bpf, sin veth/bridge ni `USER_NS`.** Por eso
-  `docker run` falla y la red de contenedores no se probó; el fix está en el
-  fragmento para CI.
+- **El kernel provisional usado en las pruebas locales previas no tenía
+  BPF/cgroup-bpf, veth/bridge ni `USER_NS`**, por lo que `docker run` fallaba y la
+  red de contenedores no se pudo probar allí. El fragmento ya los incluye y el CI
+  los compila; la validación real depende de la ISO de CI (ver §7).
 - **`/dev/kvm` inaccesible** en el host durante esta sesión (ACL perdido).
   Docker/OpenCode/USB se ejecutaron con **TCG**; los tiempos no son
   representativos de KVM. La ISO y los binarios son idénticos a los que usará CI.

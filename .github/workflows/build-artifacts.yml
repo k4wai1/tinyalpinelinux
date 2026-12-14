@@ -136,11 +136,11 @@ jobs:
                 binutils file coreutils curl tar xz zstd busybox-static >/dev/null
               cp /bin/busybox.static "$RUNNER_TEMP/busybox.static"
               export TINYALPINE_EXT_OUT="$RUNNER_TEMP/ext-out"
-              TINYALPINE_EXT_SCRATCH="$RUNNER_TEMP/scratch-glibc" \
+              TINYALPINE_EXT_SCRATCH="/tmp/scratch-glibc" \
                 bash extensions/glibc-loader/build-glibc-loader.sh
-              TINYALPINE_EXT_SCRATCH="$RUNNER_TEMP/scratch-docker" \
+              TINYALPINE_EXT_SCRATCH="/tmp/scratch-docker" \
                 bash extensions/docker/build-docker.sh
-              TINYALPINE_EXT_SCRATCH="$RUNNER_TEMP/scratch-opencode" \
+              TINYALPINE_EXT_SCRATCH="/tmp/scratch-opencode" \
                 bash extensions/opencode/build-opencode.sh
               ls -l "$TINYALPINE_EXT_OUT"
             '
@@ -173,7 +173,7 @@ jobs:
             --desktop-dir "${{ steps.inputs.outputs.desktop_dir }}" \
             --extensions-dir "${{ steps.inputs.outputs.ext_out }}" \
             --out "$RUNNER_TEMP/iso-out" \
-            --scratch "$RUNNER_TEMP/iso-scratch"
+            --scratch /tmp/iso-scratch
 
       - name: Verify ISO and collect manifest
         run: |
