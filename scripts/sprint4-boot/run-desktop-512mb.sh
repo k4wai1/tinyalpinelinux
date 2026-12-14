@@ -48,6 +48,15 @@ echo "state=$state"
 
 if [ "$state" = ready ]; then
     sleep 8
+    # MangoWC's default tile layout can leave a lone foot window tiny. Send the
+    # compositor's "switch layout" binding (SUPER+n) so the single toplevel
+    # fills the screen and the capture clearly shows panel + foot content.
+    # Override with TA_DESKTOP_LAYOUT_KEY (set to "" to disable).
+    layout_key=${TA_DESKTOP_LAYOUT_KEY-meta_l-n}
+    if [ -n "$layout_key" ]; then
+        mon "sendkey $layout_key"
+        sleep 3
+    fi
     mon "screendump $OUT/tb-shot-01.ppm"
     sleep 5
     mon "screendump $OUT/tb-shot-02.ppm"

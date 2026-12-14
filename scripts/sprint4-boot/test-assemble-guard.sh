@@ -51,6 +51,15 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/ta-guard-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 ln -s /etc "$tmp/link"
 expect_reject "$tmp/link"
+# Intermediate (not final) symlinks must be rejected too: a symlinked parent
+# would redirect the delete target.
+ln -s /etc "$tmp/parent"
+expect_reject "$tmp/parent/guest-root"
+ln -s /usr "$tmp/usrlink"
+expect_reject "$tmp/usrlink/guest-root"
+# A real, nested directory is still accepted.
+mkdir -p "$tmp/nested/deep"
+expect_accept "$tmp/nested/deep/guest-root"
 expect_accept "$tmp/guest-root"
 expect_accept "/tmp/ta-guard-ok"
 
