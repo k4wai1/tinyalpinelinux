@@ -265,8 +265,21 @@ Job `iso` en `.github/workflows/build-artifacts.yml`:
 - Verifica El Torito y publica `tinyalpine-unified-iso` (ISO + sha256 +
   manifiesto).
 
-Pendiente: que el orquestador haga push y `gh workflow run`; con el kernel
-nuevo se validará `veth`/`bridge` y `docker run` real.
+Primer intento de CI: run `49290170500` sobre `9d584f8`. El job **rust** pasó,
+pero el job **kernel** falló en `olddefconfig` porque Linux 6.18 **desactivó**
+`IP_NF_FILTER/NAT/MANGLE`, `NF_TABLES_INET` y `NFT_NAT`: esas opciones ahora
+dependen de `IP_NF_IPTABLES_LEGACY` (que a su vez depende de
+`NETFILTER_XTABLES_LEGACY`) y `NF_TABLES_INET` depende de `IPV6`, que el
+fragmento tenía desactivado. Corrección (commit posterior): se activan
+`NETFILTER_XTABLES[_LEGACY]`, `IP_NF_IPTABLES[_LEGACY]`, `NF_CONNTRACK`, `NF_NAT`,
+`NF_TABLES_IPV4/IPV6`, `IPV6=y` y se añaden las mismas claves a **ambas** listas
+de invariantes de `kernel/build.sh` (`check_mode` y `assert_config`), de modo que
+un retroceso vuelva a hacer fallar el CI en vez de publicar un kernel sin NAT.
+
+Con el kernel corregido se validará `veth`/`bridge` y `docker run` real en la ISO
+de CI. (Nota: `extensions/docker` mantiene `DOCKERD_ARGS="--iptables=false"`, así
+que el arranque perezoso ya validado no depende de estas reglas; las opciones se
+activan para que un `docker run` con red por defecto funcione en bare-metal.)
 
 ---
 
