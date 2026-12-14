@@ -41,9 +41,18 @@ use apk::resolver::{RepoIndex, RepoPolicy, ResolveRequest, Resolver};
 use apk::search;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+
+#[path = "../tui.rs"]
+mod tui;
 
 const DEFAULT_CACHE: &str = "/var/cache/apk/tinyapk";
 const DEFAULT_KEYS: &str = "/etc/apk/keys";
@@ -663,6 +672,318 @@ fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
     Ok(())
 }
 
+const MODE_CHOICES: [Option<LifecycleMode>; 5] = [
+    Some(LifecycleMode::OnBoot),
+    Some(LifecycleMode::OnDemand),
+    Some(LifecycleMode::Ephemeral),
+    Some(LifecycleMode::Offline),
+    None,
+];
+
+fn mode_label(mode: Option<LifecycleMode>) -> &'static str {
+    match mode {
+        Some(mode) => mode.as_str(),
+        None => "ninguno",
+    }
+}
+
+fn next_mode(mode: Option<LifecycleMode>) -> Option<LifecycleMode> {
+    let index = MODE_CHOICES
+        .iter()
+        .position(|candidate| *candidate == mode)
+        .unwrap_or(0);
+    MODE_CHOICES[(index + 1) % MODE_CHOICES.len()]
+}
+
+enum Modal {
+    None,
+    Modes { selected: usize },
+}
+
+struct ApkTui {
+    entries: Vec<IndexEntry>,
+    table: ModeTable,
+    path: PathBuf,
+    visible: Vec<usize>,
+    list: ListState,
+    filter: tui::Filter,
+    log: Vec<String>,
+    modal: Modal,
+}
+
+impl ApkTui {
+    fn new(entries: Vec<IndexEntry>, table: ModeTable, path: PathBuf) -> Self {
+        Self {
+            entries,
+            table,
+            path,
+            visible: Vec::new(),
+            list: ListState::default(),
+            filter: tui::Filter::default(),
+            log: Vec::new(),
+            modal: Modal::None,
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.visible.clear();
+        let hits = search::search(&self.entries, &self.filter.query, 500);
+        for hit in hits {
+            if let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| std::ptr::eq(entry, hit.entry))
+            {
+                self.visible.push(index);
+            }
+        }
+        tui::ensure_selection(&mut self.list, self.visible.len());
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.list
+            .selected()
+            .and_then(|position| self.visible.get(position).copied())
+    }
+
+    fn selected_entry(&self) -> Option<&IndexEntry> {
+        self.selected_index().and_then(|index| self.entries.get(index))
+    }
+
+    fn push_log(&mut self, text: String) {
+        for line in text.lines() {
+            self.log.push(line.to_string());
+        }
+        if self.log.len() > 200 {
+            let excess = self.log.len() - 200;
+            self.log.drain(0..excess);
+        }
+    }
+
+    fn reload_modes(&mut self) {
+        if let Ok(table) = ModeTable::load(&self.path) {
+            self.table = table;
+        }
+    }
+
+    fn apply_mode(&mut self, choice: Option<LifecycleMode>) {
+        let Some(name) = self.selected_entry().map(|entry| entry.name.clone()) else {
+            self.push_log("no hay paquete seleccionado".into());
+            return;
+        };
+        match choice {
+            Some(mode) => self.table.set(&name, mode),
+            None => {
+                self.table.remove(&name);
+            }
+        }
+        match self.table.save(&self.path) {
+            Ok(()) => self.push_log(format!("{name} -> {}", mode_label(choice))),
+            Err(error) => self.push_log(format!("error al guardar: {error}")),
+        }
+    }
+
+    fn handle(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return true;
+        }
+
+        match self.modal {
+            Modal::Modes { selected } => {
+                match key.code {
+                    KeyCode::Up => {
+                        self.modal = Modal::Modes {
+                            selected: selected.saturating_sub(1),
+                        };
+                    }
+                    KeyCode::Down => {
+                        self.modal = Modal::Modes {
+                            selected: (selected + 1).min(MODE_CHOICES.len() - 1),
+                        };
+                    }
+                    KeyCode::Enter => {
+                        self.modal = Modal::None;
+                        self.apply_mode(MODE_CHOICES[selected]);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
+                    _ => {}
+                }
+                return false;
+            }
+            Modal::None => {}
+        }
+
+        if self.filter.editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.filter.stop(),
+                KeyCode::Up => tui::move_selection(&mut self.list, self.visible.len(), -1),
+                KeyCode::Down => tui::move_selection(&mut self.list, self.visible.len(), 1),
+                _ => {
+                    if self.filter.handle(key) {
+                        self.refilter();
+                    }
+                }
+            }
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Up => tui::move_selection(&mut self.list, self.visible.len(), -1),
+            KeyCode::Down => tui::move_selection(&mut self.list, self.visible.len(), 1),
+            KeyCode::Char('/') => self.filter.start(),
+            KeyCode::Enter => {
+                if self.selected_entry().is_some() {
+                    self.modal = Modal::Modes { selected: 0 };
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => self.apply_mode(None),
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                let current = self
+                    .selected_entry()
+                    .and_then(|entry| self.table.get(&entry.name));
+                self.apply_mode(next_mode(current));
+            }
+            KeyCode::Char(ch) if !ch.is_control() => {
+                self.filter.start();
+                self.filter.handle(KeyEvent::new(KeyCode::Char(ch), key.modifiers));
+                self.refilter();
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+fn detail_lines(state: &ApkTui) -> Vec<Line<'static>> {
+    let Some(entry) = state.selected_entry() else {
+        return vec![Line::from("sin paquetes (ejecuta tiny-apk update)")];
+    };
+    vec![
+        Line::from(vec![
+            Span::styled(
+                entry.name.clone(),
+                ratatui::style::Style::default()
+                    .fg(ratatui::style::Color::Cyan)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+            Span::raw(format!("  {}", entry.version.as_str())),
+        ]),
+        Line::from(format!(
+            "modo: {}",
+            mode_label(state.table.get(&entry.name))
+        )),
+        Line::from(format!(
+            "tamaño: {}  instalado: {}",
+            entry.size, entry.installed_size
+        )),
+        Line::from(format!("licencia: {}", entry.license)),
+        Line::from(format!("url: {}", entry.url)),
+        Line::from(format!("desc: {}", entry.description)),
+    ]
+}
+
+fn draw(frame: &mut Frame, state: &mut ApkTui) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(8),
+            Constraint::Length(1),
+        ])
+        .split(frame.size());
+
+    let caret = if state.filter.editing { "▏" } else { "" };
+    let search = Line::from(vec![
+        Span::styled(
+            " buscar: ",
+            ratatui::style::Style::default()
+                .fg(ratatui::style::Color::Cyan)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::raw(format!("{}{caret}", state.filter.query)),
+        Span::styled(
+            format!("   ({} resultados)", state.visible.len()),
+            ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(search).block(
+            Block::default()
+                .title(" tiny-apk ")
+                .borders(Borders::ALL)
+                .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)),
+        ),
+        chunks[0],
+    );
+
+    let rows: Vec<ListItem> = state
+        .visible
+        .iter()
+        .filter_map(|index| state.entries.get(*index))
+        .map(|entry| {
+            let mode = mode_label(state.table.get(&entry.name));
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{:<28}", entry.name)),
+                Span::styled(
+                    format!("{:<14}", entry.version.as_str()),
+                    ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("{mode:<10}"),
+                    ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
+                ),
+                Span::raw(entry.description.clone()),
+            ]))
+        })
+        .collect();
+    let list = List::new(rows)
+        .block(
+            Block::default()
+                .title(" paquetes ")
+                .borders(Borders::ALL)
+                .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Blue)),
+        )
+        .highlight_style(
+            ratatui::style::Style::default()
+                .bg(ratatui::style::Color::Blue)
+                .fg(ratatui::style::Color::White),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, chunks[1], &mut state.list);
+
+    frame.render_widget(
+        Paragraph::new(detail_lines(state))
+            .block(
+                Block::default()
+                    .title(" detalle ")
+                    .borders(Borders::ALL)
+                    .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: true }),
+        chunks[2],
+    );
+
+    let footer = tui::key_hints(&[
+        ("↑↓", "mover"),
+        ("Enter", "modo"),
+        ("m", "ciclo"),
+        ("x", "quitar modo"),
+        ("/", "buscar"),
+        ("q", "salir"),
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+
+    if let Modal::Modes { selected } = state.modal {
+        let labels: Vec<&str> = MODE_CHOICES
+            .iter()
+            .map(|choice| mode_label(*choice))
+            .collect();
+        tui::draw_menu(frame, "modo de ciclo de vida", &labels, selected);
+    }
+}
+
 fn cmd_tui(args: &[String]) -> Result<(), String> {
     let opts = Options::parse(args)?;
     let indexes = load_indexes(&opts)?;
@@ -671,77 +992,26 @@ fn cmd_tui(args: &[String]) -> Result<(), String> {
         .flat_map(|repo| repo.packages)
         .collect();
     let path = modes_path(&opts);
-    let mut table = ModeTable::load(&path)?;
-    println!("tiny-apk TUI — búsqueda difusa (vacío o 'q' para salir)");
+    let table = ModeTable::load(&path)?;
+    let mut state = ApkTui::new(entries, table, path);
+    state.refilter();
+
+    let mut guard = tui::TerminalGuard::enter().map_err(|error| error.to_string())?;
+    let terminal = guard.terminal();
     loop {
-        print!("buscar> ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        if io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            break;
-        }
-        let query = line.trim();
-        if query.is_empty() || query == "q" {
-            break;
-        }
-        let hits = search::search(&entries, query, 10);
-        if hits.is_empty() {
-            println!("sin resultados para {query:?}");
-            continue;
-        }
-        for (position, hit) in hits.iter().enumerate() {
-            println!(
-                "{:>2}. {:<28} {:<12} {}",
-                position + 1,
-                hit.entry.name,
-                hit.entry.version.as_str(),
-                hit.entry.description
-            );
-        }
-        print!("paquete # (enter para cancelar)> ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut selection = String::new();
-        if io::stdin()
-            .read_line(&mut selection)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            break;
-        }
-        let selection = selection.trim();
-        if selection.is_empty() {
-            continue;
-        }
-        let Ok(choice) = selection.parse::<usize>() else {
-            println!("selección inválida");
-            continue;
-        };
-        if choice == 0 || choice > hits.len() {
-            println!("selección fuera de rango");
-            continue;
-        }
-        let package = &hits[choice - 1].entry.name;
-        print!("modo [onboot/ondemand/ephemeral/offline]> ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut mode_text = String::new();
-        if io::stdin()
-            .read_line(&mut mode_text)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            break;
-        }
-        match LifecycleMode::parse(mode_text.trim()) {
-            Some(mode) => {
-                table.set(package, mode);
-                table.save(&path)?;
-                println!("{package} -> {mode}");
+        terminal
+            .draw(|frame| draw(frame, &mut state))
+            .map_err(|error| error.to_string())?;
+        match tui::poll_event(Duration::from_millis(500)) {
+            Ok(Some(event)) => {
+                if let Some(key) = tui::key_press(event) {
+                    if state.handle(key) {
+                        break;
+                    }
+                }
             }
-            None => println!("modo inválido"),
+            Ok(None) => state.reload_modes(),
+            Err(error) => return Err(error.to_string()),
         }
     }
     Ok(())
@@ -1143,5 +1413,21 @@ mod tests {
         table.set("firefox", LifecycleMode::Ephemeral);
         assert_eq!(table.packages_with(LifecycleMode::OnBoot), vec!["busybox"]);
         assert_eq!(table.get("firefox"), Some(LifecycleMode::Ephemeral));
+    }
+
+    #[test]
+    fn mode_cycle_and_labels_are_stable() {
+        assert_eq!(mode_label(None), "ninguno");
+        assert_eq!(mode_label(Some(LifecycleMode::OnBoot)), "onboot");
+        assert_eq!(
+            next_mode(Some(LifecycleMode::OnBoot)),
+            Some(LifecycleMode::OnDemand)
+        );
+        assert_eq!(
+            next_mode(Some(LifecycleMode::Ephemeral)),
+            Some(LifecycleMode::Offline)
+        );
+        assert_eq!(next_mode(Some(LifecycleMode::Offline)), None);
+        assert_eq!(next_mode(None), Some(LifecycleMode::OnBoot));
     }
 }

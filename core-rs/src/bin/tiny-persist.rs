@@ -9,7 +9,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+
+#[path = "../tui.rs"]
+mod tui;
 
 const MANIFEST_HEADER: &str = "TINYALPINE-PERSIST 1";
 const BACKUP_DIR: &str = "tinyalpine-backup";
@@ -1244,29 +1253,9 @@ fn remove_path(config: &mut PersistConfig, input: &str) -> Result<String> {
     }
 }
 
-fn read_line_of(prompt: &str) -> Result<Option<String>> {
-    print!("{prompt}: ");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line)? == 0 {
-        return Ok(None);
-    }
-    Ok(Some(line.trim().to_string()))
-}
-
-fn ask(prompt: &str) -> Result<String> {
-    Ok(read_line_of(prompt)?.unwrap_or_default())
-}
-
-fn confirm(prompt: &str) -> Result<bool> {
-    let answer = ask(prompt)?;
-    Ok(matches!(
-        answer.to_ascii_lowercase().as_str(),
-        "" | "s" | "si" | "sí" | "y" | "yes"
-    ))
-}
-
-/// Complete `input` against entries below `base`, for the interactive TUI.
+/// Complete `input` against entries below `base` (kept for the path
+/// completion unit tests).
+#[cfg(test)]
 fn complete_paths(base: &Path, input: &str) -> Vec<String> {
     let (dir_part, name_prefix) = match input.rfind('/') {
         Some(index) => (&input[..=index], &input[index + 1..]),
@@ -1291,42 +1280,6 @@ fn complete_paths(base: &Path, input: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
-}
-
-fn prompt_completed_path(base: &Path, label: &str) -> Result<Option<String>> {
-    let Some(input) = read_line_of(label)? else {
-        return Ok(None);
-    };
-    if input.is_empty() {
-        return Ok(None);
-    }
-    let mut matches = complete_paths(base, &input);
-    if matches
-        .iter()
-        .any(|candidate| candidate.trim_end_matches('/') == input.trim_end_matches('/'))
-    {
-        return Ok(Some(input));
-    }
-    match matches.len() {
-        0 => Ok(Some(input)),
-        1 => Ok(matches.pop()),
-        _ => {
-            for (index, candidate) in matches.iter().enumerate() {
-                println!("  [{}] {candidate}", index + 1);
-            }
-            let choice = ask("número (enter para cancelar)")?;
-            if choice.is_empty() {
-                return Ok(None);
-            }
-            let selected = choice
-                .parse::<usize>()
-                .map_err(|_| PersistError::new("invalid selection"))?;
-            if selected == 0 || selected > matches.len() {
-                return Err(PersistError::new("selection out of range"));
-            }
-            Ok(Some(matches[selected - 1].clone()))
-        }
-    }
 }
 
 fn print_list(config: &PersistConfig) -> Result<()> {
@@ -1365,67 +1318,408 @@ fn print_list(config: &PersistConfig) -> Result<()> {
     Ok(())
 }
 
-fn tui(config_path: &Path, dest: Option<&Path>) -> Result<()> {
-    let mut config = PersistConfig::load(config_path)?;
-    loop {
-        println!("\n== tiny-persist ==");
-        println!(" l=listar  a=añadir  r=eliminar  s=guardar  q=salir");
-        let Some(choice) = read_line_of("opción")? else {
-            break;
+fn filter_roots(roots: &[String], query: &str) -> Vec<String> {
+    roots
+        .iter()
+        .filter(|root| tui::contains_ci(query, root))
+        .cloned()
+        .collect()
+}
+
+fn root_state(root: &str, config: &PersistConfig) -> &'static str {
+    if is_excluded(root) || config.excludes(root) {
+        "excluida"
+    } else if Path::new("/").join(root).exists() {
+        "ok"
+    } else {
+        "missing"
+    }
+}
+
+enum Modal {
+    None,
+    Add { input: String },
+    ConfirmRemove { root: String },
+    ConfirmBackup { dest: PathBuf },
+}
+
+struct PersistTui {
+    config: PersistConfig,
+    config_path: PathBuf,
+    dest: Option<PathBuf>,
+    roots: Vec<String>,
+    visible: Vec<String>,
+    list: ListState,
+    filter: tui::Filter,
+    log: Vec<String>,
+    modal: Modal,
+}
+
+impl PersistTui {
+    fn new(config: PersistConfig, config_path: PathBuf, dest: Option<PathBuf>) -> Self {
+        Self {
+            config,
+            config_path,
+            dest,
+            roots: Vec::new(),
+            visible: Vec::new(),
+            list: ListState::default(),
+            filter: tui::Filter::default(),
+            log: Vec::new(),
+            modal: Modal::None,
+        }
+    }
+
+    fn reload(&mut self) {
+        self.roots = effective_roots(&self.config);
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        self.visible = filter_roots(&self.roots, &self.filter.query);
+        tui::ensure_selection(&mut self.list, self.visible.len());
+    }
+
+    fn selected_root(&self) -> Option<String> {
+        self.list
+            .selected()
+            .and_then(|index| self.visible.get(index))
+            .cloned()
+    }
+
+    fn push_log(&mut self, text: String) {
+        for line in text.lines() {
+            self.log.push(line.to_string());
+        }
+        if self.log.len() > 200 {
+            let excess = self.log.len() - 200;
+            self.log.drain(0..excess);
+        }
+    }
+
+    fn save_config(&mut self) {
+        match self.config.save(&self.config_path) {
+            Ok(()) => self.push_log(format!(
+                "configuración guardada en {}",
+                self.config_path.display()
+            )),
+            Err(error) => self.push_log(format!("error al guardar: {error}")),
+        }
+    }
+
+    fn submit_add(&mut self) {
+        let Modal::Add { input } =
+            std::mem::replace(&mut self.modal, Modal::None)
+        else {
+            return;
         };
-        match choice.as_str() {
-            "" | "l" | "list" => print_list(&config)?,
-            "a" | "add" => {
-                let Some(path) = prompt_completed_path(Path::new("/"), "ruta a persistir")? else {
-                    continue;
-                };
-                match add_path(&mut config, &path) {
-                    Ok(rel) => {
-                        let summary = measure_roots(std::slice::from_ref(&rel), &config)?;
-                        println!(
-                            "añadido {rel}: {} ficheros, {} dirs, {} symlinks, {} bytes",
-                            summary.files, summary.dirs, summary.links, summary.bytes
-                        );
-                        config.save(config_path)?;
+        if input.trim().is_empty() {
+            self.push_log("añadir cancelado: ruta vacía".into());
+            return;
+        }
+        match add_path(&mut self.config, &input) {
+            Ok(rel) => {
+                self.save_config();
+                self.push_log(format!("añadido {rel}"));
+                self.reload();
+            }
+            Err(error) => self.push_log(format!("error: {error}")),
+        }
+    }
+
+    fn submit_remove(&mut self, root: &str) {
+        match remove_path(&mut self.config, root) {
+            Ok(rel) => {
+                self.save_config();
+                self.push_log(format!("eliminado {rel} de la persistencia"));
+                self.reload();
+            }
+            Err(error) => self.push_log(format!("error: {error}")),
+        }
+    }
+
+    fn run_backup(&mut self, dest: &Path) {
+        if unsafe { libc::geteuid() } != 0 && env::var_os("TINYALPINE_ALLOW_NONROOT").is_none() {
+            self.push_log(
+                "backup requiere root (TINYALPINE_ALLOW_NONROOT=1 para omitir)".into(),
+            );
+            return;
+        }
+        self.push_log(format!("guardando en {} ...", dest.display()));
+        match backup(dest, &self.config) {
+            Ok(()) => self.push_log(format!("backup completado en {}", dest.display())),
+            Err(error) => self.push_log(format!("error de backup: {error}")),
+        }
+    }
+
+    fn handle(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return true;
+        }
+
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::Add { mut input } => {
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        self.modal = Modal::Add { input };
+                        self.submit_add();
                     }
-                    Err(error) => println!("error: {error}"),
-                }
-            }
-            "r" | "remove" => {
-                let Some(path) = prompt_completed_path(Path::new("/"), "ruta a quitar")? else {
-                    continue;
-                };
-                match remove_path(&mut config, &path) {
-                    Ok(rel) => {
-                        println!("eliminado {rel} de la persistencia");
-                        config.save(config_path)?;
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.modal = Modal::Add { input };
                     }
-                    Err(error) => println!("error: {error}"),
+                    KeyCode::Char(ch)
+                        if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                    {
+                        input.push(ch);
+                        self.modal = Modal::Add { input };
+                    }
+                    _ => self.modal = Modal::Add { input },
+                }
+                return false;
+            }
+            Modal::ConfirmRemove { root } => {
+                match key.code {
+                    KeyCode::Char('s' | 'S' | 'y' | 'Y') | KeyCode::Enter => {
+                        self.submit_remove(&root);
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
+                    _ => self.modal = Modal::ConfirmRemove { root },
+                }
+                return false;
+            }
+            Modal::ConfirmBackup { dest } => {
+                match key.code {
+                    KeyCode::Char('s' | 'S' | 'y' | 'Y') | KeyCode::Enter => {
+                        self.run_backup(&dest);
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
+                    _ => self.modal = Modal::ConfirmBackup { dest },
+                }
+                return false;
+            }
+            Modal::None => {}
+        }
+
+        if self.filter.editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.filter.stop(),
+                KeyCode::Up => tui::move_selection(&mut self.list, self.visible.len(), -1),
+                KeyCode::Down => tui::move_selection(&mut self.list, self.visible.len(), 1),
+                _ => {
+                    if self.filter.handle(key) {
+                        self.refilter();
+                    }
                 }
             }
-            "s" | "save" => {
-                let destination = match dest {
-                    Some(path) => path.to_path_buf(),
-                    None => PathBuf::from(ask("destino (USB)")?),
-                };
-                if destination.as_os_str().is_empty() {
-                    println!("destino vacío; cancelado");
-                    continue;
-                }
-                print_list(&config)?;
-                let roots = effective_roots(&config);
-                let total = measure_roots(&roots, &config)?;
-                println!(
-                    "total a guardar: {} ficheros, {} dirs, {} symlinks, {} bytes",
-                    total.files, total.dirs, total.links, total.bytes
-                );
-                if confirm("¿guardar ahora? [s/N]")? {
-                    check_root();
-                    backup(&destination, &config)?;
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Up => tui::move_selection(&mut self.list, self.visible.len(), -1),
+            KeyCode::Down => tui::move_selection(&mut self.list, self.visible.len(), 1),
+            KeyCode::Char('/') => self.filter.start(),
+            KeyCode::Char('a') => {
+                self.modal = Modal::Add {
+                    input: String::new(),
                 }
             }
-            "q" | "quit" | "exit" => break,
-            other => println!("opción desconocida: {other}"),
+            KeyCode::Char('r') => {
+                if let Some(root) = self.selected_root() {
+                    self.modal = Modal::ConfirmRemove { root };
+                }
+            }
+            KeyCode::Char('s') => self.save_config(),
+            KeyCode::Char('b') => match self.dest.clone() {
+                Some(dest) => self.modal = Modal::ConfirmBackup { dest },
+                None => self.push_log(
+                    "sin destino: usa 'tiny-persist tui <destino>' o 'tiny-persist save <destino>'"
+                        .into(),
+                ),
+            },
+            _ => {}
+        }
+        false
+    }
+}
+
+fn draw(frame: &mut Frame, state: &mut PersistTui) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(5),
+            Constraint::Length(7),
+            Constraint::Length(1),
+        ])
+        .split(frame.size());
+
+    let header = vec![
+        Line::from(vec![
+            Span::styled(
+                "config: ",
+                ratatui::style::Style::default()
+                    .fg(ratatui::style::Color::Cyan)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+            Span::raw(state.config_path.display().to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "destino: ",
+                ratatui::style::Style::default()
+                    .fg(ratatui::style::Color::Cyan)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+            Span::raw(
+                state
+                    .dest
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "- (usa 'b' solo con destino)".into()),
+            ),
+            Span::styled(
+                format!(
+                    "   rutas: {} (+{} include, -{} exclude)",
+                    state.visible.len(),
+                    state.config.include.len(),
+                    state.config.exclude.len()
+                ),
+                ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+            ),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(header).block(
+            Block::default()
+                .title(" tiny-persist ")
+                .borders(Borders::ALL)
+                .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)),
+        ),
+        chunks[0],
+    );
+
+    let rows: Vec<ListItem> = state
+        .visible
+        .iter()
+        .map(|root| {
+            let state_label = root_state(root, &state.config);
+            let source = if state.config.include.iter().any(|path| path == root) {
+                "extra"
+            } else {
+                "base "
+            };
+            let color = match state_label {
+                "ok" => ratatui::style::Color::Green,
+                "excluida" => ratatui::style::Color::DarkGray,
+                _ => ratatui::style::Color::Red,
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{source} "),
+                    ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+                ),
+                Span::raw(format!("{:<28}", root)),
+                Span::styled(
+                    format!(" {state_label:<9}"),
+                    ratatui::style::Style::default().fg(color),
+                ),
+            ]))
+        })
+        .collect();
+    let title = format!(
+        " rutas persistidas ({}/{}) — {} ",
+        state.visible.len(),
+        state.roots.len(),
+        state.filter.label()
+    );
+    let list = List::new(rows)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Blue)),
+        )
+        .highlight_style(
+            ratatui::style::Style::default()
+                .bg(ratatui::style::Color::Blue)
+                .fg(ratatui::style::Color::White)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, chunks[1], &mut state.list);
+
+    let log: Vec<Line> = state.log.iter().cloned().map(Line::from).collect();
+    frame.render_widget(
+        Paragraph::new(log)
+            .block(
+                Block::default()
+                    .title(" registro ")
+                    .borders(Borders::ALL)
+                    .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: false }),
+        chunks[2],
+    );
+
+    let footer = tui::key_hints(&[
+        ("↑↓", "mover"),
+        ("a", "añadir"),
+        ("r", "quitar"),
+        ("s", "guardar"),
+        ("b", "backup"),
+        ("/", "filtrar"),
+        ("q", "salir"),
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+
+    match &state.modal {
+        Modal::Add { input } => {
+            tui::draw_form(
+                frame,
+                "añadir ruta",
+                &[("ruta", input.as_str())],
+                0,
+                "Enter añadir   Esc cancelar",
+            );
+        }
+        Modal::ConfirmRemove { root } => {
+            tui::draw_confirm(frame, &format!("¿quitar {root} de la persistencia?"));
+        }
+        Modal::ConfirmBackup { dest } => {
+            tui::draw_confirm(
+                frame,
+                &format!("¿guardar backup en {}?", dest.display()),
+            );
+        }
+        Modal::None => {}
+    }
+}
+
+fn tui(config_path: &Path, dest: Option<&Path>) -> Result<()> {
+    let config = PersistConfig::load(config_path)?;
+    let mut state = PersistTui::new(
+        config,
+        config_path.to_path_buf(),
+        dest.map(Path::to_path_buf),
+    );
+    state.reload();
+    let mut guard = tui::TerminalGuard::enter()?;
+    let terminal = guard.terminal();
+    loop {
+        terminal.draw(|frame| draw(frame, &mut state))?;
+        match tui::poll_event(Duration::from_millis(500)) {
+            Ok(Some(event)) => {
+                if let Some(key) = tui::key_press(event) {
+                    if state.handle(key) {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
@@ -1578,6 +1872,33 @@ exclude var/log
         };
         let reparsed = PersistConfig::parse(&formatted).unwrap();
         assert_eq!(reparsed, config);
+    }
+
+    #[test]
+    fn tui_root_filter_is_case_insensitive() {
+        let roots = vec![
+            "etc".to_string(),
+            "var/lib/docker".to_string(),
+            "opt/app".to_string(),
+        ];
+        assert_eq!(filter_roots(&roots, ""), roots);
+        assert_eq!(filter_roots(&roots, "VAR"), vec!["var/lib/docker".to_string()]);
+        assert_eq!(filter_roots(&roots, "app"), vec!["opt/app".to_string()]);
+        assert!(filter_roots(&roots, "zzz").is_empty());
+    }
+
+    #[test]
+    fn tui_root_state_labels() {
+        let config = default_config();
+        assert_eq!(root_state("etc", &config), "ok");
+        assert_eq!(root_state("var/tmp/foo", &config), "excluida");
+        let mut excluded = default_config();
+        excluded.exclude.push("opt/app".into());
+        assert_eq!(root_state("opt/app", &excluded), "excluida");
+        assert_eq!(
+            root_state("nonexistent-tiny-persist-root", &config),
+            "missing"
+        );
     }
 
     #[test]
