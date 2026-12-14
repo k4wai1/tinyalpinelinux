@@ -8,18 +8,22 @@
 //!   aborted (fail-closed).
 //! * A real power action additionally requires `--yes`. `--dry-run` only
 //!   prints the commands, so tests and audits can never power off the host.
-//! * Services are managed through Alpine's `rc-service`, including Docker.
+//! * Services are managed through `runit`'s `sv`, including Docker (mapped to
+//!   the `dockerd` service).
 
 use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DEFAULT_PERSIST_DEST: &str = "/run/tinyalpine/persist";
 const DEFAULT_PERSIST_BIN: &str = "tiny-persist";
-const ZRAM_SYSFS: &str = "/sys/block/zram0";
+const ZRAM_BLOCK_DIR: &str = "/sys/block";
+const PROC_SWAPS: &str = "/proc/swaps";
+const RUN_SERVICE_DIR: &str = "/run/service";
+const ETC_SERVICE_DIR: &str = "/etc/service";
 
 #[derive(Debug)]
 struct SysError(String);
@@ -96,20 +100,44 @@ fn validate_service_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_action(action: &str) -> Result<()> {
+fn service_action(action: &str) -> Result<&'static str> {
     match action {
-        "start" | "stop" | "restart" | "status" | "reload" => Ok(()),
+        "start" => Ok("up"),
+        "stop" => Ok("down"),
+        "restart" => Ok("restart"),
+        "status" => Ok("status"),
+        "reload" => Ok("hup"),
         other => Err(SysError::new(format!("acción inválida: {other}"))),
     }
 }
 
+fn service_target(name: &str) -> &str {
+    match name {
+        "docker" => "dockerd",
+        other => other,
+    }
+}
+
+fn resolve_service_path(name: &str) -> PathBuf {
+    let run = Path::new(RUN_SERVICE_DIR).join(name);
+    if run.is_dir() {
+        return run;
+    }
+    let etc = Path::new(ETC_SERVICE_DIR).join(name);
+    if etc.is_dir() {
+        return etc;
+    }
+    run
+}
+
 fn service_argv(name: &str, action: &str) -> Result<Vec<String>> {
     validate_service_name(name)?;
-    validate_action(action)?;
+    let sv_action = service_action(action)?;
+    let target = service_target(name);
     Ok(vec![
-        "rc-service".into(),
-        name.to_string(),
-        action.to_string(),
+        "sv".into(),
+        sv_action.into(),
+        resolve_service_path(target).display().to_string(),
     ])
 }
 
@@ -186,6 +214,50 @@ fn parse_zram(
     status
 }
 
+/// Parse `/proc/swaps`, returning every `zramN` device used as swap.
+fn parse_zram_swaps(text: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    for line in text.lines().skip(1) {
+        let Some(path) = line.split_whitespace().next() else {
+            continue;
+        };
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.starts_with("zram") && !devices.iter().any(|device| device == name) {
+            devices.push(name.to_string());
+        }
+    }
+    devices
+}
+
+/// Filter `/sys/block` entries down to `zramN` devices.
+fn zram_sysfs_entries(entries: &[String]) -> Vec<String> {
+    let mut devices: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.starts_with("zram"))
+        .cloned()
+        .collect();
+    devices.sort();
+    devices.dedup();
+    devices
+}
+
+fn zram_device_names() -> Vec<String> {
+    let mut names = parse_zram_swaps(&fs::read_to_string(PROC_SWAPS).unwrap_or_default());
+    if let Ok(read_dir) = fs::read_dir(ZRAM_BLOCK_DIR) {
+        let entries: Vec<String> = read_dir
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in zram_sysfs_entries(&entries) {
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -207,43 +279,58 @@ fn read_optional(path: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-fn zram_status() -> ZramStatus {
+fn zram_status_for(name: &str) -> ZramStatus {
+    let base = format!("{ZRAM_BLOCK_DIR}/{name}");
     parse_zram(
-        read_optional(&format!("{ZRAM_SYSFS}/disksize")).as_deref(),
-        read_optional(&format!("{ZRAM_SYSFS}/mem_used_total")).as_deref(),
-        read_optional(&format!("{ZRAM_SYSFS}/comp_algorithm")).as_deref(),
-        read_optional(&format!("{ZRAM_SYSFS}/mm_stat")).as_deref(),
+        read_optional(&format!("{base}/disksize")).as_deref(),
+        read_optional(&format!("{base}/mem_used_total")).as_deref(),
+        read_optional(&format!("{base}/comp_algorithm")).as_deref(),
+        read_optional(&format!("{base}/mm_stat")).as_deref(),
     )
 }
 
 fn cmd_zram(cli: &Cli) -> Result<()> {
     if cli.dry_run {
-        println!("$ cat {ZRAM_SYSFS}/disksize {ZRAM_SYSFS}/mem_used_total {ZRAM_SYSFS}/mm_stat");
+        println!("$ cat {PROC_SWAPS}");
+        println!("$ cat {ZRAM_BLOCK_DIR}/zram*/{{disksize,mem_used_total,comp_algorithm,mm_stat}}");
         return Ok(());
     }
-    let status = zram_status();
-    match status.disksize {
-        Some(size) if size > 0 => {
-            let used = status.mem_used_total.unwrap_or(0);
-            let ratio = if used > 0 {
-                status
-                    .orig_data_size
-                    .map(|orig| format!("{:.1}x", orig as f64 / used as f64))
-                    .unwrap_or_else(|| "-".into())
-            } else {
-                "-".into()
-            };
-            println!("zram0: {} (usado {}, ratio {ratio})", format_bytes(size), format_bytes(used));
-            println!(
-                "  algoritmo: {}  comprimido: {}",
-                status.comp_algorithm.as_deref().unwrap_or("-"),
-                status
-                    .compr_data_size
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "-".into())
-            );
+    let swap_names = parse_zram_swaps(&fs::read_to_string(PROC_SWAPS).unwrap_or_default());
+    let names = zram_device_names();
+    let mut printed = false;
+    for name in names {
+        let status = zram_status_for(&name);
+        let configured = status.disksize.map(|size| size > 0).unwrap_or(false);
+        if !configured && !swap_names.contains(&name) {
+            continue;
         }
-        _ => println!("zram0: no configurado"),
+        printed = true;
+        let size = status.disksize.unwrap_or(0);
+        let used = status.mem_used_total.unwrap_or(0);
+        let ratio = if used > 0 {
+            status
+                .orig_data_size
+                .map(|orig| format!("{:.1}x", orig as f64 / used as f64))
+                .unwrap_or_else(|| "-".into())
+        } else {
+            "-".into()
+        };
+        println!(
+            "{name}: {} (usado {}, ratio {ratio})",
+            format_bytes(size),
+            format_bytes(used)
+        );
+        println!(
+            "  algoritmo: {}  comprimido: {}",
+            status.comp_algorithm.as_deref().unwrap_or("-"),
+            status
+                .compr_data_size
+                .map(format_bytes)
+                .unwrap_or_else(|| "-".into())
+        );
+    }
+    if !printed {
+        println!("no zram active");
     }
     Ok(())
 }
@@ -294,6 +381,7 @@ fn print_help() {
          \x20 tiny-sys [--dry-run] [--persist-dest DIR] reboot [--yes]\n\
          \x20 tiny-sys [--dry-run] tui\n\
          \n\
+         Servicios vía runit (sv) en /run/service o /etc/service.\n\
          shutdown/reboot ejecutan primero 'tiny-persist save'; si falla, no se\n\
          apaga. Una acción real exige --yes. --dry-run solo imprime comandos."
     );
@@ -429,10 +517,14 @@ mod tests {
 
     #[test]
     fn service_argv_and_validation() {
-        assert_eq!(
-            service_argv("docker", "start").unwrap(),
-            vec!["rc-service", "docker", "start"]
-        );
+        let start = service_argv("docker", "start").unwrap();
+        assert_eq!(start[0], "sv");
+        assert_eq!(start[1], "up");
+        assert!(start[2].ends_with("/dockerd"));
+        assert_eq!(service_argv("sshd", "stop").unwrap()[1], "down");
+        assert_eq!(service_argv("sshd", "restart").unwrap()[1], "restart");
+        assert_eq!(service_argv("sshd", "status").unwrap()[1], "status");
+        assert_eq!(service_argv("sshd", "reload").unwrap()[1], "hup");
         assert!(service_argv("../evil", "start").is_err());
         assert!(service_argv("docker", "explode").is_err());
         assert_eq!(power_argv("reboot"), vec!["reboot"]);
@@ -466,6 +558,27 @@ mod tests {
         assert_eq!(status.compr_data_size, Some(200_000));
         let empty = parse_zram(None, None, None, None);
         assert_eq!(empty, ZramStatus::default());
+    }
+
+    #[test]
+    fn zram_detection_reads_swaps_and_sysfs() {
+        let swaps = "\
+Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/zram1                              partition       524284          0               100
+/dev/zram2                              partition       524284          0               100
+/dev/sda2                               partition       1048572         0               -2
+";
+        assert_eq!(parse_zram_swaps(swaps), vec!["zram1", "zram2"]);
+        let entries = vec![
+            "zram0".to_string(),
+            "zram1".to_string(),
+            "loop0".to_string(),
+            "zram10".to_string(),
+        ];
+        assert_eq!(
+            zram_sysfs_entries(&entries),
+            vec!["zram0", "zram1", "zram10"]
+        );
     }
 
     #[test]

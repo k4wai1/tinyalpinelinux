@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `tiny-net` — small Wi-Fi/network front-end (CLI + TUI).
+//! `tiny-net` — small Ethernet/Wi-Fi network front-end (CLI + TUI).
 //!
-//! It never links a wireless stack: it drives the Alpine/system tools `iw`,
-//! `wpa_supplicant`, `wpa_cli`, `ip` and `udhcpc`. Every command can be printed
-//! with `--dry-run`, which is also what the unit tests exercise; no hardware or
-//! root is required to validate the planners.
+//! It never links a networking stack: it drives the Alpine/system tools `ip`,
+//! `udhcpc`, `iw`, `wpa_supplicant` and `wpa_cli`. Interfaces are auto-detected
+//! from `/sys/class/net` (excluding `lo`). Every command can be printed with
+//! `--dry-run`, which is also what the unit tests exercise; no hardware or root
+//! is required to validate the planners.
 //!
-//! Subcommands: `scan`, `connect <ssid> [--password P]`, `status`, `disconnect`
-//! and `tui`. Global options: `--interface IFACE` (default `wlan0`) and
-//! `--dry-run`.
+//! Subcommands: `up [iface]`, `status [iface]`, `scan`, `connect <ssid>
+//! [--password P]`, `disconnect` and `tui`. Global options: `--interface IFACE`
+//! (optional; auto-detected when omitted) and `--dry-run`.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
-const DEFAULT_INTERFACE: &str = "wlan0";
 const WPA_CONF_DIR: &str = "/run/tiny-net";
+const SYS_CLASS_NET: &str = "/sys/class/net";
 
 #[derive(Debug)]
 struct NetError(String);
@@ -41,6 +42,37 @@ impl From<io::Error> for NetError {
 
 type Result<T> = std::result::Result<T, NetError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterfaceKind {
+    Ethernet,
+    Wifi,
+    Other,
+}
+
+impl InterfaceKind {
+    fn label(self) -> &'static str {
+        match self {
+            InterfaceKind::Ethernet => "ethernet",
+            InterfaceKind::Wifi => "wifi",
+            InterfaceKind::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Interface {
+    name: String,
+    kind: InterfaceKind,
+}
+
+/// One entry of `/sys/class/net`, pre-resolved into the flags we care about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetEntry {
+    name: String,
+    has_device: bool,
+    has_wireless: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WifiNetwork {
     ssid: String,
@@ -52,7 +84,7 @@ struct WifiNetwork {
 #[derive(Debug, PartialEq, Eq)]
 struct Cli {
     dry_run: bool,
-    interface: String,
+    interface: Option<String>,
     password: Option<String>,
     positionals: Vec<String>,
 }
@@ -60,7 +92,7 @@ struct Cli {
 fn parse_cli(args: &[String]) -> Result<Cli> {
     let mut cli = Cli {
         dry_run: false,
-        interface: DEFAULT_INTERFACE.to_string(),
+        interface: None,
         password: None,
         positionals: Vec::new(),
     };
@@ -70,10 +102,11 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
             "--dry-run" => cli.dry_run = true,
             "--interface" | "-i" => {
                 index += 1;
-                cli.interface = args
-                    .get(index)
-                    .ok_or_else(|| NetError::new("--interface requiere un nombre"))?
-                    .clone();
+                cli.interface = Some(
+                    args.get(index)
+                        .ok_or_else(|| NetError::new("--interface requiere un nombre"))?
+                        .clone(),
+                );
             }
             "--password" | "-p" => {
                 index += 1;
@@ -108,6 +141,86 @@ fn validate_interface(interface: &str) -> Result<()> {
     Ok(())
 }
 
+/// Classify an interface using its name plus `/sys/class/net` flags.
+fn classify_interface(name: &str, has_device: bool, has_wireless: bool) -> InterfaceKind {
+    if has_wireless || name.starts_with("wlan") {
+        InterfaceKind::Wifi
+    } else if name.starts_with("eth") || name.starts_with("en") || has_device {
+        InterfaceKind::Ethernet
+    } else {
+        InterfaceKind::Other
+    }
+}
+
+/// Pure detection helper: classify a list of `/sys/class/net` entries.
+fn detect_interfaces_from_entries(entries: &[NetEntry]) -> Vec<Interface> {
+    let mut interfaces: Vec<Interface> = entries
+        .iter()
+        .filter(|entry| entry.name != "lo")
+        .map(|entry| Interface {
+            name: entry.name.clone(),
+            kind: classify_interface(&entry.name, entry.has_device, entry.has_wireless),
+        })
+        .collect();
+    interfaces.sort_by(|left, right| left.name.cmp(&right.name));
+    interfaces
+}
+
+fn detect_interfaces() -> Vec<Interface> {
+    let Ok(read_dir) = fs::read_dir(SYS_CLASS_NET) else {
+        return Vec::new();
+    };
+    let entries: Vec<NetEntry> = read_dir
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let base = entry.path();
+            NetEntry {
+                has_device: base.join("device").exists(),
+                has_wireless: base.join("wireless").exists(),
+                name,
+            }
+        })
+        .collect();
+    detect_interfaces_from_entries(&entries)
+}
+
+fn is_wifi_interface(interface: &str) -> bool {
+    let base = PathBuf::from(SYS_CLASS_NET).join(interface);
+    base.join("wireless").exists() || interface.starts_with("wlan")
+}
+
+/// Resolve the interface to use: explicit positional, `--interface`, or the
+/// first suitable auto-detected interface.
+fn chosen_interface(cli: &Cli, positional: Option<&str>, want_wifi: bool) -> Result<String> {
+    if let Some(name) = positional.or(cli.interface.as_deref()) {
+        validate_interface(name)?;
+        return Ok(name.to_string());
+    }
+    let interfaces = detect_interfaces();
+    let chosen = if want_wifi {
+        interfaces
+            .iter()
+            .find(|interface| interface.kind == InterfaceKind::Wifi)
+    } else {
+        interfaces
+            .iter()
+            .find(|interface| interface.kind == InterfaceKind::Ethernet)
+            .or_else(|| {
+                interfaces
+                    .iter()
+                    .find(|interface| interface.kind == InterfaceKind::Wifi)
+            })
+    };
+    chosen.map(|interface| interface.name.clone()).ok_or_else(|| {
+        NetError::new(if want_wifi {
+            "no se detectó ninguna interfaz Wi-Fi (usa --interface)"
+        } else {
+            "no se detectó ninguna interfaz de red (usa --interface)"
+        })
+    })
+}
+
 fn scan_argv(interface: &str) -> Vec<String> {
     vec!["iw".into(), "dev".into(), interface.into(), "scan".into()]
 }
@@ -116,13 +229,54 @@ fn status_argv(interface: &str) -> Vec<String> {
     vec!["iw".into(), "dev".into(), interface.into(), "link".into()]
 }
 
+fn addr_argv(interface: &str) -> Vec<String> {
+    vec![
+        "ip".into(),
+        "addr".into(),
+        "show".into(),
+        "dev".into(),
+        interface.into(),
+    ]
+}
+
+fn all_addr_argv() -> Vec<String> {
+    vec!["ip".into(), "-br".into(), "addr".into()]
+}
+
+fn up_argv(interface: &str) -> Vec<Vec<String>> {
+    vec![
+        vec![
+            "ip".into(),
+            "link".into(),
+            "set".into(),
+            interface.into(),
+            "up".into(),
+        ],
+        vec!["udhcpc".into(), "-i".into(), interface.into()],
+    ]
+}
+
 fn disconnect_argv(interface: &str) -> Vec<String> {
     vec!["wpa_cli".into(), "-i".into(), interface.into(), "disconnect".into()]
 }
 
 fn connect_argv(interface: &str, config: &PathBuf) -> Vec<Vec<String>> {
     vec![
-        vec!["ip".into(), "link".into(), "set".into(), interface.into(), "up".into()],
+        vec![
+            "ip".into(),
+            "link".into(),
+            "set".into(),
+            interface.into(),
+            "up".into(),
+        ],
+        vec![
+            "iw".into(),
+            "dev".into(),
+            interface.into(),
+            "set".into(),
+            "power_save".into(),
+            "off".into(),
+        ],
         vec![
             "wpa_supplicant".into(),
             "-B".into(),
@@ -228,9 +382,17 @@ fn run_argv(argv: &[String], dry_run: bool) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+fn cmd_up(cli: &Cli, explicit: Option<&str>) -> Result<()> {
+    let interface = chosen_interface(cli, explicit, false)?;
+    for argv in up_argv(&interface) {
+        run_argv(&argv, cli.dry_run)?;
+    }
+    Ok(())
+}
+
 fn cmd_scan(cli: &Cli) -> Result<()> {
-    validate_interface(&cli.interface)?;
-    let argv = scan_argv(&cli.interface);
+    let interface = chosen_interface(cli, None, true)?;
+    let argv = scan_argv(&interface);
     if cli.dry_run {
         return run_argv(&argv, true).map(|_| ());
     }
@@ -273,11 +435,11 @@ fn cmd_scan(cli: &Cli) -> Result<()> {
 }
 
 fn cmd_connect(cli: &Cli, ssid: &str) -> Result<()> {
-    validate_interface(&cli.interface)?;
+    let interface = chosen_interface(cli, None, true)?;
     if ssid.trim().is_empty() {
         return Err(NetError::new("SSID vacío"));
     }
-    let config = PathBuf::from(WPA_CONF_DIR).join(format!("{}.conf", cli.interface));
+    let config = PathBuf::from(WPA_CONF_DIR).join(format!("{interface}.conf"));
     let text = wpa_config(ssid, cli.password.as_deref());
     if cli.dry_run {
         println!("--- {} ---", config.display());
@@ -287,34 +449,57 @@ fn cmd_connect(cli: &Cli, ssid: &str) -> Result<()> {
         fs::write(&config, &text)?;
         println!("configuración escrita en {}", config.display());
     }
-    for argv in connect_argv(&cli.interface, &config) {
+    for argv in connect_argv(&interface, &config) {
         run_argv(&argv, cli.dry_run)?;
     }
     Ok(())
 }
 
-fn cmd_status(cli: &Cli) -> Result<()> {
-    validate_interface(&cli.interface)?;
-    run_argv(&status_argv(&cli.interface), cli.dry_run).map(|_| ())
+fn cmd_status(cli: &Cli, explicit: Option<&str>) -> Result<()> {
+    if let Some(interface) = explicit.or(cli.interface.as_deref()) {
+        validate_interface(interface)?;
+        run_argv(&addr_argv(interface), cli.dry_run)?;
+        if is_wifi_interface(interface) {
+            run_argv(&status_argv(interface), cli.dry_run)?;
+        }
+        return Ok(());
+    }
+    let interfaces = detect_interfaces();
+    if interfaces.is_empty() {
+        println!("no se detectaron interfaces (excluyendo lo)");
+    } else {
+        for interface in &interfaces {
+            println!("{} ({})", interface.name, interface.kind.label());
+        }
+    }
+    run_argv(&all_addr_argv(), cli.dry_run)?;
+    for interface in &interfaces {
+        if interface.kind == InterfaceKind::Wifi {
+            run_argv(&status_argv(&interface.name), cli.dry_run)?;
+        }
+    }
+    Ok(())
 }
 
 fn cmd_disconnect(cli: &Cli) -> Result<()> {
-    validate_interface(&cli.interface)?;
-    run_argv(&disconnect_argv(&cli.interface), cli.dry_run).map(|_| ())
+    let interface = chosen_interface(cli, None, true)?;
+    run_argv(&disconnect_argv(&interface), cli.dry_run).map(|_| ())
 }
 
 fn print_help() {
     println!(
-        "tiny-net — Wi-Fi/red (CLI + TUI)\n\
+        "tiny-net — red Ethernet/Wi-Fi (CLI + TUI)\n\
          \n\
          USO:\n\
+         \x20 tiny-net [--interface IFACE] [--dry-run] status [iface]\n\
+         \x20 tiny-net [--interface IFACE] [--dry-run] up [iface]\n\
          \x20 tiny-net [--interface IFACE] [--dry-run] scan\n\
          \x20 tiny-net [--interface IFACE] [--dry-run] connect <ssid> [--password P]\n\
-         \x20 tiny-net [--interface IFACE] [--dry-run] status\n\
          \x20 tiny-net [--interface IFACE] [--dry-run] disconnect\n\
          \x20 tiny-net [--interface IFACE] [--dry-run] tui\n\
          \n\
-         Usa iw, wpa_supplicant, wpa_cli, ip y udhcpc del sistema."
+         Sin --interface se autodetecta desde /sys/class/net (excluye lo).\n\
+         Usa ip, udhcpc, iw, wpa_supplicant y wpa_cli del sistema."
     );
 }
 
@@ -330,7 +515,8 @@ fn read_line(prompt: &str) -> Result<Option<String>> {
 
 fn tui(cli: &Cli) -> Result<()> {
     loop {
-        println!("\n== tiny-net ({}) ==", cli.interface);
+        let label = cli.interface.as_deref().unwrap_or("auto");
+        println!("\n== tiny-net ({label}) ==");
         println!(" 1=escanear  2=conectar  3=estado  4=desconectar  q=salir");
         let Some(choice) = read_line("opción")? else {
             break;
@@ -358,7 +544,7 @@ fn tui(cli: &Cli) -> Result<()> {
                 }
             }
             "3" | "status" => {
-                if let Err(error) = cmd_status(cli) {
+                if let Err(error) = cmd_status(cli, None) {
                     println!("error: {error}");
                 }
             }
@@ -385,6 +571,10 @@ fn dispatch(args: &[String]) -> Result<()> {
             print_help();
             Ok(())
         }
+        "up" => {
+            let explicit = cli.positionals.get(1).map(String::as_str);
+            cmd_up(&cli, explicit)
+        }
         "scan" | "list" => cmd_scan(&cli),
         "connect" => {
             let ssid = cli
@@ -393,7 +583,10 @@ fn dispatch(args: &[String]) -> Result<()> {
                 .ok_or_else(|| NetError::new("connect requiere un SSID"))?;
             cmd_connect(&cli, ssid)
         }
-        "status" => cmd_status(&cli),
+        "status" => {
+            let explicit = cli.positionals.get(1).map(String::as_str);
+            cmd_status(&cli, explicit)
+        }
         "disconnect" => cmd_disconnect(&cli),
         "tui" => tui(&cli),
         other => Err(NetError::new(format!("subcomando desconocido: {other}"))),
@@ -429,10 +622,12 @@ mod tests {
         ]))
         .unwrap();
         assert!(cli.dry_run);
-        assert_eq!(cli.interface, "wlan1");
+        assert_eq!(cli.interface.as_deref(), Some("wlan1"));
         assert_eq!(cli.password.as_deref(), Some("secret"));
         assert_eq!(cli.positionals, vec!["connect", "cafe"]);
         assert!(parse_cli(&args(&["--bogus"])).is_err());
+        let auto = parse_cli(&args(&["status"])).unwrap();
+        assert_eq!(auto.interface, None);
     }
 
     #[test]
@@ -442,6 +637,65 @@ mod tests {
         assert!(validate_interface("../evil").is_err());
         assert!(validate_interface("bad iface").is_err());
         assert!(validate_interface("").is_err());
+    }
+
+    #[test]
+    fn interface_detection_classifies_entries() {
+        assert_eq!(
+            classify_interface("eth0", true, false),
+            InterfaceKind::Ethernet
+        );
+        assert_eq!(
+            classify_interface("enp3s0", false, false),
+            InterfaceKind::Ethernet
+        );
+        assert_eq!(
+            classify_interface("wlan0", false, false),
+            InterfaceKind::Wifi
+        );
+        assert_eq!(
+            classify_interface("wlp2s0", false, true),
+            InterfaceKind::Wifi
+        );
+        assert_eq!(
+            classify_interface("usb0", true, false),
+            InterfaceKind::Ethernet
+        );
+        assert_eq!(
+            classify_interface("br0", false, false),
+            InterfaceKind::Other
+        );
+
+        let entries = vec![
+            NetEntry {
+                name: "lo".into(),
+                has_device: false,
+                has_wireless: false,
+            },
+            NetEntry {
+                name: "eth0".into(),
+                has_device: true,
+                has_wireless: false,
+            },
+            NetEntry {
+                name: "wlan0".into(),
+                has_device: false,
+                has_wireless: true,
+            },
+            NetEntry {
+                name: "docker0".into(),
+                has_device: false,
+                has_wireless: false,
+            },
+        ];
+        let detected = detect_interfaces_from_entries(&entries);
+        assert_eq!(detected.len(), 3);
+        assert_eq!(detected[0].name, "docker0");
+        assert_eq!(detected[0].kind, InterfaceKind::Other);
+        assert_eq!(detected[1].name, "eth0");
+        assert_eq!(detected[1].kind, InterfaceKind::Ethernet);
+        assert_eq!(detected[2].name, "wlan0");
+        assert_eq!(detected[2].kind, InterfaceKind::Wifi);
     }
 
     #[test]
@@ -496,23 +750,29 @@ BSS bb
 
     #[test]
     fn argv_builders_are_explicit() {
+        assert_eq!(scan_argv("wlan0"), vec!["iw", "dev", "wlan0", "scan"]);
+        assert_eq!(status_argv("wlan0"), vec!["iw", "dev", "wlan0", "link"]);
         assert_eq!(
-            scan_argv("wlan0"),
-            vec!["iw", "dev", "wlan0", "scan"]
+            addr_argv("eth0"),
+            vec!["ip", "addr", "show", "dev", "eth0"]
         );
-        assert_eq!(
-            status_argv("wlan0"),
-            vec!["iw", "dev", "wlan0", "link"]
-        );
+        assert_eq!(all_addr_argv(), vec!["ip", "-br", "addr"]);
         assert_eq!(
             disconnect_argv("wlan0"),
             vec!["wpa_cli", "-i", "wlan0", "disconnect"]
         );
+
+        let up = up_argv("eth0");
+        assert_eq!(up.len(), 2);
+        assert_eq!(up[0], vec!["ip", "link", "set", "eth0", "up"]);
+        assert_eq!(up[1], vec!["udhcpc", "-i", "eth0"]);
+
         let config = PathBuf::from("/run/tiny-net/wlan0.conf");
         let commands = connect_argv("wlan0", &config);
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 4);
         assert_eq!(commands[0][0], "ip");
-        assert_eq!(commands[1][0], "wpa_supplicant");
-        assert_eq!(commands[2][0], "udhcpc");
+        assert_eq!(commands[1][0], "iw");
+        assert_eq!(commands[2][0], "wpa_supplicant");
+        assert_eq!(commands[3][0], "udhcpc");
     }
 }
