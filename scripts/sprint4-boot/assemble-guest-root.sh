@@ -40,8 +40,35 @@ apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
     alpine-baselayout busybox-static musl \
     foot seatd xkeyboard-config fontconfig ttf-dejavu util-linux \
     wlroots0.20 scenefx libinput eudev libinput-udev \
+    pango cairo mesa mesa-egl mesa-gbm \
     libxkbcommon pixman libdrm pcre2 cjson libdisplay-info libliftoff \
     eudev-libs >/dev/null
+
+# libinput only enumerates /dev/input when the udev database exists, which
+# needs a running udevd. Fail closed if the package did not land where the
+# session launcher expects it; also provide a /sbin/udevd symlink for any
+# alternative location so rc.init's candidate list finds it.
+if [ ! -x "$GR/sbin/udevd" ]; then
+    udevd_path=
+    for candidate in /usr/sbin/udevd /lib/udev/udevd /usr/lib/udev/udevd /bin/udevd; do
+        if [ -x "$GR$candidate" ]; then
+            udevd_path=$candidate
+            break
+        fi
+    done
+    if [ -n "$udevd_path" ]; then
+        mkdir -p "$GR/sbin"
+        ln -sfn "$udevd_path" "$GR/sbin/udevd"
+        echo "[guest] linked /sbin/udevd -> $udevd_path"
+    else
+        echo "[guest] ERROR: eudev did not install a udevd binary" >&2
+        exit 1
+    fi
+fi
+echo "[guest] udevd: $(ls -l "$GR/sbin/udevd" | sed "s#$GR##")"
+for candidate in /bin/udevadm /usr/bin/udevadm /sbin/udevadm; do
+    [ -x "$GR$candidate" ] && { echo "[guest] udevadm: $candidate"; break; }
+done
 
 echo "[guest] TinyAlpine binaries"
 install -d "$GR/sbin" "$GR/usr/sbin" "$GR/usr/bin" "$GR/usr/lib/tinyalpine"
@@ -61,10 +88,21 @@ chmod 755 "$GR/etc/tinyalpine/rc.init" "$GR/usr/bin/tinyalpine-session"
 echo "[guest] busybox applets"
 if [ -f "$GR/bin/busybox.static" ]; then
     cp "$GR/bin/busybox.static" "$GR/bin/busybox"
-else
+elif [ -f /bin/busybox.static ]; then
     cp /bin/busybox.static "$GR/bin/busybox"
+else
+    cp /bin/busybox "$GR/bin/busybox"
 fi
-"$GR/bin/busybox" --install -s "$GR/bin" >/dev/null 2>&1 || true
+chmod 755 "$GR/bin/busybox"
+# Create applets as *relative* symlinks. `busybox --install -s "$GR/bin"`
+# would bake the host path into the link target, which does not exist inside
+# the guest root (all applets would disappear after boot).
+if [ -x "$GR/bin/busybox" ]; then
+    for applet in $("$GR/bin/busybox" --list 2>/dev/null); do
+        [ "$applet" = busybox ] && continue
+        ln -sfn busybox "$GR/bin/$applet"
+    done
+fi
 ln -sfn busybox "$GR/bin/sh"
 
 echo "[guest] filesystem skeleton"
