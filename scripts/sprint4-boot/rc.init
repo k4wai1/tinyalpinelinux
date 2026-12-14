@@ -62,24 +62,87 @@ has_tapersist() {
 # Interactive console on /dev/tty1. Never `exec` a shell from PID 1: if PID 1
 # exits the kernel panics ("Attempted to kill init!") and reboots. The loop
 # restarts the shell if it exits, so init stays alive forever.
+# cttyhack makes /dev/tty1 the controlling terminal so Ctrl+C (SIGINT) and
+# job control work; a plain `setsid sh` leaves the shell with no ctty.
 run_console() {
     echo "CONSOLE_SHELL_READY"
     echo "TinyAlpine console on tty1: tiny-net, tiny-apk, tiny-persist, tiny-sys."
     tty=/dev/tty1
     [ -c "$tty" ] || tty=/dev/console
-    if command -v setsid >/dev/null 2>&1; then
-        have_setsid=1
+    if command -v cttyhack >/dev/null 2>&1; then
+        have_cttyhack=1
     else
-        have_setsid=0
+        have_cttyhack=0
     fi
     while :; do
-        if [ "$have_setsid" -eq 1 ]; then
-            setsid /bin/sh -i <"$tty" >"$tty" 2>&1
+        if [ "$have_cttyhack" -eq 1 ]; then
+            setsid cttyhack /bin/sh -i <"$tty" >"$tty" 2>&1
         else
-            /bin/sh -i <"$tty" >"$tty" 2>&1
+            setsid /bin/sh -i <"$tty" >"$tty" 2>&1
         fi
         sleep 1
     done
+}
+
+# runit supervision: runsvdir watches /run/service and each runsv keeps its
+# service alive. Started only when the runit binaries are in the rootfs.
+start_runsvdir() {
+    command -v runsvdir >/dev/null 2>&1 || return 0
+    mkdir -p /run/service /run/runit
+    RUNSVDIR_PID=
+    if ! pgrep -x runsvdir >/dev/null 2>&1; then
+        runsvdir -P /run/service >/run/tinyalpine/log/runsvdir.log 2>&1 &
+        RUNSVDIR_PID=$!
+    fi
+    i=0
+    while [ "$i" -lt 30 ]; do
+        pgrep -x runsvdir >/dev/null 2>&1 && break
+        sleep 0.1; i=$((i+1))
+    done
+    if pgrep -x runsvdir >/dev/null 2>&1; then
+        echo "RUNSVDIR_OK"
+    else
+        echo "RUNSVDIR_FAIL"
+        tail -n 10 /run/tinyalpine/log/runsvdir.log 2>/dev/null || true
+    fi
+}
+
+# add_service NAME SCRIPT: create a supervised run script if the service is
+# not already provided by the rootfs.
+add_service() {
+    name=$1
+    script=$2
+    [ -d "/run/service/$name" ] && return 0
+    mkdir -p "/run/service/$name"
+    printf '%s\n' "$script" > "/run/service/$name/run"
+    chmod 755 "/run/service/$name/run"
+}
+
+# setup_services: define the native services supervised by runit.
+# dockerd is kept down (runsv 'down' file) and started on demand with
+# `sv up dockerd` (tiny-sys docker start).
+setup_services() {
+    udevd=
+    for candidate in /sbin/udevd /usr/sbin/udevd /bin/udevd /usr/bin/udevd; do
+        [ -x "$candidate" ] && { udevd=$candidate; break; }
+    done
+    if [ -n "$udevd" ]; then
+        add_service udevd "#!/bin/sh
+exec $udevd"
+    fi
+    if command -v seatd >/dev/null 2>&1; then
+        add_service seatd "#!/bin/sh
+exec seatd -g root"
+    fi
+    if command -v dockerd >/dev/null 2>&1; then
+        add_service dockerd "#!/bin/sh
+exec dockerd ${DOCKERD_ARGS:---iptables=false}"
+        if [ -d /run/service/dockerd ] && [ ! -e /run/service/dockerd/check ]; then
+            printf '%s\n' '#!/bin/sh' 'exec sv check dockerd' > /run/service/dockerd/check
+            chmod 755 /run/service/dockerd/check
+        fi
+        : > /run/service/dockerd/down
+    fi
 }
 
 echo
@@ -87,6 +150,10 @@ echo "===== TinyAlpine stage2 init (BusyBox ash, PID $$) ====="
 date -u
 echo "cmdline: $(cat /proc/cmdline)"
 hostname tinyalpine 2>/dev/null || true
+
+# runit supervises the native services (udevd, seatd, dockerd on demand).
+setup_services
+start_runsvdir
 
 # 'render' is referenced by DRM device nodes; if the group is missing, udev
 # logs "group 'render' unknown" on the console. Add it defensively.
@@ -269,13 +336,16 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline && \
 
     # wlroots' libinput backend enumerates devices through udev; without a
     # running udevd the udev database is empty and libinput sees no devices.
+    # Prefer the runit-supervised udevd; only start one by hand if absent.
     mkdir -p /run/udev
     UDEVD=
     for candidate in /sbin/udevd /usr/sbin/udevd /bin/udevd /usr/bin/udevd; do
         [ -x "$candidate" ] && { UDEVD=$candidate; break; }
     done
-    if [ -n "$UDEVD" ]; then
+    if [ -n "$UDEVD" ] && ! pgrep -x udevd >/dev/null 2>&1; then
         "$UDEVD" --daemon >/run/tinyalpine/log/udevd.log 2>&1 || true
+    fi
+    if [ -n "$UDEVD" ]; then
         for candidate in /bin/udevadm /usr/bin/udevadm /sbin/udevadm; do
             [ -x "$candidate" ] || continue
             "$candidate" trigger --action=add >/dev/null 2>&1 || true
@@ -290,14 +360,25 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline && \
     ls -l /dev/dri 2>&1 || true
     echo "--- evdev input devices ---"
     ls -l /dev/input 2>&1 || true
+    echo "--- runit services ---"
+    if command -v sv >/dev/null 2>&1; then
+        for s in /run/service/*; do
+            [ -d "$s" ] || continue
+            echo "$(basename "$s"): $(sv status "$s" 2>&1)"
+        done
+    else
+        echo "sv not found"
+    fi
 
-    # seatd 0.9.x listens on /run/seatd.sock by default; there is no -s flag.
-    seatd -g root >/run/tinyalpine/log/seatd.log 2>&1 &
-    SEATD_PID=$!
+    # Reuse a runit-supervised seatd when present.
+    if ! pgrep -x seatd >/dev/null 2>&1; then
+        seatd -g root >/run/tinyalpine/log/seatd.log 2>&1 &
+    fi
+    SEATD_PID=$(pgrep -x seatd 2>/dev/null | head -1)
     i=0
     while [ "$i" -lt 50 ]; do
         [ -S /run/seatd.sock ] && break
-        kill -0 "$SEATD_PID" 2>/dev/null || break
+        [ -n "$SEATD_PID" ] && ! kill -0 "$SEATD_PID" 2>/dev/null && break
         sleep 0.1; i=$((i+1))
     done
     if [ ! -S /run/seatd.sock ]; then
