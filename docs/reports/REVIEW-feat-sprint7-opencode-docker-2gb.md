@@ -123,3 +123,18 @@ Agent-Model: hy4
 Review-Status: APPROVED-WITH-NITS
 Agent-Role: reviewer
 Agent-Model: hy4
+
+---
+
+## Addendum — commit `daf0d65`
+
+**Veredicto del delta: APPROVED-WITH-NITS.** Sin BLOCKED: el cambio **elimina** la causa del panic (no queda `exec /bin/sh` desde PID 1), no toca GPL/musl y no añade RAM. Solo lectura; sin QEMU/TCG ni builds.
+
+- **PID 1 (✅, cierra el P3 anterior):** no hay ningún `exec /bin/sh` ni `exit` como comando; los únicos `exec` son redirecciones (`rc.init:32,36`) y el único `poweroff -f` sigue siendo el arranque sin flags del harness (`:386`). `run_console` (`:65-83`) lanza `setsid /bin/sh -i <tty >tty` dentro de `while :; do …; sleep 1; done` (`:75-82`), con fallback a `/dev/console` (`:69`); si el shell sale, se reinicia y PID 1 nunca muere. El fan-out FIFO+`tee` (`:21-38`) duplica salida a tty0 y ttyS0 y cae a `/dev/console` si faltan FIFO/herramientas (`:36`). `sh -n` pasa y el SPDX sigue en `rc.init:2`.
+- **Wayland/desktop (✅):** la rama desktop exige `desktop=1` y excluye `nomodeset`/`mode=console` (`:263-264`); `DESKTOP_FAIL` y la salida de la sesión (`wait "$SESSION_PID"`, `:376-378`) van a `run_console` sin bucle infinito de logs. `nomodeset`/`mode=console` caen en la rama texto (`:379-383`) y abren tty1; el desktop normal no se rompe.
+- **TAPERSIST y pruebas (✅):** `has_tapersist` (`:54-60`) comprueba particiones con `blkid` antes de restaurar (`:256-259`); si `blkid` no existe o no hay `TAPERSIST`, devuelve 1 y se evita el wait de 20 s sin afectar al arranque. Las autopruebas largas solo se omiten con flags interactivos (`:44-46,116`), por lo que el harness sin flags mantiene `BOOT_TEXT_OK` + `poweroff`.
+- **Secretos y documento (✅):** `test-no-secrets.sh` → `clean (174 tracked files scanned)`; `REPORT-015:446-480` describe los modos, el bucle de consola y el fan-out de forma coherente. NIT P2: `:468` afirma que las entradas usan `console=ttyS0,115200 console=tty0` (tty0 preferido), pero el ejemplo GRUB de `:421` sigue con `console=tty0 console=ttyS0,115200` (ttyS0 preferido); conviene alinearlos para que el fallback `/dev/console` llegue a la pantalla. NITs P3: el fallback a `/dev/console` solo se activa si falla `mkfifo`/herramientas, no si `tee` no puede abrir un tty (`:29-34`); `setsid` no figura en la lista de applets del initramfs (`build-initramfs.sh:115`), aunque hay fallback directo (`:79`); `has_tapersist` solo mira `/dev/sd?1` (`:55`).
+
+Review-Status: APPROVED-WITH-NITS
+Agent-Role: reviewer
+Agent-Model: hy4

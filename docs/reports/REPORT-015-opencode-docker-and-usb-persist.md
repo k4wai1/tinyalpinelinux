@@ -418,7 +418,7 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
        search --no-floppy --fs-uuid --set=root 6e0a5834-e71a-41fb-822c-d4bd915d5c7d
        set isofile=/boot/tinyalpine/tinyalpine.iso
        loopback loop $isofile
-       linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 iso_file=$isofile iso_uuid=6e0a5834-e71a-41fb-822c-d4bd915d5c7d tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/tinyalpine-docker-28.3.3-r5.sqfs tinyalpine.ext=/ext/tinyalpine-glibc-2.36.sqfs tinyalpine.ext=/ext/tinyalpine-opencode-2.5.1.sqfs
+       linux (loop)/boot/bzImage console=ttyS0,115200 console=tty0 loglevel=4 panic=-1 iso_file=$isofile iso_uuid=6e0a5834-e71a-41fb-822c-d4bd915d5c7d tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/tinyalpine-docker-28.3.3-r5.sqfs tinyalpine.ext=/ext/tinyalpine-glibc-2.36.sqfs tinyalpine.ext=/ext/tinyalpine-opencode-2.5.1.sqfs
        initrd (loop)/boot/initramfs.cpio.zst
      }
      ```
