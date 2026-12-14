@@ -300,6 +300,14 @@ construyen, pero el ensamblado falla al extraer el tarball del kernel:
 `zstd -dc "$KERNEL_TARBALL" | tar -xf - -C …` (el paquete `zstd` ya está en
 `APK_PKGS`); `set -o pipefail` propaga cualquier fallo de `zstd`.
 
+Cuarto intento: run `49295855830` sobre `37af4b5`. El kernel se extrae y el guest
+root se ensambla (302 MB), pero `iso-builder/build-iso.sh:151` aborta con
+`init is not executable`: `actions/upload-artifact@v4` **no conserva el modo
+Unix**, así que el `init` descargado queda sin bit `+x` (el guest root usa
+`install -m755`, por eso allí no se nota). Corrección: en el paso "Locate
+binaries and extensions" se hace `chmod +x` de todos los ficheros del artefacto
+de binarios antes de validar.
+
 ---
 
 ## 8. Limitaciones honestas

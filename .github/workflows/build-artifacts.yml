@@ -154,6 +154,9 @@ jobs:
           KERNEL_TARBALL=$(find "$RUNNER_TEMP/artifacts/kernel" -name '*.tar.zst' -print -quit)
           INIT=$(find "$RUNNER_TEMP/artifacts/binaries" -type f -name init -print -quit)
           test -n "$KERNEL_TARBALL"; test -n "$INIT"
+          # upload-artifact v4 does not preserve the Unix mode, so restore the
+          # exec bit before build-iso.sh validates init/busybox.
+          find "$RUNNER_TEMP/artifacts/binaries" -type f -exec chmod +x {} +
           echo "kernel_tarball=$KERNEL_TARBALL" >> "$GITHUB_OUTPUT"
           echo "init=$INIT" >> "$GITHUB_OUTPUT"
           echo "core_dir=$(dirname "$INIT")" >> "$GITHUB_OUTPUT"
