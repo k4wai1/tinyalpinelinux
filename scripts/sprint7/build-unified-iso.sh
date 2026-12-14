@@ -201,7 +201,7 @@ fi
 [ -f "$ROOT" ] || { echo "root image not found: $ROOT" >&2; exit 1; }
 
 if [ -n "$MODULES_DIR" ]; then
-    for m in libata libahci ahci ata_piix; do
+    for m in libata libahci ahci ata_piix usbcore usb-common ehci-hcd ehci-pci xhci-hcd xhci-pci usb-storage r8169; do
         f="$(find "$MODULES_DIR" -type f -name "$m.ko.zst" -print -quit || true)"
         [ -n "$f" ] && MODULES+=("$f")
     done
