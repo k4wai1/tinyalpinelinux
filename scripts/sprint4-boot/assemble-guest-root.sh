@@ -79,7 +79,22 @@ done
 for b in tiny-launcher tiny-panel; do
     install -m755 "$DESK/$b" "$GR/usr/bin/$b"
 done
-install -m755 "$W/mango-build/mango" "$GR/usr/bin/mango"
+MANGO_SRC=${TINYALPINE_MANGO:-$W/mango-build/mango}
+if [ -x "$MANGO_SRC" ]; then
+    install -m755 "$MANGO_SRC" "$GR/usr/bin/mango"
+elif [ "${TINYALPINE_ALLOW_NO_MANGO:-0}" = "1" ]; then
+    echo "[guest] WARN: mango binary missing ($MANGO_SRC); installing a stub"
+    {
+        echo '#!/bin/sh'
+        echo 'echo "mango was not built into this CI image" >&2'
+        echo 'exit 1'
+    } > "$GR/usr/bin/mango"
+    chmod 755 "$GR/usr/bin/mango"
+else
+    echo "[guest] ERROR: mango binary not found: $MANGO_SRC" >&2
+    echo "[guest] set TINYALPINE_MANGO or TINYALPINE_ALLOW_NO_MANGO=1" >&2
+    exit 1
+fi
 
 echo "[guest] overlay"
 cp -a "$W/rootfs-overlay/." "$GR/"
