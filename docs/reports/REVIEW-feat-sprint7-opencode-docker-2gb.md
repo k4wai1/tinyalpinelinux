@@ -94,3 +94,17 @@ Agent-Model: hy4
 Review-Status: APPROVED-WITH-NITS
 Agent-Role: reviewer
 Agent-Model: hy4
+
+---
+
+## Addendum — commit `1b83feb`
+
+**Veredicto del delta: APPROVED-WITH-NITS.** Sin BLOCKED; no introduce NITs nuevos (solo reaparece el P3 ya conocido en el nuevo `exec`). Solo lectura; sin QEMU/TCG ni builds.
+
+- **Alcance y sintaxis (✅):** `sh -n scripts/sprint4-boot/rc.init` pasa. El `exec /bin/sh` (`:304`) está dentro del `else` de `if [ -n "$sock" ]` (`:297`), es decir, solo tras `DESKTOP_FAIL: no Wayland socket` (`:298`); `DESKTOP_READY` (`:296`) y el hold `while :; do sleep 3600; done` (`:307-308`) quedan intactos para el arnés de QEMU. Sin `shell=1` no se dispara (`:302-305`). La rama sin flags (`:310-318`) sigue siendo `BOOT_TEXT_OK` → `poweroff -f`.
+- **PID 1 (✅ con NIT P3 previo):** `exec` sustituye a PID 1 sin dejar huérfanos: `seatd`/sesión, si existen, pasan a ser hijos del nuevo shell. El NIT ya señalado sigue vigente en ambos `exec` (`:304`, `:315`): un `exit` del usuario termina PID 1 y podría provocar panic; no afecta al arranque por defecto ni al hold del harness.
+- **Secretos y documento (✅):** `test-no-secrets.sh` → `clean (174 tracked files scanned)`, exit 0. `REPORT-015:441-452` describe el fallback `DESKTOP_FALLBACK_CONSOLE` y advierte del stub de MangoWC instalado por `TINYALPINE_ALLOW_NO_MANGO=1` (`scripts/sprint7/build-unified-iso.sh:194`), coherente con el código. Además `REPORT-015:450-452` ya documenta que `nopersist` suprime también el guardado, cerrando el NIT P2 del addendum anterior.
+
+Review-Status: APPROVED-WITH-NITS
+Agent-Role: reviewer
+Agent-Model: hy4
