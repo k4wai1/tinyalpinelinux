@@ -20,7 +20,8 @@ virtio-blk, porque `ata/libata/ahci/ata_piix` son `=m` y el initramfs "media"
 no llevaba módulos. En Sprint 5:
 
 - El **initramfs transporta los módulos ATA/AHCI** (`--module`), se cargan con
-  `insmod` por pasadas y el medio ISO aparece como `/dev/sr0`. La **misma ISO**
+  `insmod` por pasadas y el medio de arranque queda montado en `/media` (no se
+  registra el nombre exacto del dispositivo). La **misma ISO**
   arranca por `-cdrom` en BIOS y en UEFI/OVMF.
 - Dentro de la VM se ejecutan de verdad `tiny-sys`, `tiny-persist`
   (guardado+restauración), `tiny-apk` (`ondemand`, `ephemeral` y un caso de
@@ -161,8 +162,9 @@ ok: no BUG:
 BOOT_BIOS_CDROM_OK
 ```
 
-El arranque lo hace **GRUB/El Torito desde el CD-ROM emulado** (`/dev/sr0`),
-no un kernel/initrd cargados por la línea de comandos de QEMU.
+El arranque lo hace **GRUB/El Torito desde el CD-ROM emulado** (medio de
+arranque montado en `/media`; no se registra el nombre exacto del
+dispositivo), no un kernel/initrd cargados por la línea de comandos de QEMU.
 
 ---
 
