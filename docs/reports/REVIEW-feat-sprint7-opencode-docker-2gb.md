@@ -78,3 +78,19 @@ Siguen abiertos los NITs P2/P3 de la revisión anterior: trigger de CI restringi
 Review-Status: APPROVED-WITH-NITS
 Agent-Role: reviewer
 Agent-Model: hy4
+
+---
+
+## Addendum — commit `610b507`
+
+**Veredicto del delta: APPROVED-WITH-NITS.** Sin BLOCKED (ni GPL, ni musl, ni fallo de arranque por defecto, ni RAM). Solo lectura; sin QEMU/TCG ni builds.
+
+- **SPDX y sintaxis (✅):** `scripts/sprint4-boot/rc.init:2` conserva `SPDX-License-Identifier: GPL-3.0-or-later`; `sh -n` pasa en `rc.init` y en `scripts/sprint7/guest-hooks.sh`.
+- **Shell como PID 1 (✅ con NIT P3):** `rc.init:3` indica que corre como PID 1; `exec /bin/sh` (`:311`) sustituye al proceso sin dejar huérfanos: el único job previo en segundo plano (`tiny-apk … holder`, `:113`) ya se esperó en `:128`, y `seatd`/sesión/`foot` solo existen en la rama desktop (`:195-304`), inalcanzable con `shell=1`. El bloque está dentro del `else` de `tinyalpine.desktop=1` (`:195`, `:305-314`), así que el escritorio conserva prioridad; `/bin/sh → busybox` existe en el root (`/home/usb/tmp/sprint7/stage-root/bin/sh`). NIT: si el usuario escribe `exit`, termina PID 1 y el kernel haría panic; un bucle `while :; do /bin/sh; done` lo evitaría.
+- **nopersist (✅ con NIT P2):** `:185-186` imprime `USB_PERSIST_DISABLED` y omite `sprint7_usb_cold` (`:191`); la rama explícita `tinyalpine.usb.persist=save` (`:187-188`) sigue intacta si se usa sola. NIT: al anteponer `nopersist` al `elif`, si se pasan **ambos** flags se suprime también el guardado, mientras `REPORT-015:447-448` solo promete saltar la restauración; conviene o bien permitir `save` explícito, o documentarlo.
+- **Regresiones (✅):** sin flags, la rama texto mantiene `BOOT_TEXT_OK` → `sync` → `poweroff -f` (`:307,313-314`); `nomodeset loglevel=7` son parámetros del kernel que solo se reflejan en el eco de cmdline (`:23`), sin lógica que cambiar. Sin impacto de RAM.
+- **Secretos y documento (✅):** `bash scripts/sprint7/test-no-secrets.sh` → `clean (174 tracked files scanned)`, exit 0. `REPORT-015:441-453` describe los cuatro modos de forma coherente con el código, salvo el NIT P2 y la frase «Estas dos primeras opciones» en `:451` (en la lista son la 2.ª y 3.ª), que merece precisarse.
+
+Review-Status: APPROVED-WITH-NITS
+Agent-Role: reviewer
+Agent-Model: hy4

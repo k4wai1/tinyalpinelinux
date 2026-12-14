@@ -444,8 +444,10 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
 - `tinyalpine.shell=1` → consola interactiva (`exec /bin/sh`) en lugar del
   `poweroff` de la autoprueba; `tiny-net`, `tiny-apk`, `tiny-persist` y
   `tiny-sys` quedan en `PATH`.
-- `tinyalpine.nopersist=1` → omite la restauración automática de persistencia
-  (`sprint7_usb_cold`) e imprime `USB_PERSIST_DISABLED`.
+- `tinyalpine.nopersist=1` → desactiva la persistencia USB: ni restaura
+  (`sprint7_usb_cold`) ni guarda, porque tiene prioridad sobre
+  `tinyalpine.usb.persist=save`; imprime `USB_PERSIST_DISABLED`. Ninguna de las
+  cuatro entradas de escritorio combina ambos flags.
 - `nomodeset loglevel=7` → diagnóstico sin KMS y con logs detallados.
 
 Estas dos primeras opciones (`shell`, `nopersist`) se añadieron en
