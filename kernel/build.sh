@@ -205,6 +205,9 @@ check_mode() {
     'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y' \
     'CONFIG_NF_TABLES=y' \
     'CONFIG_MEMCG=y' \
+    'CONFIG_BPF_SYSCALL=y' \
+    'CONFIG_CGROUP_BPF=y' \
+    'CONFIG_CGROUP_DEVICE=y' \
     'CONFIG_USER_NS=y' \
     'CONFIG_USB=y' \
     'CONFIG_USB_XHCI_HCD=y' \
@@ -362,6 +365,9 @@ assert_config() {
     'CONFIG_NFT_MASQ=y' \
     'CONFIG_NFT_COMPAT=y' \
     'CONFIG_MEMCG=y' \
+    'CONFIG_BPF_SYSCALL=y' \
+    'CONFIG_CGROUP_BPF=y' \
+    'CONFIG_CGROUP_DEVICE=y' \
     'CONFIG_USER_NS=y' \
     'CONFIG_USB=y' \
     'CONFIG_USB_EHCI_HCD=y' \
