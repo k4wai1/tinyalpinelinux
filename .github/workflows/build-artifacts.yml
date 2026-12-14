@@ -6,6 +6,7 @@
 # Artifacts produced:
 #   * tinyalpine-kernel   - repackaged kernel tarball (bzImage + modules)
 #   * tinyalpine-binaries - static musl Rust binaries (core-rs + desktop)
+#   * tinyalpine-mango    - real MangoWC compositor built from upstream source
 name: build-artifacts
 
 on:
@@ -96,9 +97,40 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  mango:
+    name: MangoWC compositor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MangoWC from source (Alpine edge container)
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/mango-out"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -w /work \
+            -e TINYALPINE_MANGO_OUT="$RUNNER_TEMP/mango-out" \
+            alpine:edge \
+            sh -euc 'exec sh scripts/sprint8/build-mango.sh'
+      - name: Verify MangoWC binary
+        run: |
+          test -s "$RUNNER_TEMP/mango-out/mango"
+          file "$RUNNER_TEMP/mango-out/mango"
+      - name: Upload MangoWC artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyalpine-mango
+          path: ${{ runner.temp }}/mango-out/mango
+          if-no-files-found: error
+          retention-days: 14
+
   iso:
     name: unified medium ISO (kernel + root + docker/opencode)
-    needs: [kernel, rust]
+    needs: [kernel, rust, mango]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -118,6 +150,12 @@ jobs:
         with:
           name: tinyalpine-binaries
           path: ${{ runner.temp }}/artifacts/binaries
+
+      - name: Download MangoWC artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tinyalpine-mango
+          path: ${{ runner.temp }}/artifacts/mango
 
       - name: Build glibc, docker and opencode extensions (Alpine container)
         env:
@@ -153,20 +191,22 @@ jobs:
           set -euo pipefail
           KERNEL_TARBALL=$(find "$RUNNER_TEMP/artifacts/kernel" -name '*.tar.zst' -print -quit)
           INIT=$(find "$RUNNER_TEMP/artifacts/binaries" -type f -name init -print -quit)
-          test -n "$KERNEL_TARBALL"; test -n "$INIT"
+          MANGO=$(find "$RUNNER_TEMP/artifacts/mango" -type f -name mango -print -quit)
+          test -n "$KERNEL_TARBALL"; test -n "$INIT"; test -n "$MANGO"
           # upload-artifact v4 does not preserve the Unix mode, so restore the
-          # exec bit before build-iso.sh validates init/busybox.
+          # exec bit before build-iso.sh validates init/busybox and the guest
+          # recipe validates the MangoWC binary.
           find "$RUNNER_TEMP/artifacts/binaries" -type f -exec chmod +x {} +
+          chmod +x "$MANGO"
           echo "kernel_tarball=$KERNEL_TARBALL" >> "$GITHUB_OUTPUT"
           echo "init=$INIT" >> "$GITHUB_OUTPUT"
+          echo "mango=$MANGO" >> "$GITHUB_OUTPUT"
           echo "core_dir=$(dirname "$INIT")" >> "$GITHUB_OUTPUT"
           echo "desktop_dir=$(dirname "$(find "$RUNNER_TEMP/artifacts/binaries" -type f -name tiny-launcher -print -quit)")" >> "$GITHUB_OUTPUT"
           echo "busybox=$RUNNER_TEMP/busybox.static" >> "$GITHUB_OUTPUT"
           echo "ext_out=$RUNNER_TEMP/ext-out" >> "$GITHUB_OUTPUT"
 
       - name: Assemble guest root, root.sqfs and medium ISO
-        env:
-          TINYALPINE_ALLOW_NO_MANGO: "1"
         run: |
           bash scripts/sprint7/build-unified-iso.sh \
             --kernel-tarball "${{ steps.inputs.outputs.kernel_tarball }}" \
@@ -174,6 +214,7 @@ jobs:
             --busybox "${{ steps.inputs.outputs.busybox }}" \
             --core-dir "${{ steps.inputs.outputs.core_dir }}" \
             --desktop-dir "${{ steps.inputs.outputs.desktop_dir }}" \
+            --mango "${{ steps.inputs.outputs.mango }}" \
             --extensions-dir "${{ steps.inputs.outputs.ext_out }}" \
             --out "$RUNNER_TEMP/iso-out" \
             --scratch /tmp/iso-scratch
