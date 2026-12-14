@@ -29,3 +29,7 @@ Dentro del worktree asignado:
    - `Review-Status: APPROVED` (listo para merge)
    - `Review-Status: APPROVED-WITH-NITS` (apto para merge; lista mejoras menores para el siguiente sprint)
    - `Review-Status: BLOCKED` (solo si rompe arranque, licencia GPL-3.0-or-later o excede RAM)
+
+## Regla anti-stubs (obligatoria)
+
+`BLOCKED` automático si un binario del `root.sqfs` final invoca una herramienta externa que no está incluida en el `root.sqfs`, o si un binario es en realidad un script de texto/stub (p. ej. `mango was not built into this CI image`) en lugar de un ELF real. Verifica con `file`/`readelf -h` los binarios críticos y que cada comando externo (`iw`, `wpa_supplicant`, `udhcpc`, `sv`, `runsvdir`, `mksquashfs`, `foot`, `htop`, `btop`, `curl`) exista en el rootfs o en una extensión montada. Ninguna TUI puede ser un menú numerado por stdin: `ratatui`/`crossterm` deben estar enlazados de verdad.
