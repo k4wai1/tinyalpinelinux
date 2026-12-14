@@ -401,26 +401,31 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
      ```
   2. **Loopback desde `/boot/tinyalpine/`** (sin borrar el USB del host):
      copiar la ISO a `sdb1:/boot/tinyalpine/` y añadir una entrada GRUB con
-     `loopback` y `iso_file=/boot/tinyalpine/tinyalpine.iso`.
-     `init-media.sh` monta la partición (ext4/vfat), adjunta el fichero con
-     `losetup -r` y monta su ISO9660. El `linux` debe repetir el mismo
-     `tinyalpine.ext=...` que trae la ISO (extraído de su `isolinux.cfg`).
+     `loopback`, `iso_file=/boot/tinyalpine/tinyalpine.iso` e
+     `iso_uuid=<UUID de la partición>`.
+     `init-media.sh` resuelve la partición con `findfs UUID=...` (estable si el
+     disco pasa de `/dev/sdb1` a `/dev/sda1` al quitar un HDD), reintenta la
+     detección hasta 60 s mientras enumeran USB/AHCI, monta la partición
+     (ext4/vfat), adjunta el fichero con `losetup -r` y monta su ISO9660. El
+     `linux` debe repetir el mismo `tinyalpine.ext=...` que trae la ISO
+     (extraído de su `isolinux.cfg`).
 
      Ejemplo (ajustar UUID si hace falta):
      ```
      menuentry "TinyAlpine (loopback ISO)" {
        insmod ext2
+       insmod loopback
        search --no-floppy --fs-uuid --set=root 6e0a5834-e71a-41fb-822c-d4bd915d5c7d
        set isofile=/boot/tinyalpine/tinyalpine.iso
        loopback loop $isofile
-       linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 iso_file=$isofile tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/tinyalpine-docker-28.3.3-r5.sqfs tinyalpine.ext=/ext/tinyalpine-glibc-2.36.sqfs tinyalpine.ext=/ext/tinyalpine-opencode-2.5.1.sqfs
+       linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 iso_file=$isofile iso_uuid=6e0a5834-e71a-41fb-822c-d4bd915d5c7d tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/tinyalpine-docker-28.3.3-r5.sqfs tinyalpine.ext=/ext/tinyalpine-glibc-2.36.sqfs tinyalpine.ext=/ext/tinyalpine-opencode-2.5.1.sqfs
        initrd (loop)/boot/initramfs.cpio.zst
      }
      ```
      Alternativa equivalente sin GRUB `loopback`: extraer `bzImage` e
      `initramfs.cpio.zst` a `/boot/tinyalpine/` y cargarlos desde ext4 con
-     `iso_file=/boot/tinyalpine/tinyalpine.iso` (es lo que hace el instalador
-     `install-loopback-grub.sh` que acompaña a la ISO entregada).
+     `iso_file=/boot/tinyalpine/tinyalpine.iso iso_uuid=<UUID>` (es lo que hace
+     el instalador `install-tinyalpine-grub.sh`).
 - Hardware del portátil: SATA AHCI, USB 2.0 (EHCI) y GPU Intel con
   `CONFIG_DRM_I915=y`; `EXT4_FS=y`, `BLK_DEV_LOOP=y`, `ISO9660_FS=y`.
 - Docker real (`docker run`, `veth`/`bridge`) sigue requiriendo el kernel de CI
