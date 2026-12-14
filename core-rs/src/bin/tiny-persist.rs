@@ -1661,6 +1661,24 @@ exclude var/log
     }
 
     #[test]
+    fn open_parent_dir_rejects_intermediate_symlink() {
+        // Regression: a symlinked intermediate directory must be refused so a
+        // restore can never be redirected outside the intended tree.
+        let base = temp_dir("parent-symlink");
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let target = link.join("child");
+        let error = open_parent_dir(&target).unwrap_err();
+        assert!(
+            error.contains("symlinked"),
+            "unexpected error for {target:?}: {error}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn manifest_roundtrip() {
         let entries = vec![
             Entry {

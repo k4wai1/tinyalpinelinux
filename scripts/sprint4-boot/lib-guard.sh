@@ -72,6 +72,52 @@ ta_guard_rm_root() {
         esac
     done
 
+    # Reject *any* symlinked component, not just the final one. A symlinked
+    # intermediate directory (e.g. /tmp/parent -> /etc) would otherwise turn
+    # `rm -rf /tmp/parent/guest-root` into a delete inside a real system tree.
+    guard_parent=${guard_path%/*}
+    [ -n "$guard_parent" ] || guard_parent=/
+    guard_prefix=
+    guard_rest=${guard_parent#/}
+    guard_old_ifs=$IFS
+    IFS=/
+    for guard_comp in $guard_rest; do
+        guard_prefix=$guard_prefix/$guard_comp
+        if [ -L "$guard_prefix" ]; then
+            echo "guard: refusing symlinked path component: $guard_prefix" >&2
+            IFS=$guard_old_ifs
+            return 1
+        fi
+        if [ ! -e "$guard_prefix" ]; then
+            # First missing component: everything below is created fresh, so it
+            # cannot be redirected by an existing symlink.
+            break
+        fi
+    done
+    IFS=$guard_old_ifs
+
+    # Canonicalize the parent and require it to match the lexical path. This
+    # catches a symlinked or otherwise rewritten parent even when the final
+    # component does not exist yet.
+    if [ -e "$guard_parent" ]; then
+        if ! guard_canon=$(realpath -e -- "$guard_parent" 2>/dev/null); then
+            echo "guard: cannot canonicalize parent: $guard_parent" >&2
+            return 1
+        fi
+        if [ "$guard_canon" != "$guard_parent" ]; then
+            echo "guard: refusing non-canonical parent: $guard_parent -> $guard_canon" >&2
+            return 1
+        fi
+        for guard_bad in /etc /usr /bin /sbin /lib /lib32 /lib64 /boot /dev /proc /sys /run; do
+            case "$guard_canon" in
+                "$guard_bad"|"$guard_bad"/*)
+                    echo "guard: parent resolves into system path: $guard_canon" >&2
+                    return 1
+                    ;;
+            esac
+        done
+    fi
+
     if [ -L "$guard_path" ]; then
         echo "guard: refusing symlink: $guard_path" >&2
         return 1

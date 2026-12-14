@@ -385,11 +385,14 @@ impl EphemeralSession {
         if remaining_refs == 0 {
             match ops.unmount(plan) {
                 Ok(()) => unmounted = true,
-                Err(error) => {
-                    if run_result.is_ok() {
-                        return Err(error);
+                Err(release_error) => match run_result {
+                    Ok(_) => return Err(release_error),
+                    Err(run_error) => {
+                        return Err(format!(
+                            "command failed: {run_error}; release/unmount failed: {release_error}"
+                        ));
                     }
-                }
+                },
             }
         }
 
@@ -704,12 +707,16 @@ impl SharedSession {
         let release_result = self.release(ops, probe, plan);
         let (remaining_refs, unmounted) = match release_result {
             Ok(values) => values,
-            Err(error) => {
-                if run_result.is_ok() {
-                    return Err(error);
+            Err(release_error) => match run_result {
+                Ok(_) => return Err(release_error),
+                Err(run_error) => {
+                    // Never hide a failed release/unmount behind the command
+                    // error: report both so the leak is visible.
+                    return Err(format!(
+                        "command failed: {run_error}; release/unmount failed: {release_error}"
+                    ));
                 }
-                (0, false)
-            }
+            },
         };
         let exit_code = run_result?;
         Ok(SessionOutcome {
@@ -1107,6 +1114,42 @@ mod tests {
         let plan = plan("broken", LifecycleMode::Ephemeral);
         assert!(session.acquire(&mut ops, &probe, &plan).is_err());
         assert_eq!(session.refs().count(&plan.mount_key()).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_session_reports_run_and_release_errors_together() {
+        struct FailingOps;
+        impl MountOps for FailingOps {
+            fn mount(&mut self, _plan: &EphemeralPlan) -> Result<(), String> {
+                Ok(())
+            }
+            fn unmount(&mut self, _plan: &EphemeralPlan) -> Result<(), String> {
+                Err("unmount failed".into())
+            }
+            fn run(&mut self, _plan: &EphemeralPlan) -> Result<i32, String> {
+                Err("command failed".into())
+            }
+        }
+        struct AlwaysMounted;
+        impl MountProbe for AlwaysMounted {
+            fn is_mounted(&self, _mountpoint: &Path) -> bool {
+                true
+            }
+        }
+
+        let dir = unique_dir("both-fail");
+        let mut session = SharedSession::new(&dir);
+        let plan = plan("tool", LifecycleMode::Ephemeral);
+        let error = session
+            .run(&mut FailingOps, &AlwaysMounted, &plan)
+            .unwrap_err();
+        // Both errors must be surfaced, not just the command failure.
+        assert!(error.contains("command failed"), "missing run error: {error}");
+        assert!(
+            error.contains("unmount failed"),
+            "release error was swallowed: {error}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

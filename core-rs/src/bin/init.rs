@@ -825,6 +825,14 @@ fn root_is_composed() -> bool {
     })
 }
 
+/// Pure stage-2 decision for the early fast path: a runtime marker only means
+/// "we are in stage 2" when `/` is already the composed overlay/SquashFS root.
+/// A stray marker on an uncomposed (initramfs) root must fall through to the
+/// normal stage-1 flow instead of blindly entering stage 2.
+fn stage2_fast_path(runtime_marker: bool, root_composed: bool) -> bool {
+    runtime_marker && root_composed
+}
+
 /// Pure stage-2 decision, kept separate so it can be unit-tested.
 fn detect_stage2(
     cmdline_stage2: bool,
@@ -895,8 +903,14 @@ fn stage2() -> Result<(), InitError> {
 fn run() -> Result<(), InitError> {
     // Fast path: in stage 2 /run is already the composed root's tmpfs.
     let runtime_marker = Path::new(BOOTED_MARKER).exists();
-    if runtime_marker {
+    let root_composed = root_is_composed();
+    if stage2_fast_path(runtime_marker, root_composed) {
         return stage2();
+    }
+    if runtime_marker {
+        // A stray marker in /run (or one left over from a previous root) must
+        // never hand over to stage 2 unless / really is the composed overlay.
+        warn("runtime marker present but / is not a composed root; ignoring it");
     }
     info("starting TinyAlpine early init");
     if unsafe { libc::getpid() } != 1 {
@@ -912,7 +926,7 @@ fn run() -> Result<(), InitError> {
         cmd.stage == Some(2),
         runtime_marker,
         Path::new(ROOT_BOOTED_MARKER).exists(),
-        root_is_composed(),
+        root_composed,
     ) {
         return stage2();
     }
@@ -1007,6 +1021,15 @@ mod tests {
         assert_eq!(parse_cmdline("tinyalpine.stage=2").stage, Some(2));
         assert_eq!(parse_cmdline("tinyalpine.stage=one").stage, None);
         assert_eq!(parse_cmdline("").stage, None);
+    }
+
+    #[test]
+    fn stage2_fast_path_needs_a_composed_root() {
+        // A stray /run marker alone must never enter stage 2.
+        assert!(!stage2_fast_path(true, false));
+        assert!(!stage2_fast_path(false, false));
+        assert!(!stage2_fast_path(false, true));
+        assert!(stage2_fast_path(true, true));
     }
 
     #[test]
