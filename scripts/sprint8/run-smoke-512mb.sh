@@ -7,6 +7,10 @@
 #   /etc/apk/repositories with the Alpine mirrors, `sv status` for runit and
 #   the tty1 console through cttyhack.
 #
+# bzImage/initramfs are extracted from the ISO because -append is ignored
+# when the ISO's isolinux boots the kernel; the ISO is still attached as
+# sr0 so init-media.sh finds /ext on it.
+#
 # Usage: ISO=/path/tinyalpine.iso [TIMEOUT=600] ./run-smoke-512mb.sh
 # Exit codes: 0 all markers found, 1 missing marker / boot failure, 124 timeout.
 set -u
@@ -17,7 +21,16 @@ ISO=${ISO:-}
 TIMEOUT=${TIMEOUT:-600}
 LOG=${LOG:-/tmp/opencode/smoke-serial.log}
 MEM=${MEM:-512}
-mkdir -p "$(dirname "$LOG")" /tmp/opencode
+WORK=${WORK:-/tmp/opencode/smoke}
+mkdir -p "$(dirname "$LOG")" "$WORK"
+rm -f "$LOG"
+
+extract() {
+    xorriso -indev "$ISO" -osirrox on -extract "$1" "$2" >/dev/null 2>&1
+    [ -s "$2" ] || { echo "cannot extract $1 from $ISO" >&2; exit 1; }
+}
+extract /boot/bzImage "$WORK/bzImage"
+extract /boot/initramfs.cpio.zst "$WORK/initramfs.cpio.zst"
 
 KVM_ARGS=
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
@@ -26,22 +39,20 @@ fi
 
 qemu-system-x86_64 \
     $KVM_ARGS -m "$MEM" \
+    -kernel "$WORK/bzImage" \
+    -initrd "$WORK/initramfs.cpio.zst" \
     -cdrom "$ISO" \
-    -boot d \
     -nic user,model=rtl8139 \
     -display none \
     -serial "file:$LOG" \
     -no-reboot \
-    -append "console=ttyS0,115200 console=tty0 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.smoke=1 tinyalpine.ext=/ext/root.sqfs" \
+    -append "console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.smoke=1 tinyalpine.ext=/ext/root.sqfs" \
     >/dev/null 2>&1 &
 QPID=$!
 
 tries=0
-limit=$((TIMEOUT))
-while [ "$tries" -lt "$limit" ]; do
-    if grep -q 'SMOKE_DONE' "$LOG" 2>/dev/null; then
-        break
-    fi
+while [ "$tries" -lt "$TIMEOUT" ]; do
+    grep -q 'SMOKE_DONE' "$LOG" 2>/dev/null && break
     if grep -qE 'Kernel panic|Attempted to kill init' "$LOG" 2>/dev/null; then
         kill "$QPID" 2>/dev/null || true
         echo "SMOKE_PANIC (serial log: $LOG)" >&2
@@ -69,7 +80,7 @@ require "RUNSVDIR_OK"
 require "eth0"
 require "zram[0-9]"
 require "dl-cdn.alpinelinux.org"
-require "runsv"
+require "run: /run/service"
 require "/dev/tty1"
 require "SMOKE_DONE"
 
