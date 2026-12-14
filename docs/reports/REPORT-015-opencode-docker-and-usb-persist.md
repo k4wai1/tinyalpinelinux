@@ -308,6 +308,20 @@ Unix**, así que el `init` descargado queda sin bit `+x` (el guest root usa
 binaries and extensions" se hace `chmod +x` de todos los ficheros del artefacto
 de binarios antes de validar.
 
+Quinto intento: run `49298212523` sobre `ee48c6c` → **SUCCESS**. Artefacto
+`tinyalpine-unified-iso` descargado y verificado:
+
+- `sha256sum -c` → *La suma coincide*;
+  `af4db005f5a11ce4cf2598df31ef152cf14a10665a2e27be9d6595623facc125`.
+- `xorriso -report_el_torito` → híbrida: imagen BIOS (`/isolinux/isolinux.bin`,
+  `isohybrid-suitable`) + UEFI (`/boot/efi.img`).
+- Manifiesto: `bzImage` 9.15 MB, `init` 426 KB, `root.sqfs` 98.8 MB,
+  `docker` 71.8 MB, `opencode` 124.4 MB, `glibc` 2.6 MB y, entre los módulos,
+  **`r8169.ko.zst` 47 KB** (además de `libata/libahci/ahci/ata_piix`).
+- Límite de CI alcanzado tras corregir cuatro fallos de *pipeline* (no de
+  código de producto): dependencias de netfilter en 6.18, scratch fuera de
+  allowlist, `tar --zstd` de BusyBox y bit `+x` perdido por `upload-artifact`.
+
 ---
 
 ## 8. Limitaciones honestas
