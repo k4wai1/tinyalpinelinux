@@ -95,3 +95,105 @@ jobs:
             desktop/target/x86_64-unknown-linux-musl/release/tiny-panel
           if-no-files-found: error
           retention-days: 14
+
+  iso:
+    name: unified medium ISO (kernel + root + docker/opencode)
+    needs: [kernel, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ISO verification tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso
+
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tinyalpine-kernel
+          path: ${{ runner.temp }}/artifacts/kernel
+
+      - name: Download binaries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tinyalpine-binaries
+          path: ${{ runner.temp }}/artifacts/binaries
+
+      - name: Build glibc, docker and opencode extensions (Alpine container)
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ext-out"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -w /work \
+            -e TINYALPINE_EXT_OUT="$RUNNER_TEMP/ext-out" \
+            -e RUNNER_TEMP="$RUNNER_TEMP" \
+            alpine:3.22 sh -euc '
+              apk add --no-cache bash squashfs-tools gcc musl-dev make \
+                binutils file coreutils curl tar xz zstd busybox-static >/dev/null
+              cp /bin/busybox.static "$RUNNER_TEMP/busybox.static"
+              export TINYALPINE_EXT_OUT="$RUNNER_TEMP/ext-out"
+              TINYALPINE_EXT_SCRATCH="/tmp/scratch-glibc" \
+                bash extensions/glibc-loader/build-glibc-loader.sh
+              TINYALPINE_EXT_SCRATCH="/tmp/scratch-docker" \
+                bash extensions/docker/build-docker.sh
+              TINYALPINE_EXT_SCRATCH="/tmp/scratch-opencode" \
+                bash extensions/opencode/build-opencode.sh
+              ls -l "$TINYALPINE_EXT_OUT"
+            '
+
+      - name: Locate binaries and extensions
+        id: inputs
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          KERNEL_TARBALL=$(find "$RUNNER_TEMP/artifacts/kernel" -name '*.tar.zst' -print -quit)
+          INIT=$(find "$RUNNER_TEMP/artifacts/binaries" -type f -name init -print -quit)
+          test -n "$KERNEL_TARBALL"; test -n "$INIT"
+          # upload-artifact v4 does not preserve the Unix mode, so restore the
+          # exec bit before build-iso.sh validates init/busybox.
+          find "$RUNNER_TEMP/artifacts/binaries" -type f -exec chmod +x {} +
+          echo "kernel_tarball=$KERNEL_TARBALL" >> "$GITHUB_OUTPUT"
+          echo "init=$INIT" >> "$GITHUB_OUTPUT"
+          echo "core_dir=$(dirname "$INIT")" >> "$GITHUB_OUTPUT"
+          echo "desktop_dir=$(dirname "$(find "$RUNNER_TEMP/artifacts/binaries" -type f -name tiny-launcher -print -quit)")" >> "$GITHUB_OUTPUT"
+          echo "busybox=$RUNNER_TEMP/busybox.static" >> "$GITHUB_OUTPUT"
+          echo "ext_out=$RUNNER_TEMP/ext-out" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble guest root, root.sqfs and medium ISO
+        env:
+          TINYALPINE_ALLOW_NO_MANGO: "1"
+        run: |
+          bash scripts/sprint7/build-unified-iso.sh \
+            --kernel-tarball "${{ steps.inputs.outputs.kernel_tarball }}" \
+            --init "${{ steps.inputs.outputs.init }}" \
+            --busybox "${{ steps.inputs.outputs.busybox }}" \
+            --core-dir "${{ steps.inputs.outputs.core_dir }}" \
+            --desktop-dir "${{ steps.inputs.outputs.desktop_dir }}" \
+            --extensions-dir "${{ steps.inputs.outputs.ext_out }}" \
+            --out "$RUNNER_TEMP/iso-out" \
+            --scratch /tmp/iso-scratch
+
+      - name: Verify ISO and collect manifest
+        run: |
+          set -euo pipefail
+          ISO=$(find "$RUNNER_TEMP/iso-out" -maxdepth 1 -name '*.iso' -print -quit)
+          test -n "$ISO"
+          xorriso -indev "$ISO" -report_el_torito plain | grep -E 'El Torito'
+          find "$RUNNER_TEMP/iso-out" -maxdepth 1 -type f -printf '%f %s\n' | sort
+
+      - name: Upload unified ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyalpine-unified-iso
+          path: |
+            ${{ runner.temp }}/iso-out/*.iso
+            ${{ runner.temp }}/iso-out/*.sha256
+            ${{ runner.temp }}/iso-out/*manifest*
+          if-no-files-found: error
+          retention-days: 14
+

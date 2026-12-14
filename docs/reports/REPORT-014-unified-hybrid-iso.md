@@ -124,15 +124,22 @@ Test nuevo `shared_session_reports_run_and_release_errors_together` (falla
 - `run-iso-bios-512mb.sh` y `run-iso-uefi-512mb.sh` exigen ahora, además,
   `switch root complete` y `GLIBC_ISOLATED_PROBE_OK`.
 
-Todos los tests de `core-rs` pasan:
+Todos los tests de `core-rs` pasan (109/109; ejecutados con
+`cargo test --no-fail-fast --target x86_64-unknown-linux-musl`, `jobs=1`) con
+el siguiente desglose EXACTO por suite (binario):
 
 ```text
-init:          11 passed
-apk (lib):     72 passed
-tiny-apk bin:   6 passed
-tiny-persist:  15 passed
-tiny-sys:       5 passed
+src/bin/init.rs:         11 passed
+src/bin/tiny-apk.rs:     72 passed
+src/bin/tiny-net.rs:      6 passed
+src/bin/tiny-persist.rs: 15 passed
+src/bin/tiny-sys.rs:      5 passed
 ```
+
+(`72` corresponde a `src/bin/tiny-apk.rs`, no a una librería `apk`; los `6` son
+`src/bin/tiny-net.rs`, no el binario `tiny-apk`.) Las suites de `desktop/`
+(`tiny-launcher` 6, `tiny-panel` 2, `tiny-ui` 7) se ejecutan aparte y no se
+suman a esos 109.
 
 ---
 
@@ -275,6 +282,12 @@ captura muestre panel + contenido con claridad.
 
 ### 6.1 BIOS (`-cdrom`, El Torito)
 
+El arnés valida ahora, *antes* de arrancar, que la ISO contiene la imagen El
+Torito BIOS (`xorriso -report_el_torito plain`: `BIOS y` y
+`/isolinux/isolinux.bin`); el log serial del guest empieza en el init porque
+SeaBIOS/GRUB no se capturan en este arnés, pero el camino BIOS queda probado por
+esa comprobación más `-cdrom -boot d`.
+
 Log `/home/usb/tmp/sprint6/evidence/bios-serial.log`:
 
 ```text
@@ -394,10 +407,16 @@ texto real `TinyAlpine foot running on MangoWC`, `uname -a` y la salida de
 - **Renderizado software:** MangoWC usa `WLR_RENDERER=pixman` con fallback Mesa
   `kms_swrast`; el log muestra avisos no fatales
   `egl: failed to create dri2 screen` / `EGL_BAD_DEVICE_EXT`. No hay GPU real en
-  QEMU, así que la captura es por software; el compositor funciona, pero su
-  `VmRSS` (~145 MB) refleja el coste de `llvmpipe/swrast` y **supera** el
-  objetivo de 130 MB del presupuesto de reposo si se aplica solo al compositor.
-  Es una limitación conocida del entorno sin GPU, no del arranque.
+  QEMU, así que la captura es por software.
+- **Métrica de RAM normativa.** La métrica del presupuesto (§1.3, ≤130 MB) es la
+  memoria del sistema en reposo reportada por `free -m` (`used`), que en la
+  sesión de escritorio fue **79 MB** (`tb-serial-a.log:158-159`: `used=79`,
+  `available=344`). El `VmRSS` por proceso no es comparable con ese presupuesto:
+  suma páginas compartidas (bibliotecas, `swrast`) en cada proceso y, en el caso
+  del compositor, incluye las asignaciones de `llvmpipe/swrast`; por eso
+  `mango` muestra `VmRSS 145564 kB` (`tb-serial-a.log:153`) aunque el sistema
+  completo use 79 MB. No se afirma que el compositor quepa por sí solo en
+  130 MB de RSS; se afirma que el sistema en reposo usa 79 MB de memoria.
 - La ventana foot se ve pequeña por defecto por el layout `tile` de MangoWC con
   una sola ventana; el arnés envía `SUPER+n` para pasar a un layout que la
   expande. Para la captura se usa esa interacción de teclado simulada por el

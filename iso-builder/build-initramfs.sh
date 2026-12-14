@@ -112,7 +112,7 @@ install_busybox() {
   collect_libs "$BUSYBOX"
   for applet in sh mount umount mkdir sleep echo cat ls chmod ln mknod \
                 test "[" "[[" true false poweroff reboot switch_root \
-                insmod modprobe lsmod findfs blkid dd sync rm wc ls; do
+                insmod modprobe lsmod findfs blkid losetup dd sync rm wc ls; do
     ln -sf busybox "$STAGE/bin/$applet"
   done
   [ -e "$STAGE/bin/sh" ] || ta_die "busybox sh applet not linked"

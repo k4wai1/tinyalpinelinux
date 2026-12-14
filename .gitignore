@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Local runtime artifacts that must never be committed.
+secrets/
+*.img
+usb-persist.img
+auth.json
+opencode.json.local
+*.env.local

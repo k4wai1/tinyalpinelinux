@@ -196,7 +196,28 @@ check_mode() {
     '# CONFIG_SQUASHFS_LZ4 is not set' \
     '# CONFIG_SQUASHFS_ZLIB is not set' \
     'CONFIG_OVERLAY_FS=y' \
-    'CONFIG_BLK_DEV_LOOP=y'; do
+    'CONFIG_BLK_DEV_LOOP=y' \
+    'CONFIG_BRIDGE=y' \
+    'CONFIG_VETH=y' \
+    'CONFIG_TUN=y' \
+    'CONFIG_NETFILTER_ADVANCED=y' \
+    'CONFIG_NETFILTER_XTABLES=y' \
+    'CONFIG_NETFILTER_XTABLES_LEGACY=y' \
+    'CONFIG_IP_NF_IPTABLES=y' \
+    'CONFIG_IP_NF_IPTABLES_LEGACY=y' \
+    'CONFIG_IPV6=y' \
+    'CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y' \
+    'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y' \
+    'CONFIG_NF_TABLES=y' \
+    'CONFIG_MEMCG=y' \
+    'CONFIG_BPF_SYSCALL=y' \
+    'CONFIG_CGROUP_BPF=y' \
+    'CONFIG_CGROUP_DEVICE=y' \
+    'CONFIG_USER_NS=y' \
+    'CONFIG_USB=y' \
+    'CONFIG_USB_XHCI_HCD=y' \
+    'CONFIG_USB_EHCI_HCD=y' \
+    'CONFIG_USB_STORAGE=y'; do
     if grep -qxF "$key" "$FRAGMENT"; then
       printf '  OK   %s\n' "$key"
     else
@@ -331,7 +352,39 @@ assert_config() {
     'CONFIG_SQUASHFS=y' \
     'CONFIG_OVERLAY_FS=y' \
     'CONFIG_BLK_DEV_LOOP=y' \
-    'CONFIG_EXT4_FS=y'; do
+    'CONFIG_EXT4_FS=y' \
+    'CONFIG_NETFILTER_ADVANCED=y' \
+    'CONFIG_NETFILTER_XTABLES=y' \
+    'CONFIG_NETFILTER_XTABLES_LEGACY=y' \
+    'CONFIG_IP_NF_IPTABLES=y' \
+    'CONFIG_IP_NF_IPTABLES_LEGACY=y' \
+    'CONFIG_IPV6=y' \
+    'CONFIG_BRIDGE=y' \
+    'CONFIG_VETH=y' \
+    'CONFIG_TUN=y' \
+    'CONFIG_BRIDGE_NETFILTER=y' \
+    'CONFIG_IP_NF_FILTER=y' \
+    'CONFIG_IP_NF_NAT=y' \
+    'CONFIG_IP_NF_MANGLE=y' \
+    'CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y' \
+    'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y' \
+    'CONFIG_NF_TABLES=y' \
+    'CONFIG_NF_TABLES_INET=y' \
+    'CONFIG_NFT_NAT=y' \
+    'CONFIG_NFT_CT=y' \
+    'CONFIG_NFT_MASQ=y' \
+    'CONFIG_NFT_COMPAT=y' \
+    'CONFIG_MEMCG=y' \
+    'CONFIG_BPF_SYSCALL=y' \
+    'CONFIG_CGROUP_BPF=y' \
+    'CONFIG_CGROUP_DEVICE=y' \
+    'CONFIG_USER_NS=y' \
+    'CONFIG_USB=y' \
+    'CONFIG_USB_EHCI_HCD=y' \
+    'CONFIG_USB_EHCI_PCI=y' \
+    'CONFIG_USB_XHCI_HCD=y' \
+    'CONFIG_USB_XHCI_PCI=y' \
+    'CONFIG_USB_STORAGE=y'; do
     key="${entry%%=*}"
     want="${entry#*=}"
     got="$(cfg_value "$key")"

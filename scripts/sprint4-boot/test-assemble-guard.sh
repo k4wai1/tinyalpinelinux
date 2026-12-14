@@ -63,6 +63,14 @@ expect_accept "$tmp/nested/deep/guest-root"
 expect_accept "$tmp/guest-root"
 expect_accept "/tmp/ta-guard-ok"
 
+# Path components containing glob metacharacters must be rejected verbatim and
+# never expanded by the component walk. Create literal `*`/`?`/`[` directories
+# so an accidental expansion would match them; the guard must still refuse.
+mkdir -p "$tmp/glob*dir/deep" "$tmp/q?dir/deep" "$tmp/br[ack]et/deep"
+expect_reject "$tmp/glob*dir/deep/guest-root"
+expect_reject "$tmp/q?dir/deep/guest-root"
+expect_reject "$tmp/br[ack]et/deep/guest-root"
+
 if [ "$failures" -ne 0 ]; then
     echo "guard tests: $failures failure(s)" >&2
     exit 1

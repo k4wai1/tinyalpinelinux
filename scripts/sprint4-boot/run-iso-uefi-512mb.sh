@@ -28,6 +28,22 @@ rm -f "$LOG" "$MON" "$VARS"
 [ -f "$ISO" ] || { echo "ISO not found: $ISO" >&2; exit 1; }
 [ -f "$OVMF_CODE" ] || { echo "OVMF CODE not found: $OVMF_CODE" >&2; exit 1; }
 [ -f "$OVMF_VARS" ] || { echo "OVMF VARS not found: $OVMF_VARS" >&2; exit 1; }
+# Verify *before* booting that the medium really carries an El Torito UEFI
+# image; otherwise OVMF could boot through a different path.
+if ! command -v xorriso >/dev/null 2>&1; then
+    echo "xorriso is required to verify the El Torito boot images" >&2
+    exit 1
+fi
+ELTORITO=$(xorriso -indev "$ISO" -report_el_torito plain 2>/dev/null) || {
+    echo "xorriso could not read $ISO" >&2; exit 1;
+}
+printf '%s\n' "$ELTORITO" | sed -n '/El Torito/p'
+printf '%s\n' "$ELTORITO" | grep -Eq 'El Torito boot img *: *[0-9]+ +UEFI +y' || {
+    echo "MISSING: El Torito UEFI boot image in $ISO" >&2; exit 1;
+}
+printf '%s\n' "$ELTORITO" | grep -Eq 'El Torito img path *: *[0-9]+ +/boot/efi\.img' || {
+    echo "MISSING: El Torito UEFI image path /boot/efi.img" >&2; exit 1;
+}
 cp "$OVMF_VARS" "$VARS"
 
 set +e
