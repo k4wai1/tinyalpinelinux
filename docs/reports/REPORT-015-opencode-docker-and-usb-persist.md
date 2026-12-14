@@ -401,23 +401,39 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
      ```
   2. **Loopback desde `/boot/tinyalpine/`** (sin borrar el USB del host):
      copiar la ISO a `sdb1:/boot/tinyalpine/` y añadir una entrada GRUB con
-     `loopback` y `iso_file=/boot/tinyalpine/tinyalpine-tinyalpine.iso`.
+     `loopback` y `iso_file=/boot/tinyalpine/tinyalpine.iso`.
      `init-media.sh` monta la partición (ext4/vfat), adjunta el fichero con
      `losetup -r` y monta su ISO9660. El `linux` debe repetir el mismo
      `tinyalpine.ext=...` que trae la ISO (extraído de su `isolinux.cfg`).
 
-     Ejemplo (ajustar UUID y nombres de extensión):
+     Ejemplo (ajustar UUID si hace falta):
      ```
      menuentry "TinyAlpine (loopback ISO)" {
        insmod ext2
        search --no-floppy --fs-uuid --set=root 6e0a5834-e71a-41fb-822c-d4bd915d5c7d
-       set isofile=/boot/tinyalpine/tinyalpine-tinyalpine.iso
+       set isofile=/boot/tinyalpine/tinyalpine.iso
        loopback loop $isofile
        linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 iso_file=$isofile tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/tinyalpine-docker-28.3.3-r5.sqfs tinyalpine.ext=/ext/tinyalpine-glibc-2.36.sqfs tinyalpine.ext=/ext/tinyalpine-opencode-2.5.1.sqfs
        initrd (loop)/boot/initramfs.cpio.zst
      }
      ```
+     Alternativa equivalente sin GRUB `loopback`: extraer `bzImage` e
+     `initramfs.cpio.zst` a `/boot/tinyalpine/` y cargarlos desde ext4 con
+     `iso_file=/boot/tinyalpine/tinyalpine.iso` (es lo que hace el instalador
+     `install-loopback-grub.sh` que acompaña a la ISO entregada).
 - Hardware del portátil: SATA AHCI, USB 2.0 (EHCI) y GPU Intel con
   `CONFIG_DRM_I915=y`; `EXT4_FS=y`, `BLK_DEV_LOOP=y`, `ISO9660_FS=y`.
 - Docker real (`docker run`, `veth`/`bridge`) sigue requiriendo el kernel de CI
   (BPF/cgroup-bpf); esa ISO de CI es la que se prueba en bare-metal.
+- **Entregable de esta sesión:** ISO de CI verificada en
+  `/home/usb/tmp/sprint7/iso-ci/tinyalpine-tinyalpine.iso`
+  (sha256 `af4db005f5a11ce4cf2598df31ef152cf14a10665a2e27be9d6595623facc125`,
+  El Torito BIOS+UEFI, `r8169.ko.zst` incluido). La prueba de arranque real en
+  el portátil queda **diferida a petición del usuario** (solo hay un USB, `/dev/kvm`
+  sin ACL y `sudo` requiere contraseña interactiva). Material listo en
+  `/home/usb/tmp/sprint7/loopback/`: `bzImage`, `initramfs.cpio.zst` e
+  `install-loopback-grub.sh` (crea `/boot/tinyalpine/`, añade `42_tinyalpine` a
+  GRUB y ejecuta `update-grub`).
+- Si el NIC no levanta con `r8169`, faltará el firmware
+  `rtl_nic/rtl8411-1.fw`/`rtl8411-2.fw` (presente en el host, ausente en la ISO);
+  se añadiría como extensión/firmware en un commit posterior.
