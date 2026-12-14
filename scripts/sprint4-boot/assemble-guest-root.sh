@@ -38,11 +38,45 @@ echo "[guest] installing packages"
 apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
     $REPOS add --no-cache \
     alpine-baselayout busybox-static musl \
-    foot seatd xkeyboard-config fontconfig ttf-dejavu util-linux \
+    foot htop btop runit seatd xkeyboard-config fontconfig ttf-dejavu util-linux \
+    iw wpa_supplicant wireless-regdb iproute2 \
+    squashfs-tools ca-certificates curl \
     wlroots0.20 scenefx libinput eudev libinput-udev \
     pango cairo mesa mesa-egl mesa-gbm \
     libxkbcommon pixman libdrm pcre2 cjson libdisplay-info libliftoff \
     eudev-libs >/dev/null
+
+# Preconfigure the guest's own package sources: stable v3.22 main+community.
+# Edge stays commented so a runtime `apk add` cannot pull an incompatible
+# userspace; the build-time $REPOS above may still reach edge for wlroots/
+# scenefx, but the resulting guest root advertises only stable repositories.
+mkdir -p "$GR/etc/apk"
+cat > "$GR/etc/apk/repositories" <<'EOF'
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main
+https://dl-cdn.alpinelinux.org/alpine/v3.22/community
+# https://dl-cdn.alpinelinux.org/alpine/edge/main
+# https://dl-cdn.alpinelinux.org/alpine/edge/community
+EOF
+
+# Fail closed if a package resolved to a stub or landed somewhere unexpected:
+# every tool the Sprint 8 desktop/network stack calls must be a real executable.
+echo "[guest] verifying required binaries"
+missing=
+for bin in /usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
+           /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/bin/runsvdir \
+           /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates; do
+    if [ ! -x "$GR$bin" ]; then
+        echo "[guest] ERROR: missing executable: $bin" >&2
+        missing=1
+    fi
+done
+if [ ! -f "$GR/etc/ssl/certs/ca-certificates.crt" ]; then
+    echo "[guest] ERROR: missing ca-certificates bundle" >&2
+    missing=1
+fi
+if [ -n "$missing" ]; then
+    exit 1
+fi
 
 # libinput only enumerates /dev/input when the udev database exists, which
 # needs a running udevd. Fail closed if the package did not land where the
@@ -79,22 +113,16 @@ done
 for b in tiny-launcher tiny-panel; do
     install -m755 "$DESK/$b" "$GR/usr/bin/$b"
 done
+# MangoWC is mandatory: fail closed instead of shipping a non-functional stub.
+# CI downloads the real binary built by .github/workflows/build-artifacts.yml
+# (job `mango`) and passes it through build-unified-iso.sh --mango.
 MANGO_SRC=${TINYALPINE_MANGO:-$W/mango-build/mango}
-if [ -x "$MANGO_SRC" ]; then
-    install -m755 "$MANGO_SRC" "$GR/usr/bin/mango"
-elif [ "${TINYALPINE_ALLOW_NO_MANGO:-0}" = "1" ]; then
-    echo "[guest] WARN: mango binary missing ($MANGO_SRC); installing a stub"
-    {
-        echo '#!/bin/sh'
-        echo 'echo "mango was not built into this CI image" >&2'
-        echo 'exit 1'
-    } > "$GR/usr/bin/mango"
-    chmod 755 "$GR/usr/bin/mango"
-else
-    echo "[guest] ERROR: mango binary not found: $MANGO_SRC" >&2
-    echo "[guest] set TINYALPINE_MANGO or TINYALPINE_ALLOW_NO_MANGO=1" >&2
+if [ ! -x "$MANGO_SRC" ]; then
+    echo "[guest] ERROR: mango binary not found or not executable: $MANGO_SRC" >&2
+    echo "[guest] build it with scripts/sprint8/build-mango.sh or pass --mango FILE" >&2
     exit 1
 fi
+install -m755 "$MANGO_SRC" "$GR/usr/bin/mango"
 
 echo "[guest] overlay"
 cp -a "$W/rootfs-overlay/." "$GR/"

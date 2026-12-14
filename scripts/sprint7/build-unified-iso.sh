@@ -188,12 +188,12 @@ elif [ -n "$ROOT_DIR" ]; then
         -processors 1 -noappend >/dev/null
 else
     mkdir -p "$W/guest-root"
-    if [ -n "$MANGO" ] && [ -x "$MANGO" ]; then
+    if [ -n "$MANGO" ]; then
+        [ -x "$MANGO" ] || { echo "mango binary not executable: $MANGO" >&2; exit 1; }
         mkdir -p "$W/mango-build"; cp "$MANGO" "$W/mango-build/mango"
     fi
     TINYALPINE_SPRINT4="$W" TINYALPINE_GUEST_ROOT="$W/guest-root" \
         TINYALPINE_CORE_DIR="$CORE_DIR" TINYALPINE_DESKTOP_DIR="$DESKTOP_DIR" \
-        TINYALPINE_ALLOW_NO_MANGO="${TINYALPINE_ALLOW_NO_MANGO:-0}" \
         bash "$REPO/scripts/sprint4-boot/assemble-guest-root.sh"
     ROOT="$W/out/root.sqfs"
     mkdir -p "$W/out"
@@ -267,7 +267,6 @@ BUILDER_IMAGE="${TINYALPINE_BUILDER_IMAGE:-alpine:3.22}"
 docker run --rm \
     "${MOUNTS[@]}" \
     -e HOME=/home/usb \
-    -e TINYALPINE_ALLOW_NO_MANGO="${TINYALPINE_ALLOW_NO_MANGO:-0}" \
     -w "$REPO" \
     "$BUILDER_IMAGE" \
     sh -c 'command -v bash >/dev/null 2>&1 || apk add --no-cache bash >/dev/null; exec bash "$0" "$@"' \
