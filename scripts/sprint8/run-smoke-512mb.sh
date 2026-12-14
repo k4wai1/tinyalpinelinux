@@ -28,6 +28,7 @@ qemu-system-x86_64 \
     $KVM_ARGS -m "$MEM" \
     -cdrom "$ISO" \
     -boot d \
+    -nic user,model=rtl8139 \
     -display none \
     -serial "file:$LOG" \
     -no-reboot \
