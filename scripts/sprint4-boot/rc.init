@@ -327,6 +327,39 @@ if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     fi
 fi
 
+# Smoke test for CI/bare-metal verification: run the real checks, print
+# stable evidence to the console and power off. Selected with
+# tinyalpine.smoke=1; not part of a normal boot.
+run_smoke() {
+    echo "===== smoke test ====="
+    echo "--- tty check (cttyhack on tty1) ---"
+    if command -v cttyhack >/dev/null 2>&1 && [ -c /dev/tty1 ]; then
+        setsid cttyhack /bin/sh -c 'tty' </dev/tty1 >/tmp/tty-smoke.out 2>&1 || true
+    else
+        echo "(cttyhack or /dev/tty1 missing)"
+    fi
+    cat /tmp/tty-smoke.out 2>/dev/null || true
+    echo "--- tiny-net status ---"
+    tiny-net status 2>&1 || true
+    echo "--- tiny-sys zram ---"
+    tiny-sys zram 2>&1 || true
+    echo "--- apk repositories ---"
+    cat /etc/apk/repositories 2>/dev/null || echo "missing"
+    echo "--- runit services ---"
+    if command -v sv >/dev/null 2>&1; then
+        sv status /run/service/* 2>&1 || true
+    else
+        echo "sv missing"
+    fi
+    echo "SMOKE_DONE"
+    sync
+    poweroff -f
+}
+
+if grep -q 'tinyalpine.smoke=1' /proc/cmdline; then
+    run_smoke
+fi
+
 if grep -q 'tinyalpine.desktop=1' /proc/cmdline && \
    ! grep -qE 'nomodeset|tinyalpine\.mode=console' /proc/cmdline; then
     echo "===== desktop: MangoWC + foot ====="
