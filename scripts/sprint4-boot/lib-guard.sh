@@ -49,6 +49,15 @@ ta_guard_rm_root() {
             return 1
             ;;
     esac
+    # Reject glob metacharacters outright: a component such as `*` or `?`
+    # would either expand to an unrelated set of paths or identify a literal
+    # directory whose meaning is ambiguous. Fail closed instead.
+    case "$guard_path" in
+        *'*'*|*'?'*|*'['*)
+            echo "guard: refusing path with glob metacharacter: $guard_path" >&2
+            return 1
+            ;;
+    esac
     if [ "$guard_path" = "/" ]; then
         echo "guard: refusing to remove /" >&2
         return 1
@@ -81,10 +90,14 @@ ta_guard_rm_root() {
     guard_rest=${guard_parent#/}
     guard_old_ifs=$IFS
     IFS=/
+    # Disable pathname expansion while splitting: components are split on `/`
+    # by IFS, and globbing must never widen the set of paths we inspect.
+    set -f
     for guard_comp in $guard_rest; do
         guard_prefix=$guard_prefix/$guard_comp
         if [ -L "$guard_prefix" ]; then
             echo "guard: refusing symlinked path component: $guard_prefix" >&2
+            set +f
             IFS=$guard_old_ifs
             return 1
         fi
@@ -94,6 +107,7 @@ ta_guard_rm_root() {
             break
         fi
     done
+    set +f
     IFS=$guard_old_ifs
 
     # Canonicalize the parent and require it to match the lexical path. This
