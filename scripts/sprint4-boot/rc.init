@@ -182,7 +182,9 @@ if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     if grep -q 'tinyalpine.opencode=1' /proc/cmdline; then
         sprint7_opencode
     fi
-    if grep -q 'tinyalpine.usb.persist=save' /proc/cmdline; then
+    if grep -q 'tinyalpine.nopersist=1' /proc/cmdline; then
+        echo "USB_PERSIST_DISABLED: tinyalpine.nopersist=1"
+    elif grep -q 'tinyalpine.usb.persist=save' /proc/cmdline; then
         sprint7_usb_save
     elif [ -d /sys/bus/usb/devices ] && \
          [ "$(ls /sys/bus/usb/devices 2>/dev/null | wc -l)" -gt 1 ]; then
@@ -303,6 +305,11 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
 else
     echo "===== text console boot verified ====="
     echo "BOOT_TEXT_OK"
+    if grep -q 'tinyalpine.shell=1' /proc/cmdline; then
+        echo "CONSOLE_SHELL_READY"
+        echo "TinyAlpine console: tiny-net, tiny-apk, tiny-persist, tiny-sys available."
+        exec /bin/sh
+    fi
     sync
     poweroff -f
 fi

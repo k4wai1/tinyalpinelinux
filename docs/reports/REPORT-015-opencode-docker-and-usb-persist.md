@@ -437,3 +437,17 @@ Con KVM disponible, omitir `TA_ACCEL=tcg` y usar los timeouts por defecto.
 - Si el NIC no levanta con `r8169`, faltará el firmware
   `rtl_nic/rtl8411-1.fw`/`rtl8411-2.fw` (presente en el host, ausente en la ISO);
   se añadiría como extensión/firmware en un commit posterior.
+
+### Modos de arranque (cmdline)
+
+- `tinyalpine.desktop=1` → sesión Wayland MangoWC + panel + foot.
+- `tinyalpine.shell=1` → consola interactiva (`exec /bin/sh`) en lugar del
+  `poweroff` de la autoprueba; `tiny-net`, `tiny-apk`, `tiny-persist` y
+  `tiny-sys` quedan en `PATH`.
+- `tinyalpine.nopersist=1` → omite la restauración automática de persistencia
+  (`sprint7_usb_cold`) e imprime `USB_PERSIST_DISABLED`.
+- `nomodeset loglevel=7` → diagnóstico sin KMS y con logs detallados.
+
+Estas dos primeras opciones (`shell`, `nopersist`) se añadieron en
+`scripts/sprint4-boot/rc.init`; el resto del cmdline (`tinyalpine.ext=…`,
+`iso_file=…`) es el de la ISO.
