@@ -60,11 +60,19 @@ EOF
 
 # Fail closed if a package resolved to a stub or landed somewhere unexpected:
 # every tool the Sprint 8 desktop/network stack calls must be a real executable.
+# runit ships its tools in /usr/sbin (runsvdir, sv, runsv...), so link them into
+# /sbin as well for scripts that expect the classic runit paths.
 echo "[guest] verifying required binaries"
+mkdir -p "$GR/sbin"
+for tool in runsvdir sv runsv; do
+    if [ -x "$GR/usr/sbin/$tool" ] && [ ! -e "$GR/sbin/$tool" ]; then
+        ln -sfn "/usr/sbin/$tool" "$GR/sbin/$tool"
+    fi
+done
 missing=
 for bin in /usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
-           /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/bin/runsvdir \
-           /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates; do
+           /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/sbin/runsvdir \
+           /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates; do
     if [ ! -x "$GR$bin" ]; then
         echo "[guest] ERROR: missing executable: $bin" >&2
         missing=1
