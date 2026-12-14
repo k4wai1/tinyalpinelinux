@@ -293,6 +293,13 @@ aplica en `iso-builder/build-iso.sh:103` al ensamblar (que corre con
 `--out` en `$RUNNER_TEMP` (montados) para que los artefactos persistan. No cambia
 el contenido de las extensiones ni de la ISO, solo dónde se genera el scratch.
 
+Tercer intento: run `49293063437` sobre `e44f93c`. Las extensiones ya se
+construyen, pero el ensamblado falla al extraer el tarball del kernel:
+`tar --zstd` no existe en el `tar` de BusyBox del contenedor `alpine:3.22`
+(`tar: unrecognized option: zstd`). Corrección: descomprimir explícitamente con
+`zstd -dc "$KERNEL_TARBALL" | tar -xf - -C …` (el paquete `zstd` ya está en
+`APK_PKGS`); `set -o pipefail` propaga cualquier fallo de `zstd`.
+
 ---
 
 ## 8. Limitaciones honestas

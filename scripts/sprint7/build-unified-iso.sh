@@ -155,7 +155,9 @@ fi
 
 if [ -n "$KERNEL_TARBALL" ]; then
     mkdir -p "$W/kernel-extract"
-    tar --zstd -xf "$KERNEL_TARBALL" -C "$W/kernel-extract"
+    # The builder container ships BusyBox tar, which lacks --zstd; decompress
+    # explicitly with the zstd package already in APK_PKGS.
+    zstd -dc "$KERNEL_TARBALL" | tar -xf - -C "$W/kernel-extract"
     KERNEL="$(find "$W/kernel-extract" -type f -name bzImage -print -quit)"
     [ -n "$KERNEL" ] || { echo "no bzImage in $KERNEL_TARBALL" >&2; exit 1; }
     if [ -z "$KERNEL_CONFIG" ]; then
