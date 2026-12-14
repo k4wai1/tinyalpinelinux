@@ -60,3 +60,21 @@ No concurre ninguna de las cuatro causas de `BLOCKED` definidas en `AGENTS.md:49
 Review-Status: APPROVED-WITH-NITS
 Agent-Role: reviewer
 Agent-Model: hy4
+
+---
+
+## Addendum — commits `1bd8774` / `2915abb`
+
+**Veredicto del delta: APPROVED-WITH-NITS.** No aparece ninguna causa de `BLOCKED`: ni GPL, ni musl, ni fallo de arranque introducido, ni exceso grave de RAM. Solo lectura; sin QEMU/TCG ni builds.
+
+- **Símbolos y dependencias 6.18 (✅):** `kernel/configs/tinyalpine.config:139,157-160,167-179`. `IP_NF_IPTABLES_LEGACY=y` (`:168`) queda cubierto por `NETFILTER_XTABLES_LEGACY=y` (`:158`) e `IP_NF_IPTABLES=y` (`:167`), de modo que `IP_NF_FILTER/NAT/MANGLE` (`:169-171`) vuelven a satisfacerse. `NF_TABLES_INET=y` (`:177`) depende de `IPV6=y` (`:139`); `NF_TABLES_IPV4/IPV6` (`:175-176`) y `NFT_NAT` (`:178`) tienen `NF_TABLES=y`, `NF_NAT=y`/`NF_CONNTRACK=y` (`:159-160,174`). El `.config` 6.18.67 compilado antes ya mostraba `IPV6` y `NETFILTER_XTABLES_LEGACY` como símbolos conocidos (`/home/usb/tmp/sprint4/kernel-scratch/out/config-6.18.67-x86_64:1141,1177`); no hay claves duplicadas en el fragmento. `generate_config` (`kernel/build.sh:423-429`) ejecuta `merge_config -m` → `olddefconfig` → `assert_config`, así que el juego completo se conserva antes de compilar.
+- **Invariantes y sintaxis (✅):** las mismas 5 claves nuevas en `check_mode` (`kernel/build.sh:204-208`) y en `assert_config` (`:357-361`); `bash -n` pasa en `kernel/build.sh`, `scripts/sprint7/build-unified-iso.sh`, `iso-builder/build-initramfs.sh`, `iso-builder/initramfs/init-media.sh` y `scripts/sprint7/test-no-secrets.sh`, y `dash -n` en `init-media.sh`. `docs/reports/REPORT-015-opencode-docker-and-usb-persist.md:268-281` documenta con honestidad el fallo del run `49290170500`.
+- **Normalización y módulos (✅):** `case "$iso_file" in ""|/*) ;; *) iso_file="/$iso_file" ;; esac` (`init-media.sh:28-32`) deja intactas rutas absolutas y el valor vacío, y solo prefija `/` a rutas relativas; los globs de partición (`:69`) no se tocan. El fallback `.ko` (`:206-207`) solo se busca si no existe `.ko.zst`, así que **no duplica** módulos; el aviso de `r8169` es no fatal (`:211-213`). Residual P3 preexistente (no del delta): si se pasa `--module` y `MODULES_DIR` contiene el mismo módulo, `iso-builder/build-initramfs.sh:166` rechazaría el duplicado; en CI no se pasa `--module`.
+- **Secretos (✅):** `bash scripts/sprint7/test-no-secrets.sh` → `clean (174 tracked files scanned)`, exit 0; sin host ni clave versionados, endpoint sigue redactado.
+- **Arranque/RAM (✅):** sin `iso_file=`, el normalizador es un no-op y el camino `dd`/CD sigue igual (`:80,96-110`). `IPV6=y` añade una huella pequeña al kernel, muy por debajo del presupuesto de 130 MB; las extensiones siguen siendo SquashFS de solo lectura.
+
+Siguen abiertos los NITs P2/P3 de la revisión anterior: trigger de CI restringido a `feat/ci-build` (`.github/workflows/build-artifacts.yml:18-20`), único fallback `/dev/loop0` (`init-media.sh:80-81`), word-splitting en `/proc/cmdline` (`:22`) y claridad de `REPORT-015:288`. Ninguno bloquea el merge; la validación real (`veth`/`bridge`, `docker run`) queda para el rerun de CI.
+
+Review-Status: APPROVED-WITH-NITS
+Agent-Role: reviewer
+Agent-Model: hy4
