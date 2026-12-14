@@ -172,6 +172,24 @@ tiny-persist --help 2>&1 | head -6 || true
 echo "--- tiny-net status ---"
 tiny-net status 2>&1 | head -20 || echo "tiny-net exit=$?"
 
+# Sprint 7 optional hooks (Docker, OpenCode external API, USB persistence).
+# The hook file is staged into the guest root by scripts/sprint7/build-unified-iso.sh.
+if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
+    . /usr/lib/tinyalpine/sprint7-hooks.sh
+    if grep -q 'tinyalpine.docker=1' /proc/cmdline; then
+        sprint7_docker
+    fi
+    if grep -q 'tinyalpine.opencode=1' /proc/cmdline; then
+        sprint7_opencode
+    fi
+    if grep -q 'tinyalpine.usb.persist=save' /proc/cmdline; then
+        sprint7_usb_save
+    elif [ -d /sys/bus/usb/devices ] && \
+         [ "$(ls /sys/bus/usb/devices 2>/dev/null | wc -l)" -gt 1 ]; then
+        sprint7_usb_cold
+    fi
+fi
+
 if grep -q 'tinyalpine.desktop=1' /proc/cmdline; then
     echo "===== desktop: MangoWC + foot ====="
     export XDG_RUNTIME_DIR=/run/user/0

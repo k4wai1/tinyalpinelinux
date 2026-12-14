@@ -18,8 +18,8 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$SCRIPT_DIR/lib-guard.sh"
 W=${TINYALPINE_SPRINT4:-/work}
 GR=${TINYALPINE_GUEST_ROOT:-$W/guest-root}
-CORE=$W/target-core/x86_64-unknown-linux-musl/release
-DESK=$W/target-desktop/x86_64-unknown-linux-musl/release
+CORE=${TINYALPINE_CORE_DIR:-$W/target-core/x86_64-unknown-linux-musl/release}
+DESK=${TINYALPINE_DESKTOP_DIR:-$W/target-desktop/x86_64-unknown-linux-musl/release}
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 REPOS="--repository https://dl-cdn.alpinelinux.org/alpine/v3.22/main \
 --repository https://dl-cdn.alpinelinux.org/alpine/v3.22/community \

@@ -126,6 +126,12 @@ EOF
               "$OVERLAY_STAGE/etc/tinyalpine/rc.init"
 fi
 
+# Sprint 7 runtime hooks are always staged so rc.init can source them.
+mkdir -p "$OVERLAY_STAGE/usr/lib/tinyalpine"
+cp "$REPO/scripts/sprint7/guest-hooks.sh" \
+   "$OVERLAY_STAGE/usr/lib/tinyalpine/sprint7-hooks.sh"
+chmod 755 "$OVERLAY_STAGE/usr/lib/tinyalpine/sprint7-hooks.sh"
+
 INNER="$SCRATCH/inner-build.sh"
 cat > "$INNER" <<'INNER_EOF'
 set -euo pipefail
@@ -141,8 +147,11 @@ i=0
 while [ "$i" -lt "$EXTCOUNT" ]; do EXTS+=("$1"); shift; i=$((i+1)); done
 while [ "$#" -gt 0 ]; do MODULES+=("$1"); shift; done
 
-APK_PKGS="bash squashfs-tools syslinux mtools dosfstools e2fsprogs xorriso grub grub-efi grub-bios zstd cpio binutils file coreutils"
-apk add --no-cache $APK_PKGS >/dev/null
+APK_PKGS="bash squashfs-tools syslinux mtools dosfstools e2fsprogs xorriso grub grub-efi zstd cpio binutils file coreutils"
+if ! command -v mksquashfs >/dev/null 2>&1 || ! command -v xorriso >/dev/null 2>&1 || \
+   ! command -v mkfs.vfat >/dev/null 2>&1; then
+    apk add --no-cache $APK_PKGS >/dev/null
+fi
 
 if [ -n "$KERNEL_TARBALL" ]; then
     mkdir -p "$W/kernel-extract"
@@ -164,7 +173,6 @@ fi
 # Generate the tiny test.sqfs used by rc.init's loop/tiny-apk probes.
 mkdir -p "$W/test-sqfs"
 echo "TinyAlpine ephemeral extension" > "$W/test-sqfs/hello.txt"
-cp "$W/test-sqfs/hello.txt" "$W/test-sqfs/hello.txt"
 mkdir -p "$OVERLAY_STAGE/usr/share/tinyalpine"
 mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
     -comp zstd -all-root -no-xattrs -processors 1 -noappend >/dev/null
@@ -182,6 +190,7 @@ else
         mkdir -p "$W/mango-build"; cp "$MANGO" "$W/mango-build/mango"
     fi
     TINYALPINE_SPRINT4="$W" TINYALPINE_GUEST_ROOT="$W/guest-root" \
+        TINYALPINE_CORE_DIR="$CORE_DIR" TINYALPINE_DESKTOP_DIR="$DESKTOP_DIR" \
         TINYALPINE_ALLOW_NO_MANGO="${TINYALPINE_ALLOW_NO_MANGO:-0}" \
         bash "$REPO/scripts/sprint4-boot/assemble-guest-root.sh"
     ROOT="$W/out/root.sqfs"
@@ -245,13 +254,15 @@ for m in "${MODULES[@]}"; do add_mount "$m"; done
 EXT_ARGS=("${EXTS[@]}")
 MODULE_ARGS=("${MODULES[@]}")
 
+BUILDER_IMAGE="${TINYALPINE_BUILDER_IMAGE:-alpine:3.22}"
 docker run --rm \
     "${MOUNTS[@]}" \
     -e HOME=/home/usb \
     -e TINYALPINE_ALLOW_NO_MANGO="${TINYALPINE_ALLOW_NO_MANGO:-0}" \
     -w "$REPO" \
-    alpine:3.22 \
-    bash "$INNER" "$SCRATCH" "$REPO" \
+    "$BUILDER_IMAGE" \
+    sh -c 'command -v bash >/dev/null 2>&1 || apk add --no-cache bash >/dev/null; exec bash "$0" "$@"' \
+        "$INNER" "$SCRATCH" "$REPO" \
         "$KERNEL" "$KERNEL_TARBALL" "$KERNEL_CONFIG" \
         "$INIT_BIN" "$BUSYBOX" "$CORE_DIR" "$DESKTOP_DIR" "$MANGO" \
         "$OVERLAY_STAGE" "$MODULES_DIR" "$ROOT" "$ROOT_DIR" "$OUT_DIR" "$KEEP" \
