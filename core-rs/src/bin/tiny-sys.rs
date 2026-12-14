@@ -13,9 +13,19 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+
+#[path = "../tui.rs"]
+mod tui;
 
 const DEFAULT_PERSIST_DEST: &str = "/run/tinyalpine/persist";
 const DEFAULT_PERSIST_BIN: &str = "tiny-persist";
@@ -299,56 +309,453 @@ fn print_help() {
     );
 }
 
-fn read_line(prompt: &str) -> Result<Option<String>> {
-    print!("{prompt}: ");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line)? == 0 {
-        return Ok(None);
+const DOCKER_ACTIONS: [&str; 4] = ["start", "stop", "restart", "status"];
+
+fn service_dir() -> PathBuf {
+    env::var_os("TINY_SYS_SERVICE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/service"))
+}
+
+fn list_services(root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+fn filter_services(services: &[String], query: &str) -> Vec<String> {
+    services
+        .iter()
+        .filter(|name| tui::contains_ci(query, name))
+        .cloned()
+        .collect()
+}
+
+fn zram_lines() -> Vec<String> {
+    let status = zram_status();
+    match status.disksize {
+        Some(size) if size > 0 => {
+            let used = status.mem_used_total.unwrap_or(0);
+            let ratio = if used > 0 {
+                status
+                    .orig_data_size
+                    .map(|orig| format!("{:.1}x", orig as f64 / used as f64))
+                    .unwrap_or_else(|| "-".into())
+            } else {
+                "-".into()
+            };
+            vec![
+                format!(
+                    "zram0: {} (usado {}, ratio {ratio})",
+                    format_bytes(size),
+                    format_bytes(used)
+                ),
+                format!(
+                    "algoritmo: {}  comprimido: {}",
+                    status.comp_algorithm.as_deref().unwrap_or("-"),
+                    status
+                        .compr_data_size
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "-".into())
+                ),
+            ]
+        }
+        _ => vec!["zram0: no configurado".into()],
     }
-    Ok(Some(line.trim().to_string()))
+}
+
+fn run_capture(argv: &[String], dry_run: bool) -> String {
+    let rendered = format!("$ {}", argv.join(" "));
+    if dry_run {
+        return rendered;
+    }
+    let Some((program, args)) = argv.split_first() else {
+        return "argv vacío".into();
+    };
+    match Command::new(program).args(args).output() {
+        Ok(output) => {
+            let mut text = rendered;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stdout.trim().is_empty() {
+                text.push('\n');
+                text.push_str(stdout.trim_end());
+            }
+            if !stderr.trim().is_empty() {
+                text.push('\n');
+                text.push_str(stderr.trim_end());
+            }
+            if !output.status.success() {
+                text.push_str(&format!("\n[exit {}]", output.status.code().unwrap_or(1)));
+            }
+            text
+        }
+        Err(error) => format!("{rendered}\n{program}: {error}"),
+    }
+}
+
+fn run_status(argv: &[String]) -> Result<i32> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| SysError::new("argv vacío"))?;
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|error| SysError::new(format!("{program}: {error}")))?;
+    Ok(output.status.code().unwrap_or(1))
+}
+
+fn power_captured(cli: &Cli, action: &str) -> Vec<String> {
+    let mut log = Vec::new();
+    let persist = persist_argv(&cli.persist_dest);
+    let power = power_argv(action);
+    log.push(format!("$ {}", persist.join(" ")));
+    if cli.dry_run {
+        log.push(format!("$ {}", power.join(" ")));
+        return log;
+    }
+    match run_status(&persist) {
+        Ok(0) => {}
+        Ok(code) => {
+            log.push(format!(
+                "tiny-persist falló (código {code}); se aborta {action}"
+            ));
+            return log;
+        }
+        Err(error) => {
+            log.push(format!("error: {error}"));
+            return log;
+        }
+    }
+    log.push(format!("$ {}", power.join(" ")));
+    match run_status(&power) {
+        Ok(0) => log.push(format!("{action}: solicitado")),
+        Ok(code) => log.push(format!("{action}: código {code}")),
+        Err(error) => log.push(format!("error: {error}")),
+    }
+    log
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PowerAction {
+    PowerOff,
+    Reboot,
+}
+
+impl PowerAction {
+    fn command(self) -> &'static str {
+        match self {
+            PowerAction::PowerOff => "poweroff",
+            PowerAction::Reboot => "reboot",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PowerAction::PowerOff => "apagar",
+            PowerAction::Reboot => "reiniciar",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modal {
+    None,
+    Docker { selected: usize },
+    Confirm(PowerAction),
+}
+
+struct SysTui {
+    services: Vec<String>,
+    visible: Vec<String>,
+    list: ListState,
+    filter: tui::Filter,
+    zram: Vec<String>,
+    log: Vec<String>,
+    modal: Modal,
+}
+
+impl SysTui {
+    fn new() -> Self {
+        Self {
+            services: Vec::new(),
+            visible: Vec::new(),
+            list: ListState::default(),
+            filter: tui::Filter::default(),
+            zram: Vec::new(),
+            log: Vec::new(),
+            modal: Modal::None,
+        }
+    }
+
+    fn reload(&mut self) {
+        self.services = list_services(&service_dir());
+        self.zram = zram_lines();
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        self.visible = filter_services(&self.services, &self.filter.query);
+        tui::ensure_selection(&mut self.list, self.visible.len());
+    }
+
+    fn selected_name(&self) -> Option<String> {
+        self.list
+            .selected()
+            .and_then(|index| self.visible.get(index))
+            .cloned()
+    }
+
+    fn push_log(&mut self, text: String) {
+        for line in text.lines() {
+            self.log.push(line.to_string());
+        }
+        if self.log.len() > 200 {
+            let excess = self.log.len() - 200;
+            self.log.drain(0..excess);
+        }
+    }
+
+    fn service_action(&mut self, cli: &Cli, action: &str) {
+        let Some(name) = self.selected_name() else {
+            self.push_log("no hay servicio seleccionado".into());
+            return;
+        };
+        match service_argv(&name, action) {
+            Ok(argv) => {
+                let text = run_capture(&argv, cli.dry_run);
+                self.push_log(text);
+            }
+            Err(error) => self.push_log(format!("error: {error}")),
+        }
+    }
+
+    fn docker_action(&mut self, cli: &Cli, action: &str) {
+        match service_argv("docker", action) {
+            Ok(argv) => {
+                let text = run_capture(&argv, cli.dry_run);
+                self.push_log(text);
+            }
+            Err(error) => self.push_log(format!("error: {error}")),
+        }
+    }
+
+    fn power(&mut self, cli: &Cli, action: PowerAction) {
+        for line in power_captured(cli, action.command()) {
+            self.push_log(line);
+        }
+    }
+
+    fn handle(&mut self, key: KeyEvent, cli: &Cli) -> bool {
+        match self.modal {
+            Modal::Docker { selected } => {
+                match key.code {
+                    KeyCode::Up => {
+                        self.modal = Modal::Docker {
+                            selected: selected.saturating_sub(1),
+                        };
+                    }
+                    KeyCode::Down => {
+                        self.modal = Modal::Docker {
+                            selected: (selected + 1).min(DOCKER_ACTIONS.len() - 1),
+                        };
+                    }
+                    KeyCode::Enter => {
+                        self.modal = Modal::None;
+                        self.docker_action(cli, DOCKER_ACTIONS[selected]);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
+                    _ => {}
+                }
+                return false;
+            }
+            Modal::Confirm(action) => {
+                match key.code {
+                    KeyCode::Char('s' | 'S' | 'y' | 'Y') | KeyCode::Enter => {
+                        self.modal = Modal::None;
+                        self.power(cli, action);
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => self.modal = Modal::None,
+                    _ => {}
+                }
+                return false;
+            }
+            Modal::None => {}
+        }
+
+        if self.filter.editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.filter.stop();
+                }
+                KeyCode::Up => tui::move_selection(&mut self.list, self.visible.len(), -1),
+                KeyCode::Down => tui::move_selection(&mut self.list, self.visible.len(), 1),
+                _ => {
+                    if self.filter.handle(key) {
+                        self.refilter();
+                    }
+                }
+            }
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Up => tui::move_selection(&mut self.list, self.visible.len(), -1),
+            KeyCode::Down => tui::move_selection(&mut self.list, self.visible.len(), 1),
+            KeyCode::Char('/') => self.filter.start(),
+            KeyCode::Char('z') => {
+                self.zram = zram_lines();
+                self.push_log(zram_lines().join(" | "));
+            }
+            KeyCode::Char('s') => self.service_action(cli, "start"),
+            KeyCode::Char('t') => self.service_action(cli, "stop"),
+            KeyCode::Char('r') => self.service_action(cli, "restart"),
+            KeyCode::Enter => self.service_action(cli, "status"),
+            KeyCode::Char('d') => self.modal = Modal::Docker { selected: 0 },
+            KeyCode::Char('p') => self.modal = Modal::Confirm(PowerAction::PowerOff),
+            KeyCode::Char('b') => self.modal = Modal::Confirm(PowerAction::Reboot),
+            _ => {}
+        }
+        false
+    }
+}
+
+fn draw(frame: &mut Frame, state: &mut SysTui, cli: &Cli) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Min(5),
+            Constraint::Length(7),
+            Constraint::Length(1),
+        ])
+        .split(frame.size());
+
+    let zram: Vec<Line> = state.zram.iter().cloned().map(Line::from).collect();
+    let zram_block = Block::default()
+        .title(" ZRAM ")
+        .borders(Borders::ALL)
+        .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Cyan));
+    frame.render_widget(
+        Paragraph::new(zram)
+            .block(zram_block)
+            .wrap(Wrap { trim: true }),
+        chunks[0],
+    );
+
+    let rows: Vec<ListItem> = state
+        .visible
+        .iter()
+        .map(|name| {
+            let marker = if name == "docker" { "◆ " } else { "• " };
+            ListItem::new(Line::from(vec![
+                Span::raw(marker),
+                Span::raw(name.clone()),
+            ]))
+        })
+        .collect();
+    let title = format!(
+        " servicios ({}/{}) — {} ",
+        state.visible.len(),
+        state.services.len(),
+        state.filter.label()
+    );
+    let services = List::new(rows)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Blue)),
+        )
+        .highlight_style(
+            ratatui::style::Style::default()
+                .bg(ratatui::style::Color::Blue)
+                .fg(ratatui::style::Color::White)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(services, chunks[1], &mut state.list);
+
+    let log: Vec<Line> = state.log.iter().cloned().map(Line::from).collect();
+    frame.render_widget(
+        Paragraph::new(log)
+            .block(
+                Block::default()
+                    .title(" registro ")
+                    .borders(Borders::ALL)
+                    .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: false }),
+        chunks[2],
+    );
+
+    let mut footer = tui::key_hints(&[
+        ("↑↓", "mover"),
+        ("Enter", "estado"),
+        ("s", "start"),
+        ("t", "stop"),
+        ("r", "restart"),
+        ("d", "docker"),
+        ("p", "apagar"),
+        ("b", "reiniciar"),
+        ("/", "filtrar"),
+        ("q", "salir"),
+    ]);
+    let hint = if cli.dry_run {
+        "tiny-sys [dry-run] "
+    } else {
+        "tiny-sys "
+    };
+    footer.spans.insert(
+        0,
+        Span::styled(
+            hint,
+            ratatui::style::Style::default()
+                .fg(ratatui::style::Color::Cyan)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+    );
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+
+    match state.modal {
+        Modal::Docker { selected } => {
+            tui::draw_menu(frame, "docker", &DOCKER_ACTIONS, selected);
+        }
+        Modal::Confirm(action) => {
+            tui::draw_confirm(
+                frame,
+                &format!("¿{} ahora? Se guarda antes con tiny-persist.", action.label()),
+            );
+        }
+        Modal::None => {}
+    }
 }
 
 fn tui(cli: &Cli) -> Result<()> {
+    let mut state = SysTui::new();
+    state.reload();
+    let mut guard = tui::TerminalGuard::enter()?;
+    let terminal = guard.terminal();
     loop {
-        println!("\n== tiny-sys ==");
-        println!(" 1=ZRAM  2=servicio  3=docker  4=apagar  5=reiniciar  q=salir");
-        let Some(choice) = read_line("opción")? else {
-            break;
-        };
-        match choice.as_str() {
-            "1" | "zram" => cmd_zram(cli)?,
-            "2" | "service" => {
-                let Some(name) = read_line("servicio")? else {
-                    break;
-                };
-                let Some(action) = read_line("acción (start/stop/restart/status)")? else {
-                    break;
-                };
-                if let Err(error) = cmd_service(cli, &name, &action) {
-                    println!("error: {error}");
+        terminal.draw(|frame| draw(frame, &mut state, cli))?;
+        match tui::poll_event(Duration::from_millis(500)) {
+            Ok(Some(event)) => {
+                if let Some(key) = tui::key_press(event) {
+                    if state.handle(key, cli) {
+                        break;
+                    }
                 }
             }
-            "3" | "docker" => {
-                let Some(action) = read_line("acción (start/stop/restart/status)")? else {
-                    break;
-                };
-                if let Err(error) = cmd_docker(cli, &action) {
-                    println!("error: {error}");
-                }
-            }
-            "4" | "shutdown" => {
-                if let Err(error) = cmd_power(cli, "poweroff") {
-                    println!("error: {error}");
-                }
-            }
-            "5" | "reboot" => {
-                if let Err(error) = cmd_power(cli, "reboot") {
-                    println!("error: {error}");
-                }
-            }
-            "q" | "quit" | "exit" | "" => break,
-            other => println!("opción desconocida: {other}"),
+            Ok(None) => state.reload(),
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
@@ -474,5 +881,41 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1024), "1.0 KiB");
         assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+    }
+
+    #[test]
+    fn service_filter_is_case_insensitive() {
+        let services = vec![
+            "docker".to_string(),
+            "networking".to_string(),
+            "sshd".to_string(),
+        ];
+        assert_eq!(filter_services(&services, ""), services);
+        assert_eq!(filter_services(&services, "DO"), vec!["docker".to_string()]);
+        assert_eq!(
+            filter_services(&services, "net"),
+            vec!["networking".to_string()]
+        );
+        assert!(filter_services(&services, "zzz").is_empty());
+        assert!(list_services(Path::new("/nonexistent-tiny-sys-services")).is_empty());
+    }
+
+    #[test]
+    fn zram_panel_always_has_a_line() {
+        assert!(!zram_lines().is_empty());
+    }
+
+    #[test]
+    fn dry_run_power_plan_persists_first() {
+        let cli = Cli {
+            dry_run: true,
+            yes: false,
+            persist_dest: PathBuf::from("/mnt/usb"),
+            positionals: Vec::new(),
+        };
+        let log = power_captured(&cli, "poweroff");
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("tiny-persist"));
+        assert_eq!(log[1], "$ poweroff");
     }
 }
