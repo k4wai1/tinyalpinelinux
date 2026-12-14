@@ -138,7 +138,9 @@ exec seatd -g root"
         add_service dockerd "#!/bin/sh
 exec dockerd ${DOCKERD_ARGS:---iptables=false}"
         if [ -d /run/service/dockerd ] && [ ! -e /run/service/dockerd/check ]; then
-            printf '%s\n' '#!/bin/sh' 'exec sv check dockerd' > /run/service/dockerd/check
+            # Readiness = docker socket exists. Calling `sv check` here would
+            # recurse: runsv runs this script to answer that very query.
+            printf '%s\n' '#!/bin/sh' 'exec test -S /var/run/docker.sock' > /run/service/dockerd/check
             chmod 755 /run/service/dockerd/check
         fi
         : > /run/service/dockerd/down
