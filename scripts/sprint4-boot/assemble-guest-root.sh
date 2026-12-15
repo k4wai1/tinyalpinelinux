@@ -37,7 +37,7 @@ echo "[guest] installing packages"
 # /dev/input devices; without a running udevd libinput sees none.
 apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
     $REPOS add --no-cache \
-    alpine-baselayout busybox-static musl \
+    alpine-baselayout busybox-static musl alpine-keys \
     foot htop btop runit seatd xkeyboard-config fontconfig ttf-dejavu util-linux \
     iw wpa_supplicant wireless-regdb iproute2 \
     squashfs-tools ca-certificates curl \
