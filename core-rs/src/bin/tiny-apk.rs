@@ -320,11 +320,15 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
     if opts.positionals.is_empty() {
         return Err("indica al menos un paquete a eliminar".into());
     }
-    update_world(&opts.world_path(), &opts.positionals, false)?;
+    let removed = update_world(&opts.world_path(), &opts.positionals, false)?;
+    if removed == 0 {
+        println!("no había nada que eliminar del world");
+        return Ok(());
+    }
     println!(
         "world actualizado: {} paquete(s) eliminados. Las capas SquashFS son de solo \
          lectura: reconstruye la capa afectada con 'tiny-apk add'.",
-        opts.positionals.len()
+        removed
     );
     Ok(())
 }
@@ -1017,7 +1021,7 @@ fn cmd_tui(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn update_world(path: &Path, packages: &[String], add: bool) -> Result<(), String> {
+fn update_world(path: &Path, packages: &[String], add: bool) -> Result<usize, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io_error)?;
     }
@@ -1028,6 +1032,7 @@ fn update_world(path: &Path, packages: &[String], add: bool) -> Result<(), Strin
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect();
+    let mut changed = 0;
     for token in packages {
         let name = token
             .trim_start_matches('!')
@@ -1035,17 +1040,21 @@ fn update_world(path: &Path, packages: &[String], add: bool) -> Result<(), Strin
             .next()
             .unwrap_or(token)
             .to_string();
-        if add {
-            lines.insert(name);
+        let touched = if add {
+            lines.insert(name)
         } else {
-            lines.remove(&name);
+            lines.remove(&name)
+        };
+        if touched {
+            changed += 1;
         }
     }
     let mut text = lines.into_iter().collect::<Vec<_>>().join("\n");
     if !text.is_empty() {
         text.push('\n');
     }
-    fs::write(path, text).map_err(io_error)
+    fs::write(path, text).map_err(io_error)?;
+    Ok(changed)
 }
 
 fn print_index_json(entries: &[IndexEntry]) {
@@ -1173,6 +1182,7 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
         ("curl", vec!["-fsSL", "--retry", "3", "-o"]),
         ("wget", vec!["-q", "-O"]),
     ];
+    let mut last_failure: Option<String> = None;
     for (program, prefix) in attempts {
         let mut command = Command::new(program);
         command.args(prefix).arg(dest).arg(url);
@@ -1181,11 +1191,17 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
             Ok(status) => {
                 let _ = fs::remove_file(dest);
                 eprintln!("tiny-apk: {program} terminó con {status} para {url}");
+                last_failure = Some(format!("{program} terminó con {status}"));
             }
             Err(_) => continue,
         }
     }
-    Err(format!("no se pudo descargar {url} (curl/wget no disponibles)"))
+    match last_failure {
+        Some(reason) => Err(format!("no se pudo descargar {url} ({reason})")),
+        None => Err(format!(
+            "no se pudo descargar {url} (ni curl ni wget están disponibles)"
+        )),
+    }
 }
 
 fn io_error(error: std::io::Error) -> String {
@@ -1429,5 +1445,24 @@ mod tests {
         );
         assert_eq!(next_mode(Some(LifecycleMode::Offline)), None);
         assert_eq!(next_mode(None), Some(LifecycleMode::OnBoot));
+    }
+
+    #[test]
+    fn update_world_counts_only_real_changes() {
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("tiny-apk-world-{}", std::process::id()));
+        let path = dir.join("world");
+        let _ = fs::remove_dir_all(&dir);
+        let pkgs = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(update_world(&path, &pkgs(&["tree", "jq"]), true).unwrap(), 2);
+        // Re-adding the same packages changes nothing.
+        assert_eq!(update_world(&path, &pkgs(&["tree"]), true).unwrap(), 0);
+        assert_eq!(update_world(&path, &pkgs(&["tree"]), false).unwrap(), 1);
+        // Removing something that is not in the world reports zero.
+        assert_eq!(update_world(&path, &pkgs(&["ghost"]), false).unwrap(), 0);
+        let text = fs::read_to_string(Path::new(&path)).unwrap();
+        assert_eq!(text, "jq\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
