@@ -478,3 +478,25 @@ autopruebas y el `poweroff`.
 Estas opciones (`shell`, `mode=console`, `nopersist`) se añadieron en
 `scripts/sprint4-boot/rc.init`; el resto del cmdline (`tinyalpine.ext=…`,
 `iso_file=…`, `iso_uuid=…`) es el de la ISO.
+
+### Sprint 8: userland real (runit, tiny-apk, TUIs)
+
+- `root.sqfs` incluye ahora `foot`, `htop`, `btop`, `runit`, `iw`,
+  `wpa_supplicant`, `wireless-regdb`, `iproute2`, `squashfs-tools`,
+  `ca-certificates`, `curl` y `alpine-keys`, con `/etc/apk/repositories`
+  apuntando a main+community de v3.22.
+- MangoWC se compila de verdad en CI (`scripts/sprint8/build-mango.sh`, job
+  `mango`); ya no hay stub `TINYALPINE_ALLOW_NO_MANGO`.
+- `rc.init` arranca `runsvdir -P /run/service` (udevd, seatd y dockerd bajo
+  demanda) y la consola de `tty1` usa `setsid -c` para tener terminal de
+  control (Ctrl+C real).
+- `tiny-sys zram` detecta los dispositivos activos por `/proc/swaps` +
+  `/sys/block/zram*`; los servicios se gestionan con `sv` de runit.
+- `tiny-net` autodetecta interfaces en `/sys/class/net` y `up` hace
+  `ip link set up` + `udhcpc`.
+- Las TUIs de `tiny-apk`, `tiny-net`, `tiny-persist` y `tiny-sys` son
+  pantallas completas con `ratatui` + `crossterm` (0.27, compatible con
+  rustc 1.85); los subcomandos CLI se mantienen.
+- Verificación en chroot del `root.sqfs` de CI: `tiny-apk update` verifica la
+  firma y `tiny-apk add htop` resuelve 4 paquetes en una capa SquashFS
+  montable; `tiny-sys/net/apk tui` dibujan en una PTY de 40x120.
