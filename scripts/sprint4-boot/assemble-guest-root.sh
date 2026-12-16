@@ -38,6 +38,7 @@ echo "[guest] installing packages"
 apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
     $REPOS add --no-cache \
     alpine-baselayout busybox-static musl alpine-keys kmod \
+    alsa-utils alsa-ucm-conf sof-firmware \
     foot htop btop runit seatd xkeyboard-config fontconfig ttf-dejavu util-linux \
     iw wpa_supplicant wireless-regdb iproute2 \
     squashfs-tools ca-certificates curl \
@@ -72,7 +73,8 @@ done
 missing=
 for bin in /usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
            /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/sbin/runsvdir \
-           /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates; do
+           /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates \
+           /usr/bin/aplay /usr/bin/amixer /usr/sbin/alsactl; do
     if [ ! -x "$GR$bin" ]; then
         echo "[guest] ERROR: missing executable: $bin" >&2
         missing=1

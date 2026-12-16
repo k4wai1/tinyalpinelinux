@@ -412,11 +412,55 @@ wifi_setup() {
     fi
 }
 
+# Audio: load the sound stack for the detected card, unmute the master volume
+# and restore a saved mixer state. Prints SOUND_* markers.
+sound_setup() {
+    command -v modprobe >/dev/null 2>&1 || return 0
+    [ -d /sys/class/sound ] || return 0
+    modprobe snd 2>/dev/null || true
+    # HD-audio (analog + HDMI), USB audio and virtio/virmidi when present.
+    for drv in snd_hda_intel snd_usb_audio snd_virmidi; do
+        modprobe "$drv" 2>/dev/null || true
+    done
+    i=0
+    while [ "$i" -lt 10 ]; do
+        [ -e /dev/snd/controlC0 ] && break
+        sleep 0.5; i=$((i + 1))
+    done
+    if [ ! -e /dev/snd/controlC0 ]; then
+        echo "SOUND_CARD_NONE"
+        return 0
+    fi
+    for c in /sys/class/sound/card[0-9]*; do
+        [ -e "$c" ] || continue
+        id=$(cat "$c/id" 2>/dev/null || basename "$c")
+        echo "SOUND_CARD: $(basename "$c") $id"
+    done
+    if [ -x /usr/sbin/alsactl ]; then
+        /usr/sbin/alsactl restore >/run/tinyalpine/log/alsactl.log 2>&1 || true
+    fi
+    if command -v amixer >/dev/null 2>&1; then
+        amixer sset Master unmute 2>/dev/null || amixer -c 0 sset Master unmute 2>/dev/null || true
+        amixer sset Master 80% 2>/dev/null || amixer -c 0 sset Master 80% 2>/dev/null || true
+        amixer sset Headphone unmute 2>/dev/null || true
+        amixer sset Speaker unmute 2>/dev/null || true
+    fi
+    if command -v aplay >/dev/null 2>&1; then
+        if aplay -l 2>/dev/null | grep -q '^card'; then
+            echo "SOUND_PLAYBACK_DEVICES_OK"
+        else
+            echo "SOUND_PLAYBACK_DEVICES_NONE"
+        fi
+    fi
+    echo "SOUND_SETUP_DONE"
+}
+
 # Sprint 7 optional hooks (Docker, OpenCode external API, USB persistence).
 # The hook file is staged into the guest root by scripts/sprint7/build-unified-iso.sh.
 if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     . /usr/lib/tinyalpine/sprint7-hooks.sh
     wifi_setup
+    sound_setup
     if grep -q 'tinyalpine.docker=1' /proc/cmdline; then
         sprint7_docker
     fi
@@ -457,6 +501,15 @@ run_smoke() {
         sv status /run/service/* 2>&1 || true
     else
         echo "sv missing"
+    fi
+    echo "--- sound ---"
+    for c in /sys/class/sound/card[0-9]*; do
+        [ -e "$c" ] && echo "card: $(basename "$c") $(cat "$c/id" 2>/dev/null)"
+    done
+    if command -v aplay >/dev/null 2>&1; then
+        aplay -l 2>&1 | grep -E '^card' | head -n 5 || echo "no playback devices"
+    else
+        echo "aplay missing"
     fi
     echo "--- TUIs (real PTY via script) ---"
     if command -v script >/dev/null 2>&1; then

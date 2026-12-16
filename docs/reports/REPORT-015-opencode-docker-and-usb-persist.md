@@ -500,3 +500,17 @@ Estas opciones (`shell`, `mode=console`, `nopersist`) se añadieron en
 - Verificación en chroot del `root.sqfs` de CI: `tiny-apk update` verifica la
   firma y `tiny-apk add htop` resuelve 4 paquetes en una capa SquashFS
   montable; `tiny-sys/net/apk tui` dibujan en una PTY de 40x120.
+
+### Sprint 8: audio
+
+- Fragmento del kernel: `CONFIG_SOUND=m`/`CONFIG_SND=m` con HDA (Intel,
+  Realtek, Conexant, HDMI, Sigmatel, VIA, Analog), USB audio, AC'97 y
+  virmidi; todo modular para no engordar la base.
+- `root.sqfs`: `alsa-utils` (`aplay`, `amixer`, `alsactl`, `speaker-test`),
+  `alsa-ucm-conf` y `sof-firmware` (DSP Intel moderno).
+- `rc.init sound_setup()`: `modprobe snd_hda_intel`/`snd_usb_audio`, espera a
+  `/dev/snd/controlC0`, restaura el mixer (`alsactl restore`), desmutea y pone
+  Master/Headphone/Speaker al 80% y reporta `SOUND_CARD`, `SOUND_SETUP_DONE`.
+  Para guardar el mixer: `alsactl store` (usa la partición persistente).
+- El portátil tiene Intel HDA `8086:1e20`; el control de volumen aparece como
+  `Master` en `amixer`.
