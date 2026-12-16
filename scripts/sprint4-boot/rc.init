@@ -494,8 +494,20 @@ mount_extra_images() {
 if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     . /usr/lib/tinyalpine/sprint7-hooks.sh
     mount_extra_images
-    wifi_setup
-    sound_setup
+    # Profile gates: server never loads Wi-Fi or audio; desktop allows Wi-Fi.
+    boot_mode=$(sed -n 's/^tinyalpine\.mode=//p' /proc/cmdline | head -1)
+    [ -n "$boot_mode" ] || boot_mode=$(cat /etc/tinyalpine/mode 2>/dev/null | head -1)
+    boot_mode=${boot_mode:-server}
+    echo "BOOT_MODE=$boot_mode"
+    case "$boot_mode" in
+        desktop) wifi_setup ;;
+        *) echo "WIFI_DISABLED: mode=$boot_mode" ;;
+    esac
+    if [ "$boot_mode" = "desktop" ] || grep -q 'tinyalpine\.audio=1' /proc/cmdline; then
+        sound_setup
+    else
+        echo "SOUND_DISABLED: mode=$boot_mode"
+    fi
     if grep -q 'tinyalpine.docker=1' /proc/cmdline; then
         sprint7_docker
     fi

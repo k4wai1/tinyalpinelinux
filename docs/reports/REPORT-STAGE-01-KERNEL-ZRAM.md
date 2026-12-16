@@ -1,5 +1,7 @@
 # REPORT-STAGE-01-KERNEL-ZRAM
 
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
 - Rama: `feat/stage-01-modular-kernel-zram`
 - Fecha: 2026-12-16
 - Licencia: GPL-3.0-or-later (el proyecto es GPL-3.0-or-later; el prompt de la
@@ -57,8 +59,10 @@
 
 ## Validación
 
-- `cargo test --bin init`: 15 passed (4 coldplug + zram + header swap...).
-- `sh -n` de `rc.init`, `modprobe-ta`; `bash -n` de `build-unified-iso.sh`.
+- `cargo test --bin init`: 17 passed (coldplug, alias matching, zram, swap).
+- `sh -n` de `rc.init`, `modprobe-ta`; `bash -n` de `build-unified-iso.sh` y
+  `kernel/build.sh`.
 - `modprobe-ta` probado con `i915`/`snd*` (bloqueados) y `r8169` (permitido).
-- QEMU + KVM (`-m 256M`, modo server) y auditoría del revisor: pendientes del
-  kernel compilado en CI (se añadirán a este informe al completarse).
+- Kernel compilado en GitHub Actions (este host de 2 CPU tarda horas); la
+  prueba QEMU + KVM (`-m 256M`, modo server) y la auditoría del revisor se
+  añaden a este informe cuando el kernel modular esté disponible.

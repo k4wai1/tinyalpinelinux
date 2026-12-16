@@ -175,6 +175,14 @@ else
     cp /bin/busybox "$GR/bin/busybox"
 fi
 chmod 755 "$GR/bin/busybox"
+# modprobe-ta is the on-demand loader that honours the exclusions; install it
+# as /sbin/modprobe so every caller goes through it (it execs busybox modprobe).
+if [ -x "$GR/sbin/modprobe-ta" ]; then
+    if [ -e "$GR/sbin/modprobe" ] || [ -L "$GR/sbin/modprobe" ]; then
+        mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.kmod" 2>/dev/null || true
+    fi
+    ln -sfn modprobe-ta "$GR/sbin/modprobe"
+fi
 # Create applets as *relative* symlinks. `busybox --install -s "$GR/bin"`
 # would bake the host path into the link target, which does not exist inside
 # the guest root (all applets would disappear after boot).

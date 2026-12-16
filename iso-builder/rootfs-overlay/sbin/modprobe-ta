@@ -36,4 +36,4 @@ for arg in "$@"; do
             fi ;;
     esac
 done
-exec /sbin/modprobe.real "$@"
+exec /bin/busybox modprobe "$@"

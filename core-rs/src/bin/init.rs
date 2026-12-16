@@ -417,16 +417,28 @@ struct Cmdline {
 }
 
 /// Boot profile: `tinyalpine.mode=` on the command line wins, then
-/// /etc/tinyalpine/mode, default `server`.
+/// /etc/tinyalpine/mode in the running root or any mounted extension layer,
+/// default `server`.
 fn boot_mode(cmd: &Cmdline) -> String {
     if let Some(mode) = &cmd.mode {
         return mode.clone();
     }
-    fs::read_to_string("/etc/tinyalpine/mode")
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "server".to_string())
+    let layers = Path::new(RUNTIME).join("lower");
+    let mut roots = vec![PathBuf::from("/")];
+    if let Ok(entries) = fs::read_dir(&layers) {
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        roots.extend(paths);
+    }
+    for root in roots {
+        if let Ok(text) = fs::read_to_string(root.join("etc/tinyalpine/mode")) {
+            let mode = text.trim();
+            if !mode.is_empty() {
+                return mode.to_string();
+            }
+        }
+    }
+    "server".to_string()
 }
 
 fn parse_cmdline(text: &str) -> Cmdline {

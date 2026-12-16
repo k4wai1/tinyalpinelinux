@@ -188,14 +188,16 @@ mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
     -comp zstd -all-root -no-xattrs -processors 1 -noappend >/dev/null
 
 # all-modules.sqfs: the full module tree (modules.alias/dep for modprobe) as a
-# read-only SquashFS, so coldplug can load drivers without unpacking them into
-# RAM. firmware.sqfs: /lib/firmware from the guest root, if present.
+# read-only SquashFS under lib/modules/<ver>, so coldplug can load drivers
+# without unpacking them into RAM. firmware.sqfs: lib/firmware from the guest
+# root, if present. Both are mounted as extensions (lowerdirs), so they must
+# keep the standard layout instead of a bare directory.
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
-    mkdir -p "$W/all-modules"
     ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -1)
     if [ -n "$ver_dir" ]; then
-        cp -a "$MODULES_DIR/$ver_dir" "$W/all-modules/$ver_dir"
+        mkdir -p "$W/all-modules/lib/modules"
+        cp -a "$MODULES_DIR/$ver_dir" "$W/all-modules/lib/modules/$ver_dir"
         mksquashfs "$W/all-modules" "$W/out/all-modules.sqfs" -comp zstd \
             -all-root -no-xattrs -processors 1 -noappend >/dev/null
         echo "all-modules.sqfs: $(stat -c %s "$W/out/all-modules.sqfs") bytes ($ver_dir)"
@@ -203,7 +205,10 @@ if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
 fi
 FIRMWARE_DIR="$W/guest-root/lib/firmware"
 if [ -d "$FIRMWARE_DIR" ] && [ -n "$(ls -A "$FIRMWARE_DIR" 2>/dev/null)" ]; then
-    mksquashfs "$FIRMWARE_DIR" "$W/out/firmware.sqfs" -comp zstd \
+    rm -rf "$W/firmware-image"
+    mkdir -p "$W/firmware-image/lib"
+    cp -a "$FIRMWARE_DIR" "$W/firmware-image/lib/firmware"
+    mksquashfs "$W/firmware-image" "$W/out/firmware.sqfs" -comp zstd \
         -all-root -no-xattrs -processors 1 -noappend >/dev/null
     echo "firmware.sqfs: $(stat -c %s "$W/out/firmware.sqfs") bytes"
 fi

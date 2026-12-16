@@ -153,7 +153,7 @@ pub fn classify(name: &str) -> ModuleClass {
 }
 
 /// Parse an exclusion file: one module name (or prefix ending in `*`) per
-/// line, `#` comments, optional `blacklist <name>` prefix from modprobe.d.
+/// line, `#` comments, optional `blacklist <name>` from modprobe.d syntax.
 pub fn parse_exclusions(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -162,7 +162,6 @@ pub fn parse_exclusions(text: &str) -> Vec<String> {
             continue;
         }
         let entry = line.strip_prefix("blacklist ").unwrap_or(line).trim();
-        let entry = entry.strip_suffix('*').unwrap_or(entry);
         if !entry.is_empty() {
             out.push(entry.to_string());
         }
@@ -170,37 +169,94 @@ pub fn parse_exclusions(text: &str) -> Vec<String> {
     out
 }
 
-/// Is `name` excluded by any entry (exact or prefix)?
+/// Is `name` excluded by any entry? A plain entry matches exactly; an entry
+/// ending in `*` matches every module with that prefix.
 pub fn is_excluded(name: &str, exclusions: &[String]) -> bool {
-    exclusions
-        .iter()
-        .any(|e| name == e || name.starts_with(e.as_str()))
+    exclusions.iter().any(|e| match e.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == e,
+    })
 }
 
-pub fn load_exclusions(paths: &[&str]) -> Vec<String> {
+/// Read the exclusion files from `roots` (the composed root first, then each
+/// mounted extension layer), so the rules apply even when this runs before
+/// the overlay is composed.
+pub fn load_exclusions(roots: &[PathBuf]) -> Vec<String> {
     let mut out = Vec::new();
-    for path in paths {
-        if let Ok(text) = fs::read_to_string(path) {
-            out.extend(parse_exclusions(&text));
+    for root in roots {
+        for rel in [
+            "etc/modprobe.d/tinyalpine-blacklist.conf",
+            "etc/tinyalpine/module-exclusions.conf",
+        ] {
+            if let Ok(text) = fs::read_to_string(root.join(rel)) {
+                out.extend(parse_exclusions(&text));
+            }
         }
     }
     out
 }
 
-/// Resolve a modalias to the list of drivers `modprobe -R` suggests.
-pub fn drivers_for_modalias(modalias: &str) -> Vec<String> {
-    let output = match Command::new("modprobe").arg("-R").arg(modalias).output() {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    if !output.status.success() {
-        return Vec::new();
+/// Does `pattern` (modules.alias field 2, `*` wildcard) match `modalias`?
+pub fn alias_matches(pattern: &str, modalias: &str) -> bool {
+    let mut rest = modalias;
+    let mut first = true;
+    for part in pattern.split('*') {
+        if part.is_empty() {
+            continue;
+        }
+        if first {
+            if !rest.starts_with(part) {
+                return false;
+            }
+            rest = &rest[part.len()..];
+            first = false;
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect()
+    if pattern.ends_with('*') {
+        true
+    } else {
+        rest.is_empty()
+    }
+}
+
+/// Resolve a modalias to driver names by matching every `alias` line of
+/// modules.alias (the file is text, so no binary index or `modprobe -R` is
+/// needed).
+pub fn resolve_modalias(modalias: &str, modules_alias: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in modules_alias.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("alias") {
+            continue;
+        }
+        let Some(pattern) = fields.next() else {
+            continue;
+        };
+        let Some(module) = fields.next() else {
+            continue;
+        };
+        if alias_matches(pattern, modalias) && !out.iter().any(|m| m == module) {
+            out.push(module.to_string());
+        }
+    }
+    out
+}
+
+/// Read modules.alias from the first modules tree found under `roots`.
+pub fn read_modules_alias(roots: &[PathBuf]) -> String {
+    for root in roots {
+        let modules = root.join("lib/modules");
+        for ver in read_dir_sorted(&modules) {
+            if let Ok(text) = fs::read_to_string(ver.join("modules.alias")) {
+                return text;
+            }
+        }
+    }
+    String::new()
 }
 
 /// Decide whether a driver should be loaded for `profile`, honouring the
@@ -287,21 +343,27 @@ pub fn link_lower_modules(lower_base: &Path) -> Option<String> {
 }
 
 /// Run the selective coldplug for `profile_name`. `lower_base` holds the
-/// mounted extension layers; when they carry the module tree it is linked
-/// into /lib/modules first.
+/// mounted extension layers; their module tree and firmware are linked into
+/// the standard paths first, and mode/exclusions are read from them (the
+/// overlay is not composed yet).
 pub fn run(profile_name: &str, lower_base: &Path) -> io::Result<ColdplugReport> {
     let profile = Profile::from_name(profile_name).unwrap_or_else(Profile::server);
-    let exclusions = load_exclusions(&[
-        "/etc/modprobe.d/tinyalpine-blacklist.conf",
-        "/etc/tinyalpine/module-exclusions.conf",
-    ]);
+    // Search order: the running root (stage 2 re-run) then every layer.
+    let mut roots: Vec<PathBuf> = vec![PathBuf::from("/")];
+    roots.extend(read_dir_sorted(lower_base));
+    let exclusions = load_exclusions(&roots);
+    let modules_alias = read_modules_alias(&roots);
     let mut report = ColdplugReport::default();
     report.profile = profile_name.to_string();
     report.exclusions = exclusions.len();
+    report.aliases = modules_alias.lines().filter(|l| l.starts_with("alias ")).count();
 
     if let Some(release) = link_lower_modules(lower_base) {
         report.modules_mounted = format!("/lib/modules/{release}");
         info(&format!("coldplug: module tree at {}", report.modules_mounted));
+    }
+    if modules_alias.is_empty() {
+        warn("coldplug: no modules.alias found; nothing can be resolved");
     }
 
     for bus in ["/sys/bus/pci/devices", "/sys/bus/usb/devices"] {
@@ -310,7 +372,7 @@ pub fn run(profile_name: &str, lower_base: &Path) -> io::Result<ColdplugReport> 
                 continue;
             };
             report.devices += 1;
-            for driver in drivers_for_modalias(&modalias) {
+            for driver in resolve_modalias(&modalias, &modules_alias) {
                 if !should_load(&driver, &profile, &exclusions) {
                     report.skipped += 1;
                     continue;
@@ -327,8 +389,9 @@ pub fn run(profile_name: &str, lower_base: &Path) -> io::Result<ColdplugReport> 
         }
     }
     info(&format!(
-        "coldplug[{}]: {} devices, {} modules loaded, {} skipped, {} exclusions",
-        report.profile, report.devices, report.loaded, report.skipped, report.exclusions
+        "coldplug[{}]: {} devices, {} modules loaded, {} skipped, {} exclusions, {} aliases",
+        report.profile, report.devices, report.loaded, report.skipped, report.exclusions,
+        report.aliases
     ));
     Ok(report)
 }
@@ -340,6 +403,7 @@ pub struct ColdplugReport {
     pub loaded: usize,
     pub skipped: usize,
     pub exclusions: usize,
+    pub aliases: usize,
     pub modules_mounted: String,
 }
 
@@ -381,13 +445,15 @@ mod tests {
     fn exclusions_override_the_profile() {
         let text = "# comment\nblacklist i915\nsnd*\n\nr8169\n";
         let ex = parse_exclusions(text);
-        assert_eq!(ex, vec!["i915", "snd", "r8169"]);
+        assert_eq!(ex, vec!["i915", "snd*", "r8169"]);
         let desktop = Profile::desktop();
         assert!(should_load("i915", &desktop, &[]));
         assert!(!should_load("i915", &desktop, &ex));
         assert!(!should_load("snd_hda_intel", &desktop, &ex));
         assert!(!should_load("r8169", &Profile::server(), &ex));
         assert!(is_excluded("snd_usb_audio", &ex));
+        // A plain entry is exact: "r8169" does not block "r8169_foo".
+        assert!(is_excluded("r8169", &ex));
         assert!(!is_excluded("iwlwifi", &ex));
     }
 
@@ -396,5 +462,29 @@ mod tests {
         assert_eq!(Profile::from_name("server"), Some(Profile::server()));
         assert_eq!(Profile::from_name("desktop"), Some(Profile::desktop()));
         assert_eq!(Profile::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn alias_matching_handles_wildcards() {
+        assert!(alias_matches("pci:v00008086d0000*sv*sd*bc*sc*i*", "pci:v00008086d00001e20sv00001043sd00001111bc02sc00i00"));
+        assert!(alias_matches("usb:v1D6Bp0002*", "usb:v1D6Bp0002d0612"));
+        assert!(!alias_matches("pci:v00008086d*", "usb:v1D6Bp0002"));
+        assert!(!alias_matches("pci:v00008086d00001e20", "pci:v00008086d00001e21"));
+        assert!(alias_matches("snd*", "snd_hda_intel"));
+    }
+
+    #[test]
+    fn modalias_resolves_to_drivers_from_modules_alias() {
+        let alias = "\
+alias pci:v00008086d00001e20sv*sd*bc*sc*i* snd_hda_intel
+alias pci:v00008086d* i915
+alias usb:v1D6Bp0002* ehci_hcd
+alias pci:v000010ECd00008168* r8169
+";
+        let drivers = resolve_modalias("pci:v00008086d00001e20sv00001043sd00001111bc02sc00i00", alias);
+        assert_eq!(drivers, vec!["snd_hda_intel", "i915"]);
+        let nic = resolve_modalias("pci:v000010ECd00008168sv00001043sd00008568bc02sc00i00", alias);
+        assert_eq!(nic, vec!["r8169"]);
+        assert!(resolve_modalias("pci:v00001000d00000001", alias).is_empty());
     }
 }
