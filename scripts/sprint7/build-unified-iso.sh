@@ -113,6 +113,14 @@ else
     cp "$REPO/desktop/tinyalpine-desktop.conf" "$OVERLAY_STAGE/etc/tinyalpine/desktop.conf"
     cp "$REPO/desktop/tinyalpine-launcher.conf" "$OVERLAY_STAGE/etc/tinyalpine/launcher.conf"
     cp "$REPO/desktop/extensions.conf" "$OVERLAY_STAGE/etc/tinyalpine/extensions.conf"
+    # Module exclusion rules and the modprobe wrapper that honours them.
+    mkdir -p "$OVERLAY_STAGE/etc/modprobe.d" "$OVERLAY_STAGE/sbin"
+    cp "$REPO/iso-builder/rootfs-overlay/etc/modprobe.d/tinyalpine-blacklist.conf" \
+        "$OVERLAY_STAGE/etc/modprobe.d/tinyalpine-blacklist.conf"
+    cp "$REPO/iso-builder/rootfs-overlay/etc/tinyalpine/module-exclusions.conf" \
+        "$OVERLAY_STAGE/etc/tinyalpine/module-exclusions.conf"
+    cp "$REPO/iso-builder/rootfs-overlay/sbin/modprobe-ta" "$OVERLAY_STAGE/sbin/modprobe-ta"
+    chmod 755 "$OVERLAY_STAGE/sbin/modprobe-ta"
     cp "$REPO"/desktop/applications/*.desktop "$OVERLAY_STAGE/etc/tinyalpine/applications/"
     printf 'tinyalpine\n' > "$OVERLAY_STAGE/etc/hostname"
     cat > "$OVERLAY_STAGE/etc/os-release" <<'EOF'
@@ -179,6 +187,27 @@ mkdir -p "$OVERLAY_STAGE/usr/share/tinyalpine"
 mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
     -comp zstd -all-root -no-xattrs -processors 1 -noappend >/dev/null
 
+# all-modules.sqfs: the full module tree (modules.alias/dep for modprobe) as a
+# read-only SquashFS, so coldplug can load drivers without unpacking them into
+# RAM. firmware.sqfs: /lib/firmware from the guest root, if present.
+if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
+    rm -rf "$W/all-modules"
+    mkdir -p "$W/all-modules"
+    ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -1)
+    if [ -n "$ver_dir" ]; then
+        cp -a "$MODULES_DIR/$ver_dir" "$W/all-modules/$ver_dir"
+        mksquashfs "$W/all-modules" "$W/out/all-modules.sqfs" -comp zstd \
+            -all-root -no-xattrs -processors 1 -noappend >/dev/null
+        echo "all-modules.sqfs: $(stat -c %s "$W/out/all-modules.sqfs") bytes ($ver_dir)"
+    fi
+fi
+FIRMWARE_DIR="$W/guest-root/lib/firmware"
+if [ -d "$FIRMWARE_DIR" ] && [ -n "$(ls -A "$FIRMWARE_DIR" 2>/dev/null)" ]; then
+    mksquashfs "$FIRMWARE_DIR" "$W/out/firmware.sqfs" -comp zstd \
+        -all-root -no-xattrs -processors 1 -noappend >/dev/null
+    echo "firmware.sqfs: $(stat -c %s "$W/out/firmware.sqfs") bytes"
+fi
+
 if [ -n "$ROOT" ]; then
     :
 elif [ -n "$ROOT_DIR" ]; then
@@ -222,6 +251,10 @@ ISO_ARGS=(--kernel "$KERNEL" --init "$INIT_BIN" --busybox "$BUSYBOX"
           --out "$OUT_DIR" --scratch "$W/iso-build")
 for e in "${EXTS[@]}"; do
     [ -f "$e" ] && ISO_ARGS+=(--extension "$e")
+done
+# all-modules/firmware ride along as extensions so they land in /ext of the ISO.
+for extra in "$W/out/all-modules.sqfs" "$W/out/firmware.sqfs"; do
+    [ -f "$extra" ] && ISO_ARGS+=(--extension "$extra")
 done
 for m in "${MODULES[@]}"; do
     ISO_ARGS+=(--module "$m")

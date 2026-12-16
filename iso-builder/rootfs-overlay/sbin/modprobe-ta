@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# modprobe-ta - on-demand module loader that honours the TinyAlpine
+# exclusions before delegating to the real modprobe.
+#
+# Usage: modprobe-ta [-options] MODULE ...
+# Excluded modules (see below) are refused with exit code 1 and a message,
+# so a device hotplug or a user cannot load them by accident.
+
+EXCLUSIONS="/etc/modprobe.d/tinyalpine-blacklist.conf /etc/tinyalpine/module-exclusions.conf"
+
+# Print the matching exclusion entry for a module name, if any.
+excluded_entry() {
+    name=$1
+    for f in $EXCLUSIONS; do
+        [ -r "$f" ] || continue
+        sed 's/#.*//' "$f" | awk -v n="$name" '
+            NF {
+                e = $1
+                if (e == "blacklist") e = $2
+                sub(/\*$/, "", e)
+                if (e != "" && index(n, e) == 1) { print e; exit }
+            }'
+    done
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        -*) continue ;;
+        *)
+            hit=$(excluded_entry "$arg")
+            if [ -n "$hit" ]; then
+                echo "modprobe-ta: $arg está excluido por '$hit' (module-exclusions.conf)" >&2
+                exit 1
+            fi ;;
+    esac
+done
+exec /sbin/modprobe.real "$@"

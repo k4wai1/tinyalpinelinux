@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Selective hardware coldplug for the TinyAlpine early init.
+//!
+//! The kernel ships almost every driver as a loadable module. Instead of
+//! loading everything, this module walks `/sys/bus/{pci,usb}/devices/*/modalias`
+//! and asks `modprobe -R` which driver each device needs, then decides whether
+//! that driver belongs to the requested profile:
+//!
+//! * `server`  - storage, HID and wired Ethernet only. No Wi-Fi, no DRM, no
+//!               audio, no Bluetooth, no container networking extras.
+//! * `desktop` - server plus Wi-Fi and DRM graphics. Audio, Bluetooth and
+//!               extras stay off unless the profile is widened.
+//!
+//! User exclusions (`/etc/modprobe.d/tinyalpine-blacklist.conf` and
+//! `/etc/tinyalpine/module-exclusions.conf`) always win, both for the coldplug
+//! pass and for later on-demand loads (`modprobe` is wrapped to consult the
+//! same list first).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn info(msg: &str) {
+    println!("coldplug: {msg}");
+}
+
+fn warn(msg: &str) {
+    eprintln!("coldplug: {msg}");
+}
+
+/// Driver families grouped by the profile feature that enables them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleClass {
+    Storage,
+    Hid,
+    Ethernet,
+    Wifi,
+    Graphics,
+    Audio,
+    Bluetooth,
+    Container,
+    Other,
+}
+
+/// Feature flags of a boot profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    pub wifi: bool,
+    pub graphics: bool,
+    pub audio: bool,
+    pub bluetooth: bool,
+    pub container: bool,
+}
+
+impl Profile {
+    pub fn server() -> Self {
+        Profile { wifi: false, graphics: false, audio: false, bluetooth: false, container: false }
+    }
+
+    pub fn desktop() -> Self {
+        Profile { wifi: true, graphics: true, audio: false, bluetooth: false, container: false }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "server" => Some(Self::server()),
+            "desktop" => Some(Self::desktop()),
+            _ => None,
+        }
+    }
+
+    pub fn allows(&self, class: ModuleClass) -> bool {
+        match class {
+            ModuleClass::Storage | ModuleClass::Hid | ModuleClass::Ethernet => true,
+            ModuleClass::Wifi => self.wifi,
+            ModuleClass::Graphics => self.graphics,
+            ModuleClass::Audio => self.audio,
+            ModuleClass::Bluetooth => self.bluetooth,
+            ModuleClass::Container => self.container,
+            ModuleClass::Other => false,
+        }
+    }
+}
+
+const WIFI: &[&str] = &[
+    "cfg80211", "mac80211", "iwlwifi", "iwlmvm", "iwldvm", "mt76", "mt7921", "mt7922", "mt7601u",
+    "rtw88", "rtw89", "rtl8", "rtl81", "rtl87", "rtl88", "ath", "ath9k", "ath10k", "ath11k",
+    "brcmfmac", "brcmsmac", "mwifiex", "rt2800", "rt2x00", "rt73", "rndis_wlan", "wilc1000",
+    "libertas", "cw1200", "wl12xx", "wlcore", "zd1211rw", "r8188eu", "8192cu", "8723",
+];
+const GRAPHICS: &[&str] = &[
+    "i915", "xe", "amdgpu", "radeon", "nouveau", "nvidia", "virtio_gpu", "bochs", "cirrus",
+    "qxl", "vmwgfx", "mgag200", "ast", "simpledrm", "drm", "ttm", "gpu",
+];
+const AUDIO: &[&str] = &[
+    "snd", "soundcore", "snd_hda", "snd_usb", "snd_pcm", "snd_timer", "snd_ac97", "snd_seq",
+];
+const BLUETOOTH: &[&str] = &["bluetooth", "btusb", "hci", "btintel", "btrtl", "btqca", "btbcm"];
+const CONTAINER: &[&str] = &[
+    "bridge", "veth", "tun", "tap", "nf_nat", "iptables", "nft", "nf_tables", "overlay", "vxlan",
+    "br_netfilter", "macvlan", "ip_tables", "xt_",
+];
+const ETHERNET: &[&str] = &[
+    "r8169", "e1000", "e1000e", "igb", "ixgbe", "tg3", "b44", "8139", "via_rhine", "ne2k",
+    "virtio_net", "forcedeth", "sky2", "atlantic", "alx", "bnx2", "smsc", "usbnet", "ax88179",
+    "asix", "cdc_ether", "r8152", "smsc95", "smsc75",
+];
+const STORAGE: &[&str] = &[
+    "ahci", "libahci", "libata", "ata_piix", "sd_mod", "sr_mod", "cdrom", "usb_storage", "uas",
+    "nvme", "virtio_blk", "xhci", "ehci", "ohci", "uhci", "usbcore", "scsi",
+];
+const HID: &[&str] = &[
+    "hid", "usbhid", "hid_generic", "hid_multitouch", "evdev", "input",
+];
+
+fn starts_any(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| name.starts_with(p))
+}
+
+/// Classify a driver/module name into the profile feature it belongs to.
+/// Order matters: the more specific families are checked first.
+pub fn classify(name: &str) -> ModuleClass {
+    let n = name.trim();
+    if n.is_empty() {
+        return ModuleClass::Other;
+    }
+    if starts_any(n, BLUETOOTH) {
+        return ModuleClass::Bluetooth;
+    }
+    if starts_any(n, AUDIO) {
+        return ModuleClass::Audio;
+    }
+    if starts_any(n, WIFI) {
+        return ModuleClass::Wifi;
+    }
+    if starts_any(n, GRAPHICS) {
+        return ModuleClass::Graphics;
+    }
+    if starts_any(n, ETHERNET) {
+        return ModuleClass::Ethernet;
+    }
+    if starts_any(n, HID) {
+        return ModuleClass::Hid;
+    }
+    if starts_any(n, STORAGE) {
+        return ModuleClass::Storage;
+    }
+    if starts_any(n, CONTAINER) {
+        return ModuleClass::Container;
+    }
+    ModuleClass::Other
+}
+
+/// Parse an exclusion file: one module name (or prefix ending in `*`) per
+/// line, `#` comments, optional `blacklist <name>` prefix from modprobe.d.
+pub fn parse_exclusions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let entry = line.strip_prefix("blacklist ").unwrap_or(line).trim();
+        let entry = entry.strip_suffix('*').unwrap_or(entry);
+        if !entry.is_empty() {
+            out.push(entry.to_string());
+        }
+    }
+    out
+}
+
+/// Is `name` excluded by any entry (exact or prefix)?
+pub fn is_excluded(name: &str, exclusions: &[String]) -> bool {
+    exclusions
+        .iter()
+        .any(|e| name == e || name.starts_with(e.as_str()))
+}
+
+pub fn load_exclusions(paths: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in paths {
+        if let Ok(text) = fs::read_to_string(path) {
+            out.extend(parse_exclusions(&text));
+        }
+    }
+    out
+}
+
+/// Resolve a modalias to the list of drivers `modprobe -R` suggests.
+pub fn drivers_for_modalias(modalias: &str) -> Vec<String> {
+    let output = match Command::new("modprobe").arg("-R").arg(modalias).output() {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Decide whether a driver should be loaded for `profile`, honouring the
+/// user exclusions.
+pub fn should_load(name: &str, profile: &Profile, exclusions: &[String]) -> bool {
+    if is_excluded(name, exclusions) {
+        return false;
+    }
+    profile.allows(classify(name))
+}
+
+fn read_dir_sorted(path: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    entries.sort();
+    entries
+}
+
+fn modalias_of(device: &Path) -> Option<String> {
+    let text = fs::read_to_string(device.join("modalias")).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Link every entry of `src` into `dst` (creating `dst`), without overwriting.
+fn link_tree(src: &Path, dst: &Path) -> io::Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut linked = 0;
+    for entry in read_dir_sorted(src) {
+        let name = match entry.file_name() {
+            Some(n) => n,
+            None => continue,
+        };
+        let target = dst.join(&name);
+        if target.exists() {
+            continue;
+        }
+        match std::os::unix::fs::symlink(&entry, &target) {
+            Ok(()) => linked += 1,
+            Err(e) => warn(&format!("coldplug: cannot link {}: {e}", entry.display())),
+        }
+    }
+    Ok(linked)
+}
+
+/// Expose the module tree and firmware shipped inside the mounted extension
+/// layers (`lower_base/*/lib/modules/*`, `lower_base/*/lib/firmware`) at the
+/// standard paths modprobe and the kernel use. Returns the module release.
+pub fn link_lower_modules(lower_base: &Path) -> Option<String> {
+    let mut release = None;
+    for lower in read_dir_sorted(lower_base) {
+        let modules = lower.join("lib/modules");
+        for ver in read_dir_sorted(&modules) {
+            if !ver.is_dir() {
+                continue;
+            }
+            let name = ver.file_name()?.to_string_lossy().into_owned();
+            let dst = PathBuf::from("/lib/modules").join(&name);
+            if let Ok(n) = link_tree(&ver, &dst) {
+                if n > 0 {
+                    info(&format!("coldplug: linked {n} module entries into {}", dst.display()));
+                }
+            }
+            release = Some(name);
+        }
+        let firmware = lower.join("lib/firmware");
+        if firmware.is_dir() {
+            let dst = Path::new("/lib/firmware");
+            if dst.is_dir() && !dst.is_symlink() {
+                let _ = fs::rename(dst, "/lib/firmware.orig");
+            }
+            if !dst.exists() {
+                let _ = std::os::unix::fs::symlink(&firmware, dst);
+                info(&format!("coldplug: firmware from {}", firmware.display()));
+            }
+        }
+    }
+    release
+}
+
+/// Run the selective coldplug for `profile_name`. `lower_base` holds the
+/// mounted extension layers; when they carry the module tree it is linked
+/// into /lib/modules first.
+pub fn run(profile_name: &str, lower_base: &Path) -> io::Result<ColdplugReport> {
+    let profile = Profile::from_name(profile_name).unwrap_or_else(Profile::server);
+    let exclusions = load_exclusions(&[
+        "/etc/modprobe.d/tinyalpine-blacklist.conf",
+        "/etc/tinyalpine/module-exclusions.conf",
+    ]);
+    let mut report = ColdplugReport::default();
+    report.profile = profile_name.to_string();
+    report.exclusions = exclusions.len();
+
+    if let Some(release) = link_lower_modules(lower_base) {
+        report.modules_mounted = format!("/lib/modules/{release}");
+        info(&format!("coldplug: module tree at {}", report.modules_mounted));
+    }
+
+    for bus in ["/sys/bus/pci/devices", "/sys/bus/usb/devices"] {
+        for device in read_dir_sorted(Path::new(bus)) {
+            let Some(modalias) = modalias_of(&device) else {
+                continue;
+            };
+            report.devices += 1;
+            for driver in drivers_for_modalias(&modalias) {
+                if !should_load(&driver, &profile, &exclusions) {
+                    report.skipped += 1;
+                    continue;
+                }
+                match Command::new("modprobe").arg(&driver).status() {
+                    Ok(status) if status.success() => {
+                        report.loaded += 1;
+                        info(&format!("coldplug: loaded {driver} for {modalias}"));
+                    }
+                    Ok(status) => warn(&format!("coldplug: modprobe {driver} failed: {status}")),
+                    Err(e) => warn(&format!("coldplug: cannot run modprobe: {e}")),
+                }
+            }
+        }
+    }
+    info(&format!(
+        "coldplug[{}]: {} devices, {} modules loaded, {} skipped, {} exclusions",
+        report.profile, report.devices, report.loaded, report.skipped, report.exclusions
+    ));
+    Ok(report)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ColdplugReport {
+    pub profile: String,
+    pub devices: usize,
+    pub loaded: usize,
+    pub skipped: usize,
+    pub exclusions: usize,
+    pub modules_mounted: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wi_fi_and_graphics_follow_the_profile() {
+        let server = Profile::server();
+        let desktop = Profile::desktop();
+        assert!(!server.allows(classify("iwlwifi")));
+        assert!(desktop.allows(classify("iwlwifi")));
+        assert!(!server.allows(classify("i915")));
+        assert!(desktop.allows(classify("i915")));
+        // Audio and Bluetooth stay off even on desktop.
+        assert!(!desktop.allows(classify("snd_hda_intel")));
+        assert!(!desktop.allows(classify("btusb")));
+        // Ethernet/HID/storage are always allowed.
+        assert!(server.allows(classify("r8169")));
+        assert!(server.allows(classify("usbhid")));
+        assert!(server.allows(classify("ahci")));
+    }
+
+    #[test]
+    fn classifications_are_specific_not_greedy() {
+        assert_eq!(classify("cfg80211"), ModuleClass::Wifi);
+        assert_eq!(classify("mac80211"), ModuleClass::Wifi);
+        assert_eq!(classify("snd_hda_codec_realtek"), ModuleClass::Audio);
+        assert_eq!(classify("btusb"), ModuleClass::Bluetooth);
+        assert_eq!(classify("r8169"), ModuleClass::Ethernet);
+        assert_eq!(classify("virtio_net"), ModuleClass::Ethernet);
+        assert_eq!(classify("veth"), ModuleClass::Container);
+        assert_eq!(classify("overlay"), ModuleClass::Container);
+        assert_eq!(classify(""), ModuleClass::Other);
+    }
+
+    #[test]
+    fn exclusions_override_the_profile() {
+        let text = "# comment\nblacklist i915\nsnd*\n\nr8169\n";
+        let ex = parse_exclusions(text);
+        assert_eq!(ex, vec!["i915", "snd", "r8169"]);
+        let desktop = Profile::desktop();
+        assert!(should_load("i915", &desktop, &[]));
+        assert!(!should_load("i915", &desktop, &ex));
+        assert!(!should_load("snd_hda_intel", &desktop, &ex));
+        assert!(!should_load("r8169", &Profile::server(), &ex));
+        assert!(is_excluded("snd_usb_audio", &ex));
+        assert!(!is_excluded("iwlwifi", &ex));
+    }
+
+    #[test]
+    fn profile_names_are_parsed() {
+        assert_eq!(Profile::from_name("server"), Some(Profile::server()));
+        assert_eq!(Profile::from_name("desktop"), Some(Profile::desktop()));
+        assert_eq!(Profile::from_name("bogus"), None);
+    }
+}

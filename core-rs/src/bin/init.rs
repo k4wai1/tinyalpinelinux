@@ -11,6 +11,9 @@ use std::ptr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "../coldplug.rs"]
+mod coldplug;
+
 const NEWROOT: &str = "/newroot";
 const RUNTIME: &str = "/run/tinyalpine";
 const BOOTED_MARKER: &str = "/run/tinyalpine/booted";
@@ -25,6 +28,9 @@ const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
 
 const ZRAM_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const ZRAM_MIN_BYTES: u64 = 16 * 1024 * 1024;
+// swapon flags: SWAP_FLAG_PREFER (0x8000) | priority 100, so zram wins over
+// any disk swap when several swap areas are active.
+const SWAP_PRIORITY: libc::c_int = 0x8000 | 100;
 
 static KMSG: Mutex<Option<fs::File>> = Mutex::new(None);
 
@@ -251,8 +257,9 @@ fn page_size() -> u64 {
 
 fn choose_zram_size(total_kb: u64, page: u64) -> u64 {
     let page = if page == 0 { 4096 } else { page };
-    let quarter = total_kb.saturating_mul(1024) / 4;
-    let size = quarter.min(ZRAM_MAX_BYTES).max(ZRAM_MIN_BYTES);
+    // Half of the detected RAM, clamped to the ZRAM bounds.
+    let half = total_kb.saturating_mul(1024) / 2;
+    let size = half.min(ZRAM_MAX_BYTES).max(ZRAM_MIN_BYTES);
     let aligned = (size / page) * page;
     if aligned < page {
         page
@@ -275,6 +282,15 @@ fn wait_for_path(path: &str, attempts: u32, millis: u64) -> io::Result<()> {
 }
 
 fn create_zram_device() -> io::Result<String> {
+    // Prefer zram0 (the default device) so the swap device matches the usual
+    // tooling output (zramctl, /proc/swaps) and no hot_add is needed.
+    if Path::new("/dev/zram0").exists()
+        && fs::read_to_string("/sys/block/zram0/disksize")
+            .map(|s| s.trim() == "0")
+            .unwrap_or(true)
+    {
+        return Ok("/dev/zram0".to_string());
+    }
     let control = Path::new("/sys/class/zram-control/hot_add");
     if control.exists() {
         let id = fs::read_to_string(control)?.trim().to_string();
@@ -344,7 +360,8 @@ fn write_swap_header(device: &Path, size: u64) -> io::Result<()> {
 
 fn enable_swap(device: &str) -> io::Result<()> {
     let c = cstr(device)?;
-    if unsafe { libc::swapon(c.as_ptr(), 0) } == 0 {
+    // Highest swap priority so zram is preferred over any disk swap.
+    if unsafe { libc::swapon(c.as_ptr(), SWAP_PRIORITY) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -396,6 +413,20 @@ struct Cmdline {
     persist_fstype: Option<String>,
     init: Option<String>,
     stage: Option<u32>,
+    mode: Option<String>,
+}
+
+/// Boot profile: `tinyalpine.mode=` on the command line wins, then
+/// /etc/tinyalpine/mode, default `server`.
+fn boot_mode(cmd: &Cmdline) -> String {
+    if let Some(mode) = &cmd.mode {
+        return mode.clone();
+    }
+    fs::read_to_string("/etc/tinyalpine/mode")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "server".to_string())
 }
 
 fn parse_cmdline(text: &str) -> Cmdline {
@@ -404,6 +435,10 @@ fn parse_cmdline(text: &str) -> Cmdline {
         if let Some(v) = token.strip_prefix("tinyalpine.ext=") {
             if !v.is_empty() {
                 cmd.ext.push(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("tinyalpine.mode=") {
+            if !v.is_empty() {
+                cmd.mode = Some(v.to_string());
             }
         } else if let Some(v) = token.strip_prefix("tinyalpine.persist.fstype=") {
             if !v.is_empty() {
@@ -952,6 +987,20 @@ fn run() -> Result<(), InitError> {
             io::Error::new(io::ErrorKind::NotFound, "no layers and no init"),
         ));
     }
+    // Selective coldplug: link the module tree from the mounted layers and
+    // load only the drivers that match the boot profile.
+    let mode = boot_mode(&cmd);
+    let lower_base = Path::new(RUNTIME).join("lower");
+    match coldplug::run(&mode, &lower_base) {
+        Ok(report) => info(&format!(
+            "coldplug profile={} loaded={} skipped={} mounted={}",
+            report.profile,
+            report.loaded,
+            report.skipped,
+            if report.modules_mounted.is_empty() { "none" } else { &report.modules_mounted }
+        )),
+        Err(e) => warn(&format!("coldplug failed: {e}")),
+    }
     compose_overlay(&cmd, &lowers).ctx("compose overlay")?;
     switch_root(&real_init).ctx("switch root")?;
     Ok(())
@@ -976,9 +1025,15 @@ mod tests {
     }
 
     #[test]
-    fn zram_size_is_quarter_capped_and_aligned() {
+    fn zram_size_is_half_capped_and_aligned() {
+        // 2 GiB RAM -> 1 GiB, capped at ZRAM_MAX_BYTES (512 MiB).
         assert_eq!(choose_zram_size(2_097_152, 4096), 512 * 1024 * 1024);
-        assert_eq!(choose_zram_size(65_536, 4096), 16 * 1024 * 1024);
+        // 512 MiB RAM -> 256 MiB (half, under the cap).
+        assert_eq!(choose_zram_size(524_288, 4096), 256 * 1024 * 1024);
+        // 64 MiB RAM -> 32 MiB (half, above the minimum).
+        assert_eq!(choose_zram_size(65_536, 4096), 32 * 1024 * 1024);
+        // Very small RAM clamps to the minimum.
+        assert_eq!(choose_zram_size(16_384, 4096), 16 * 1024 * 1024);
         assert_eq!(choose_zram_size(1_000_000, 4096) % 4096, 0);
     }
 

@@ -455,10 +455,45 @@ sound_setup() {
     echo "SOUND_SETUP_DONE"
 }
 
+# Link the module tree and firmware shipped inside the extension layers
+# (mounted under /run/tinyalpine/lower, which survives switch_root) at the
+# standard paths, so modprobe and the kernel can load drivers on demand.
+mount_extra_images() {
+    linked=0
+    for lower in /run/tinyalpine/lower/*/; do
+        [ -d "$lower/lib/modules" ] || true
+        for ver in "$lower"lib/modules/*; do
+            [ -d "$ver" ] || continue
+            name=$(basename "$ver")
+            mkdir -p "/lib/modules/$name"
+            for entry in "$ver"/*; do
+                [ -e "$entry" ] || continue
+                b=$(basename "$entry")
+                [ -e "/lib/modules/$name/$b" ] || \
+                    ln -s "$entry" "/lib/modules/$name/$b" 2>/dev/null || true
+            done
+            linked=$((linked + 1))
+        done
+        if [ -d "$lower/lib/firmware" ]; then
+            if [ -d /lib/firmware ] && [ ! -L /lib/firmware ]; then
+                mv /lib/firmware /lib/firmware.orig 2>/dev/null || true
+            fi
+            ln -sfn "$lower/lib/firmware" /lib/firmware 2>/dev/null || true
+        fi
+    done
+    ver=$(ls /lib/modules 2>/dev/null | head -1)
+    if [ -n "$ver" ]; then
+        echo "MODULES_TREE_LINKED: /lib/modules/$ver"
+    else
+        echo "MODULES_TREE_NONE"
+    fi
+}
+
 # Sprint 7 optional hooks (Docker, OpenCode external API, USB persistence).
 # The hook file is staged into the guest root by scripts/sprint7/build-unified-iso.sh.
 if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     . /usr/lib/tinyalpine/sprint7-hooks.sh
+    mount_extra_images
     wifi_setup
     sound_setup
     if grep -q 'tinyalpine.docker=1' /proc/cmdline; then
