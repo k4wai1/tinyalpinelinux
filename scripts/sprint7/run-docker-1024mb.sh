@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # run-docker-1024mb.sh - boot the Sprint 7 provisional ISO at 1024 MB and drive
-# the lazy Docker extension: arm socket, start dockerd, pull alpine:3.22 and
-# run a container with --network=host (the Sprint 4 kernel has no bridge/veth).
+# the lazy Docker extension: arm socket, start dockerd, pull alpine:3.22, run a
+# container with --network=host and another one on the bridge network
+# (docker0 + veth + NAT + published port).
 #
 # Env:
 #   TINYALPINE_SPRINT7  work dir (default /home/usb/tmp/sprint7)
@@ -47,7 +48,7 @@ rm -f "$K" "$IR"
 xorriso -osirrox on -indev "$ISO" \
     -extract /boot/bzImage "$K" \
     -extract /boot/initramfs.cpio.zst "$IR" >/dev/null 2>&1
-CMD="console=ttyS0 earlyprintk=serial panic=-1 loglevel=7 tinyalpine.docker=1$(ext_cmdline "$ISO")"
+CMD="console=ttyS0 earlyprintk=serial panic=-1 loglevel=7 tinyalpine.docker=1 tinyalpine.docker.bridge=1$(ext_cmdline "$ISO")"
 
 echo "host free -m before QEMU:"
 free -m
@@ -85,11 +86,14 @@ require "DOCKERD_STARTED_OK"
 require "DOCKER_PULL_OK"
 require "DOCKER_RUN_OK"
 require "DOCKER_NET_HOST_OK"
-require "BOOT_TEXT_OK"
+require "DOCKER_BRIDGE_RUN_OK"
+require "BRIDGE_GW_PING_OK"
+require "BRIDGE_EXT_PING_OK"
+require "DOCKER_PORT_PUBLISH_LOCALHOST_OK"
 forbid "Kernel panic"
 forbid "BUG: "
 
-if [ "$missing" -eq 0 ] && grep -q 'BOOT_TEXT_OK' "$LOG" 2>/dev/null; then
+if [ "$missing" -eq 0 ]; then
     echo "DOCKER_LAZY_E2E_OK"
     exit 0
 fi

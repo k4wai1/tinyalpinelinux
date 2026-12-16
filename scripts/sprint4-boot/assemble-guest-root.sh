@@ -37,7 +37,7 @@ echo "[guest] installing packages"
 # /dev/input devices; without a running udevd libinput sees none.
 apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
     $REPOS add --no-cache \
-    alpine-baselayout busybox-static musl alpine-keys \
+    alpine-baselayout busybox-static musl alpine-keys kmod \
     foot htop btop runit seatd xkeyboard-config fontconfig ttf-dejavu util-linux \
     iw wpa_supplicant wireless-regdb iproute2 \
     squashfs-tools ca-certificates curl \
@@ -135,6 +135,34 @@ install -m755 "$MANGO_SRC" "$GR/usr/bin/mango"
 echo "[guest] overlay"
 cp -a "$W/rootfs-overlay/." "$GR/"
 chmod 755 "$GR/etc/tinyalpine/rc.init" "$GR/usr/bin/tinyalpine-session"
+
+# Kernel modules for hardware hotplug at runtime (Wi-Fi drivers, firmware
+# helpers...). init-media.sh already loads what the initramfs carries; here the
+# full module tree lands in /lib/modules/$(uname -r) so busybox modprobe can
+# resolve modules.alias/modules.dep after switch_root. .ko.zst is decompressed
+# because modprobe/insmod cannot read zstd-compressed modules.
+MODULES_SRC=${TINYALPINE_MODULES_DIR:-}
+if [ -n "$MODULES_SRC" ] && [ -d "$MODULES_SRC" ]; then
+    ver_dir=$(find "$MODULES_SRC" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -1)
+    if [ -n "$ver_dir" ]; then
+        dest_root="$GR/lib/modules/$ver_dir"
+        mkdir -p "$dest_root"
+        ( cd "$MODULES_SRC/$ver_dir" && find . -type f ) | while read -r rel; do
+            src="$MODULES_SRC/$ver_dir/$rel"
+            case "$rel" in
+                *.ko.zst)
+                    dst="$dest_root/${rel%.zst}"
+                    mkdir -p "$(dirname "$dst")"
+                    zstd -dc "$src" > "$dst" 2>/dev/null || true ;;
+                *.ko|modules.dep|modules.alias|modules.builtin|modules.order|modules.devname|modules.softdep)
+                    dst="$dest_root/$rel"
+                    mkdir -p "$(dirname "$dst")"
+                    cp "$src" "$dst" ;;
+            esac
+        done
+        echo "[guest] kernel modules: $(find "$dest_root" -name '*.ko' | wc -l) modules in /lib/modules/$ver_dir"
+    fi
+fi
 
 echo "[guest] busybox applets"
 if [ -f "$GR/bin/busybox.static" ]; then

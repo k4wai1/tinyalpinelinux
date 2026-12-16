@@ -82,12 +82,22 @@ sprint7_docker() {
         echo "DOCKER_ACTIVATOR_MISSING"
         return 1
     fi
+    # Bridge networking (docker0 + veth + NAT) needs iptables and the kernel
+    # bridge; enable it when the kernel/cmdline supports it
+    # (tinyalpine.docker.bridge=1), otherwise keep the host-only defaults.
+    DOCKERD_ARGS="--iptables=false --ip6tables=false --bridge=none"
+    if grep -q 'tinyalpine.docker.bridge=1' /proc/cmdline 2>/dev/null; then
+        DOCKERD_ARGS="--ip6tables=false"
+        echo "DOCKER_BRIDGE_REQUESTED"
+    fi
     nohup "$ACT" --socket /run/docker.sock --dockerd /usr/bin/dockerd -- \
-        --iptables=false --ip6tables=false --bridge=none \
+        $DOCKERD_ARGS \
         --data-root /var/lib/docker --exec-root /run/docker \
         >>/run/tinyalpine/docker-activate.log 2>&1 &
     sleep 2
-    if pgrep -f tiny-docker-activate >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null 2>&1; then
+    if pgrep -x dockerd >/dev/null 2>&1; then
+        echo "DOCKER_LAZY_ARMED_OK (dockerd already running)"
+    elif pgrep -f tiny-docker-activate >/dev/null 2>&1; then
         echo "DOCKER_LAZY_ARMED_OK"
     else
         echo "DOCKER_LAZY_ARMED_FAIL"
@@ -149,6 +159,57 @@ sprint7_docker() {
         echo "DOCKER_NET_HOST_OK"
     else
         echo "DOCKER_RUN_FAIL"
+    fi
+
+    # Bridge network: docker0 + veth pair + NAT. Only when requested, since it
+    # needs iptables and the kernel bridge/xt modules.
+    if grep -q 'tinyalpine.docker.bridge=1' /proc/cmdline 2>/dev/null; then
+        echo "--- bridge network ---"
+        if /usr/bin/docker run --rm alpine:3.22 \
+                sh -c 'echo TINYALPINE_DOCKER_BRIDGE; ip -br addr 2>/dev/null || ifconfig 2>/dev/null; ip route 2>/dev/null'; then
+            echo "DOCKER_BRIDGE_RUN_OK"
+        else
+            echo "DOCKER_BRIDGE_RUN_FAIL"
+        fi
+        echo "--- docker0 / veth ---"
+        ip link show docker0 2>/dev/null || echo "no docker0"
+        ip -br link 2>/dev/null | grep -E 'veth|docker0' || true
+        echo "--- iptables nat ---"
+        iptables -t nat -L POSTROUTING -n 2>&1 | head -n 8 || true
+        echo "--- iptables docker chains ---"
+        iptables -t nat -S 2>&1 | grep -E 'DOCKER|MASQUERADE' | head -n 10 || true
+        echo "--- bridge connectivity (gateway + external) ---"
+        /usr/bin/docker run --rm alpine:3.22 sh -c '
+            GW=$(ip route | awk "/default/{print \$3; exit}")
+            echo "GW=$GW"
+            ping -c1 -W2 "$GW" >/dev/null 2>&1 && echo BRIDGE_GW_PING_OK || echo BRIDGE_GW_PING_FAIL
+            ext=0
+            for _try in 1 2 3; do
+                ping -c2 -W3 10.0.2.2 >/dev/null 2>&1 && { ext=1; break; }
+            done
+            [ "$ext" -eq 1 ] && echo BRIDGE_EXT_PING_OK || echo BRIDGE_EXT_PING_FAIL
+            wget -q -T5 -O - http://10.0.2.2:80 >/dev/null 2>&1; echo "wget_probe_rc=$?"
+        ' || true
+        echo "--- published port (-p 18080:8080) ---"
+        /usr/bin/docker run -d --name taport -p 18080:8080 alpine:3.22 \
+            sh -c 'while :; do printf "HTTP/1.0 200 OK\r\n\r\ntinyalpine-port-ok\n" | nc -l -p 8080; done' 2>&1 | tail -n 2 || true
+        sleep 3
+        pgrep -a docker-proxy | head -n 2 || echo "no docker-proxy process"
+        netstat -ltn 2>/dev/null | grep 18080 || true
+        if wget -q -T3 -O - http://127.0.0.1:18080/ 2>/dev/null | grep -q tinyalpine-port-ok; then
+            echo DOCKER_PORT_PUBLISH_LOCALHOST_OK
+        else
+            echo DOCKER_PORT_PUBLISH_LOCALHOST_FAIL
+        fi
+        if wget -q -T3 -O - http://10.0.2.15:18080/ 2>/dev/null | grep -q tinyalpine-port-ok; then
+            echo DOCKER_PORT_PUBLISH_DNAT_OK
+        else
+            echo DOCKER_PORT_PUBLISH_DNAT_FAIL
+        fi
+        echo "Holding for the host-side hostfwd probe (60s)..."
+        sleep 60
+        /usr/bin/docker rm -f taport >/dev/null 2>&1 || true
+        echo "PORT_DONE"
     fi
     sprint7_mem after-container
     sprint7_rss

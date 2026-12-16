@@ -194,6 +194,7 @@ else
     fi
     TINYALPINE_SPRINT4="$W" TINYALPINE_GUEST_ROOT="$W/guest-root" \
         TINYALPINE_CORE_DIR="$CORE_DIR" TINYALPINE_DESKTOP_DIR="$DESKTOP_DIR" \
+        TINYALPINE_MODULES_DIR="$MODULES_DIR" \
         bash "$REPO/scripts/sprint4-boot/assemble-guest-root.sh"
     ROOT="$W/out/root.sqfs"
     mkdir -p "$W/out"

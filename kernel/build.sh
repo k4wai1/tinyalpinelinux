@@ -217,7 +217,9 @@ check_mode() {
     'CONFIG_USB=y' \
     'CONFIG_USB_XHCI_HCD=y' \
     'CONFIG_USB_EHCI_HCD=y' \
-    'CONFIG_USB_STORAGE=y'; do
+    'CONFIG_USB_STORAGE=y' \
+    'CONFIG_CFG80211=y' \
+    'CONFIG_MAC80211=y'; do
     if grep -qxF "$key" "$FRAGMENT"; then
       printf '  OK   %s\n' "$key"
     else
@@ -384,7 +386,9 @@ assert_config() {
     'CONFIG_USB_EHCI_PCI=y' \
     'CONFIG_USB_XHCI_HCD=y' \
     'CONFIG_USB_XHCI_PCI=y' \
-    'CONFIG_USB_STORAGE=y'; do
+    'CONFIG_USB_STORAGE=y' \
+    'CONFIG_CFG80211=y' \
+    'CONFIG_MAC80211=y'; do
     key="${entry%%=*}"
     want="${entry#*=}"
     got="$(cfg_value "$key")"

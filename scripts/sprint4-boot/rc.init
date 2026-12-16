@@ -128,6 +128,9 @@ add_service() {
 # setup_services: define the native services supervised by runit.
 # dockerd is kept down (runsv 'down' file) and started on demand with
 # `sv up dockerd` (tiny-sys docker start).
+# Docker networking: bridge + iptables is the default (the CI kernel ships
+# bridge/veth/nftables). Set DOCKERD_ARGS in the environment or pass
+# `tinyalpine.docker.hostonly=1` to fall back to --bridge=none --iptables=false.
 setup_services() {
     udevd=
     for candidate in /sbin/udevd /usr/sbin/udevd /bin/udevd /usr/bin/udevd; do
@@ -141,9 +144,15 @@ exec $udevd"
         add_service seatd "#!/bin/sh
 exec seatd -g root"
     fi
-    if command -v dockerd >/dev/null 2>&1; then
+    if command -v dockerd >/dev/null 2>&1 && \
+       [ ! -x /usr/lib/tinyalpine/extensions/docker/activate.sh ]; then
+        if grep -q 'tinyalpine.docker.hostonly=1' /proc/cmdline 2>/dev/null; then
+            docker_args=${DOCKERD_ARGS:---bridge=none --iptables=false --ip6tables=false}
+        else
+            docker_args=${DOCKERD_ARGS:---ip6tables=false}
+        fi
         add_service dockerd "#!/bin/sh
-exec dockerd ${DOCKERD_ARGS:---iptables=false}"
+exec dockerd $docker_args"
         if [ -d /run/service/dockerd ] && [ ! -e /run/service/dockerd/check ]; then
             # Readiness = docker socket exists. Calling `sv check` here would
             # recurse: runsv runs this script to answer that very query.
@@ -163,6 +172,15 @@ hostname tinyalpine 2>/dev/null || true
 # runit supervises the native services (udevd, seatd, dockerd on demand).
 setup_services
 start_runsvdir
+
+# Arm the lazy Docker socket at boot when the Docker extension is present:
+# /run/docker.sock exists and dockerd starts on the first client connection
+# (or via `sv up dockerd`). Nothing heavy runs until Docker is used.
+if [ -x /usr/lib/tinyalpine/extensions/docker/activate.sh ]; then
+    if /usr/lib/tinyalpine/extensions/docker/activate.sh; then
+        echo "DOCKER_SOCKET_ARMED_AT_BOOT"
+    fi
+fi
 
 # 'render' is referenced by DRM device nodes; if the group is missing, udev
 # logs "group 'render' unknown" on the console. Add it defensively.
@@ -315,10 +333,90 @@ echo "--- tiny-net status ---"
 tiny-net status 2>&1 | head -20 || echo "tiny-net exit=$?"
 fi
 
+# Wi-Fi autodetection: modprobe the driver for the detected card (modalias ->
+# modules.alias), unblock rfkill, report missing firmware and start
+# wpa_supplicant when a configuration exists. Prints WIFI_* markers.
+wifi_setup() {
+    [ -d /sys/class/net ] || return 0
+    command -v modprobe >/dev/null 2>&1 || { echo "WIFI_MODPROBE_MISSING"; return 0; }
+
+    wifi_iface() {
+        for n in /sys/class/net/*; do
+            if [ -e "$n/wireless" ] || [ -e "$n/phy80211" ]; then
+                basename "$n"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    # 1) Wireless device modaliases (PCI network class / USB wireless classes).
+    modaliases=
+    for dev in /sys/bus/pci/devices/* /sys/bus/usb/devices/*; do
+        [ -r "$dev/modalias" ] || continue
+        m=$(cat "$dev/modalias" 2>/dev/null) || continue
+        case "$m" in
+            pci:*bc02*|usb:*icE0*|usb:*ic02*) modaliases="$modaliases $m" ;;
+        esac
+    done
+    echo "WIFI_MODALIASES:$modaliases"
+
+    # 2) Let modprobe resolve each modalias through modules.alias.
+    if [ -n "$modaliases" ]; then
+        for m in $modaliases; do
+            for drv in $(modprobe -R "$m" 2>/dev/null); do
+                echo "WIFI_DRIVER_MATCH: $m -> $drv"
+                if modprobe "$drv" 2>/dev/null; then
+                    echo "WIFI_DRIVER_LOADED: $drv"
+                else
+                    echo "WIFI_DRIVER_LOAD_FAIL: $drv"
+                fi
+            done
+        done
+    fi
+
+    # 3) rfkill unblock + wait for the interface.
+    command -v rfkill >/dev/null 2>&1 && rfkill unblock all 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 20 ]; do
+        [ -n "$(wifi_iface)" ] && break
+        sleep 0.5; i=$((i + 1))
+    done
+    iface=$(wifi_iface) || iface=
+    if [ -n "$iface" ]; then
+        echo "WIFI_IFACE: $iface"
+        # 4) Firmware the kernel asked for and we do not ship.
+        dmesg 2>/dev/null | grep -oE 'Direct firmware load for [^ ]+ failed' | \
+            awk '{print $5}' | sort -u | while read -r fw; do
+                [ -n "$fw" ] && echo "WIFI_FIRMWARE_MISSING: $fw"
+            done
+        # 5) wpa_supplicant if configured.
+        conf=/etc/wpa_supplicant.conf
+        [ -f "$conf" ] || conf=/etc/wpa_supplicant/wpa_supplicant.conf
+        if [ -f "$conf" ] && command -v wpa_supplicant >/dev/null 2>&1; then
+            ip link set "$iface" up 2>/dev/null || true
+            wpa_supplicant -B -i "$iface" -c "$conf" >/run/tinyalpine/log/wpa.log 2>&1 && \
+                echo "WPA_SUPPLICANT_STARTED: $iface"
+            command -v udhcpc >/dev/null 2>&1 && \
+                udhcpc -i "$iface" -q -n -t 8 -T 3 >/dev/null 2>&1 || true
+        else
+            echo "WIFI_NO_CONFIG ($conf): use tiny-net/iw/wpa_cli"
+        fi
+        echo "WIFI_SETUP_DONE"
+    else
+        if [ -n "$modaliases" ] && [ "$modaliases" != " " ]; then
+            echo "WIFI_NO_IFACE (driver/firmware missing?)"
+        else
+            echo "WIFI_NONE"
+        fi
+    fi
+}
+
 # Sprint 7 optional hooks (Docker, OpenCode external API, USB persistence).
 # The hook file is staged into the guest root by scripts/sprint7/build-unified-iso.sh.
 if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     . /usr/lib/tinyalpine/sprint7-hooks.sh
+    wifi_setup
     if grep -q 'tinyalpine.docker=1' /proc/cmdline; then
         sprint7_docker
     fi
@@ -359,6 +457,26 @@ run_smoke() {
         sv status /run/service/* 2>&1 || true
     else
         echo "sv missing"
+    fi
+    echo "--- TUIs (real PTY via script) ---"
+    if command -v script >/dev/null 2>&1; then
+        for t in "tiny-sys:tui" "tiny-net:tui" "tiny-apk:tui" "tiny-persist:tui"; do
+            name=${t%%:*}
+            out=/tmp/tui-$name.out
+            (sleep 2; printf 'q') | script -qc "stty rows 40 cols 120; $name ${t#*:}" /dev/null >"$out" 2>&1 || true
+            # Strip ANSI escapes and keep the words actually drawn.
+            words=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1b[()][A-Z0-9]//g; s/\x1b[=>]//g' "$out" 2>/dev/null \
+                | grep -aoE '[A-Za-z][A-Za-z0-9 _:/.()|+-]{4,}' | sort -u | wc -l)
+            if [ "$words" -gt 0 ]; then
+                echo "TUI_OK: $name drew $words text runs"
+                sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1b[()][A-Z0-9]//g; s/\x1b[=>]//g' "$out" \
+                    | grep -aoE '[A-Za-z][A-Za-z0-9 _:/.()|+-]{4,}' | sort -u | head -3 | sed "s/^/  $name: /"
+            else
+                echo "TUI_FAIL: $name drew no text"
+            fi
+        done
+    else
+        echo "TUI_SKIP: script not available"
     fi
     echo "SMOKE_DONE"
     # Give the console FIFO reader time to flush the last lines before the

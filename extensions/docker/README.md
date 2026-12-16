@@ -79,9 +79,9 @@ docker run --rm alpine:3.22 echo hello
 ```
 
 Configuration lives in `/etc/tinyalpine/extensions/docker.env`
-(`DOCKERD_ARGS`, default `--iptables=false`). Dockerd's own configuration can
-be placed in `/etc/docker/daemon.json` from the overlay; the recipe does not
-ship one because JSON cannot carry an SPDX header.
+(`DOCKERD_ARGS`, default empty: bridge networking with iptables). Dockerd's
+own configuration can be placed in `/etc/docker/daemon.json` from the overlay;
+the recipe does not ship one because JSON cannot carry an SPDX header.
 
 ## Kernel and storage requirements
 
@@ -89,10 +89,14 @@ ship one because JSON cannot carry an SPDX header.
   (REPORT-003 already asserts these).
 - cgroup v2 and namespace support (present in `defconfig`; the tinyconfig base
   does not enable them).
-- `--iptables=false` is the default because REPORT-003 does not enable the
-  netfilter tables Docker expects. Container networking then needs a bridge
-  configured outside Docker, or enable `CONFIG_BRIDGE`, `CONFIG_NETFILTER` and
-  the `ip_tables`/`nftables` options and remove the flag.
+- Bridge networking (docker0 + veth + NAT) is the default and needs
+  `CONFIG_BRIDGE`, `CONFIG_VETH`, `CONFIG_NETFILTER`, `CONFIG_IP_NF_*` and
+  `CONFIG_NF_TABLES` (all enabled in the Sprint 7/8 kernel fragment).
+  `iptables` ships in this extension. On a kernel without them, boot with
+  `tinyalpine.docker.hostonly=1` (or set `DOCKERD_ARGS` to
+  `--bridge=none --iptables=false`) and use `--network=host`.
+- Nested containers need `CONFIG_MEMCG` for the cgroup v2 memory controller;
+  the CI kernel enables it.
 - `/var/lib/docker` is on the overlay upper. Without `tinyalpine.persist=` it
   is volatile (RAM + ZRAM). Point it at a real data partition for images that
   should survive reboots.
