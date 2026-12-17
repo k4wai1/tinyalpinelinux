@@ -192,6 +192,7 @@ mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
 # without unpacking them into RAM. firmware.sqfs: lib/firmware from the guest
 # root, if present. Both are mounted as extensions (lowerdirs), so they must
 # keep the standard layout instead of a bare directory.
+mkdir -p "$W/out"
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
     ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
