@@ -1635,16 +1635,49 @@ impl MountOps for SystemMountOps {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| "orden vacía".to_string())?;
-        let status = Command::new(program)
-            .args(args)
+        let mut command = Command::new(program);
+        command.args(args);
+        // Libraries shipped by the package and its dependency lowerdirs live
+        // under the mountpoint, but the musl loader only searches /lib and
+        // /usr/lib of the real root. Expose the merged tree to it.
+        if let Some(value) = merged_library_path(
+            &plan.mountpoint,
+            std::env::var("LD_LIBRARY_PATH").ok().as_deref(),
+            |path| path.is_dir(),
+        ) {
+            command.env("LD_LIBRARY_PATH", value);
+        }
+        let status = command
             .status()
             .map_err(|error| format!("{program}: {error}"))?;
         Ok(status.code().unwrap_or(1))
     }
 }
 
-fn run_argv(argv: &[String]) -> Result<(), String> {
-    let (program, args) = argv
+/// `LD_LIBRARY_PATH` value that makes the merged mountpoint visible to the
+/// musl loader: `<mount>/usr/lib:<mount>/lib` (only existing dirs) prepended to
+/// any previous value. `None` when neither directory exists.
+fn merged_library_path(
+    mountpoint: &Path,
+    previous: Option<&str>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let joined = [mountpoint.join("usr/lib"), mountpoint.join("lib")]
+        .into_iter()
+        .filter(|path| is_dir(path))
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    if joined.is_empty() {
+        return None;
+    }
+    match previous {
+        Some(previous) if !previous.is_empty() => Some(format!("{joined}:{previous}")),
+        _ => Some(joined),
+    }
+}
+
+fn run_argv(argv: &[String]) -> Result<(), String> {    let (program, args) = argv
         .split_first()
         .ok_or_else(|| "argv vacío".to_string())?;
     let status = Command::new(program)
@@ -2979,8 +3012,28 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_propagate_through_the_helper() {
-        assert_eq!(propagated_exit_code(0), 0);
+    fn merged_library_path_prepends_mountpoint_dirs() {
+        let mount = Path::new("/run/tinyapk/ephemeral/jq");
+        let all = |_: &Path| true;
+        assert_eq!(
+            merged_library_path(mount, None, all).as_deref(),
+            Some("/run/tinyapk/ephemeral/jq/usr/lib:/run/tinyapk/ephemeral/jq/lib")
+        );
+        assert_eq!(
+            merged_library_path(mount, Some("/opt/lib"), all).as_deref(),
+            Some("/run/tinyapk/ephemeral/jq/usr/lib:/run/tinyapk/ephemeral/jq/lib:/opt/lib")
+        );
+        let none = |_: &Path| false;
+        assert_eq!(merged_library_path(mount, Some("/opt/lib"), none), None);
+        let only_usr = |path: &Path| path.ends_with("usr/lib");
+        assert_eq!(
+            merged_library_path(mount, Some(""), only_usr).as_deref(),
+            Some("/run/tinyapk/ephemeral/jq/usr/lib")
+        );
+    }
+
+    #[test]
+    fn exit_codes_propagate_through_the_helper() {        assert_eq!(propagated_exit_code(0), 0);
         assert_eq!(propagated_exit_code(7), 7);
         assert_eq!(propagated_exit_code(255), 255);
         assert_eq!(propagated_exit_code(-1), 1);
