@@ -349,3 +349,116 @@ eliminación de la duplicación de módulos/firmware. Por ello no es apta para
 merge todavía.
 
 Review-Status: BLOCKED
+
+## Re-revisión 8665b4a
+
+| Campo | Valor |
+|---|---|
+| Rama | `feat/stage-01-modular-kernel-zram` |
+| Commit auditado | `8665b4a` (diff `ef2d0a7..8665b4a`) |
+| Revisor | hy4 (solo lectura; sin QEMU ni builds) |
+| Fecha | 2026-12-17 |
+| Veredicto | **BLOCKED** (R1 cerrado; B4-firmware sigue sin ejecutarse y el informe/commit afirman lo contrario) |
+
+### R1 — CERRADO (camino normal)
+
+- `iso-builder/rootfs-overlay/sbin/modprobe-ta:44-47` delega ahora en
+  `/sbin/modprobe.kmod` (kmod real, conserva `-R`/`install`/`softdep`) y solo
+  cae a `/bin/busybox modprobe` si no existe.
+- `scripts/sprint4-boot/assemble-guest-root.sh:157-163` mueve el `modprobe` de
+  kmod a `modprobe.kmod` y deja `/sbin/modprobe -> modprobe-ta`.
+- Verificado en el artefacto real del CI (`iso-ci2`, construido tras `8665b4a`):
+  `/sbin/modprobe -> modprobe-ta`, `/sbin/modprobe.kmod -> ../bin/kmod`,
+  `/bin/kmod` presente (133320 B) y `/sbin/modprobe-ta` con la versión nueva
+  (1589 B, delega en `modprobe.kmod`). `modprobe -R` de `rc.init:367` vuelve a
+  usar kmod.
+- **NIT de robustez (no bloqueante):** `assemble-guest-root.sh:160` hace
+  `mv ... 2>/dev/null || true` y `:162` ejecuta
+  `ln -sfn modprobe-ta "$GR/sbin/modprobe"` sin comprobar que el `mv` funcionó.
+  Si el `mv` fallara, se sobrescribe el `modprobe` original con el symlink y no
+  queda `modprobe.kmod`, con lo que el wrapper cae silenciosamente a BusyBox y
+  se pierden `-R`/`install`/`softdep`. Conviene abortar si el `mv` falla (o
+  verificar `[ -x "$GR/sbin/modprobe.kmod" ]` antes de sobrescribir).
+
+### B4 — PARCIAL: módulos sí, firmware NO (bloqueante)
+
+- **Módulos: CERRADO.** `assemble-guest-root.sh:141-143` ya no copia el árbol
+  a `root.sqfs`. En el artefacto `iso-ci2`, `root.sqfs` **no tiene
+  `lib/modules`** y `/ext/all-modules.sqfs` (6 258 688 B) contiene
+  `lib/modules/6.18.67-tinyalpine/modules.alias` y `modules.dep`. Sin
+  duplicación y con jerarquía correcta.
+- **Firmware: NO CORREGIDO en el camino real de build.** En
+  `scripts/sprint7/build-unified-iso.sh:207-217` el bloque de firmware lee
+  `FIRMWARE_DIR="$W/guest-root/lib/firmware"` y hace el `rm -rf` **antes** de
+  invocar `assemble-guest-root.sh` (`:232-235`). En un scratch limpio (CI,
+  `--kernel-tarball`/`--core-dir`/`--desktop-dir`, `.github/workflows/build-artifacts.yml:211-220`)
+  `$W/guest-root` todavía no existe en `:207`, así que:
+  1. no se genera `firmware.sqfs` (el `if` es falso);
+  2. el `rm -rf` no borra nada;
+  3. `assemble-guest-root.sh` instala `sof-firmware`/`wireless-regdb` y
+     `mksquashfs "$W/guest-root"` (`:238`) mete `/lib/firmware` en `root.sqfs`.
+  Además, con `--root-dir` (`:221-225`) `FIRMWARE_DIR` apunta a `$W/guest-root`
+  y no a `$ROOT_DIR`, por lo que tampoco se genera `firmware.sqfs` ni se quita
+  de `root.sqfs`.
+- **Evidencia empírica** (`/home/usb/tmp/stage01/iso-ci2/tinyalpine-tinyalpine.iso`,
+  posterior a `8665b4a`):
+  - `tinyalpine-tinyalpine.manifest.txt:7,16`: entre las extensiones solo está
+    `all-modules.sqfs`; **no hay `firmware.sqfs`**.
+  - `root.sqfs`: 761 entradas y **57 MB en `lib/firmware`** (`intel/`,
+    `regulatory.db`, ...). La ISO sigue dependiendo de `/lib/firmware` dentro
+    de `root.sqfs`.
+- **Informe no veraz:** `docs/reports/REPORT-STAGE-01-KERNEL-ZRAM.md:59-60`
+  afirma que `build-unified-iso.sh` «genera `all-modules.sqfs` (...) y
+  `firmware.sqfs` (`/lib/firmware`) y los añade a `/ext` de la ISO», y el
+  mensaje de `8665b4a` afirma que el firmware se borra de `root.sqfs`. Ambas
+  cosas son falsas en el camino de build que usa el CI.
+- Arreglo: mover el bloque de firmware **después** de `assemble-guest-root.sh`
+  (o usar `$ROOT_DIR` en la rama `--root-dir`) y actualizar el informe y el
+  commit; idealmente verificar tras el `mksquashfs` que `root.sqfs` no contiene
+  `lib/firmware` y que `/ext/firmware.sqfs` existe.
+
+### NITs: estado
+
+- **N2 CERRADO:** `modprobe-ta:23-26` distingue exacto vs prefijo `*`, igual
+  que `core-rs/src/coldplug.rs:174-179` y `module-exclusions.conf:3`
+  (`r8169_foo` permitido; `r8169`/`snd_hda_intel` bloqueados).
+- **N3 PARCIAL:** corregidos `resolve_modalias` (`REPORT:42-44`), familias
+  Ethernet (`:45-47`) y 17 tests (`:38,64` = 11 en `init.rs` + 6 en
+  `coldplug.rs`). Pero `:59-60` (`firmware.sqfs`) sigue siendo falso (ver B4).
+- **N7 CERRADO:** SPDX en `REPORT-STAGE-01-KERNEL-ZRAM.md:3`.
+- **N4 abierto:** `coldplug.rs:58,62` mantienen `container: false` en ambos
+  perfiles (coldplug nunca carga bridge/veth/nf_nat).
+- **N5 abierto:** línea muerta `[ -d "$lower/lib/modules" ] || true` en
+  `scripts/sprint4-boot/rc.init:464`.
+- **N6 abierto:** `mount_extra_images` sigue dentro del bloque de hooks
+  (`rc.init:494-496`).
+- **N8 abierto:** `scripts/` no genera `/etc/tinyalpine/mode`; solo se lee
+  (`rc.init:499`, `core-rs/src/bin/init.rs:434`).
+- **N9 abierto:** initramfs sin `nvme` (`build-unified-iso.sh` no lo incluye).
+- **N10 abierto:** `coldplug.rs:299` sigue usando `target.exists()` en
+  `link_tree`.
+- Ninguno de N4–N6/N8–N10 es bloqueante por sí solo; se mantienen como deuda
+  menor.
+
+### Validación de esta re-revisión
+
+- `git show 8665b4a` y lectura completa de `modprobe-ta`,
+  `assemble-guest-root.sh`, `build-unified-iso.sh`, `rc.init`,
+  `REPORT-STAGE-01-KERNEL-ZRAM.md` y `coldplug.rs`.
+- Inspección solo lectura del artefacto `iso-ci2` (manifest + extracción de
+  `root.sqfs`/`all-modules.sqfs` y `unsquashfs -l`) sin ejecutar QEMU ni
+  builds.
+- Trazado del orden `firmware` → `assemble-guest-root` → `mksquashfs` en el
+  script `INNER` y en `.github/workflows/build-artifacts.yml`.
+- **No** se ejecutó QEMU ni se construyó nada (reglas del encargo).
+
+### Veredicto
+
+R1 queda cerrado en el camino normal, los módulos ya no se duplican en
+`root.sqfs` y N2/N3(parcial)/N7 están atendidos. Sin embargo, el bloque de
+firmware de `8665b4a` no se ejecuta en el build real (orden y ruta
+incorrectos), la ISO final sigue dependiendo de `/lib/firmware` en `root.sqfs`
+y tanto el commit como el informe afirman lo contrario. Al ser la corrección
+central de B4 inexistente en el artefacto y el informe no veraz, el veredicto
+es **BLOCKED** hasta mover el bloque tras el ensamblado del guest root y
+corregir el informe.

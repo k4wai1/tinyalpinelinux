@@ -152,14 +152,20 @@ else
 fi
 chmod 755 "$GR/bin/busybox"
 # modprobe-ta is the on-demand loader that honours the exclusions. Install it
-# as /sbin/modprobe (kmod's real binary is kept as modprobe.kmod and the
-# wrapper execs it, so -R/install/softdep keep working).
+# as /sbin/modprobe only when kmod's real binary is safely kept as
+# modprobe.kmod (the wrapper execs it, so -R/install/softdep keep working).
 if [ -x "$GR/sbin/modprobe-ta" ]; then
     if [ -e "$GR/sbin/modprobe" ] && [ ! -e "$GR/sbin/modprobe.kmod" ] \
        && [ "$(readlink -f "$GR/sbin/modprobe" 2>/dev/null)" != "$GR/sbin/modprobe-ta" ]; then
-        mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.kmod" 2>/dev/null || true
+        if mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.kmod"; then
+            echo "[guest] modprobe: kmod kept as /sbin/modprobe.kmod"
+        else
+            echo "[guest] WARN: cannot move modprobe; keeping kmod without the exclusion wrapper" >&2
+        fi
     fi
-    ln -sfn modprobe-ta "$GR/sbin/modprobe"
+    if [ -x "$GR/sbin/modprobe.kmod" ]; then
+        ln -sfn modprobe-ta "$GR/sbin/modprobe"
+    fi
 fi
 # Create applets as *relative* symlinks. `busybox --install -s "$GR/bin"`
 # would bake the host path into the link target, which does not exist inside

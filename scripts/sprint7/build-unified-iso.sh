@@ -189,9 +189,9 @@ mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
 
 # all-modules.sqfs: the full module tree (modules.alias/dep for modprobe) as a
 # read-only SquashFS under lib/modules/<ver>, so coldplug can load drivers
-# without unpacking them into RAM. firmware.sqfs: the firmware tree under
-# lib/firmware. Both are mounted as extensions (lowerdirs), so they keep the
-# standard layout; root.sqfs does not carry them (no duplication).
+# without unpacking them into RAM. firmware.sqfs (built below, once the guest
+# root exists) holds lib/firmware. Both are mounted as extensions (lowerdirs),
+# so they keep the standard layout; root.sqfs does not carry them.
 mkdir -p "$W/out"
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
@@ -203,17 +203,6 @@ if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
             -all-root -no-xattrs -processors 1 -noappend >/dev/null
         echo "all-modules.sqfs: $(stat -c %s "$W/out/all-modules.sqfs") bytes ($ver_dir)"
     fi
-fi
-FIRMWARE_DIR="$W/guest-root/lib/firmware"
-if [ -d "$FIRMWARE_DIR" ] && [ -n "$(ls -A "$FIRMWARE_DIR" 2>/dev/null)" ]; then
-    rm -rf "$W/firmware-image"
-    mkdir -p "$W/firmware-image/lib"
-    cp -a "$FIRMWARE_DIR" "$W/firmware-image/lib/firmware"
-    mksquashfs "$W/firmware-image" "$W/out/firmware.sqfs" -comp zstd \
-        -all-root -no-xattrs -processors 1 -noappend >/dev/null
-    echo "firmware.sqfs: $(stat -c %s "$W/out/firmware.sqfs") bytes"
-    # The firmware lives in firmware.sqfs now; drop the copy from root.sqfs.
-    rm -rf "$W/guest-root/lib/firmware"
 fi
 
 if [ -n "$ROOT" ]; then
@@ -231,8 +220,21 @@ else
     fi
     TINYALPINE_SPRINT4="$W" TINYALPINE_GUEST_ROOT="$W/guest-root" \
         TINYALPINE_CORE_DIR="$CORE_DIR" TINYALPINE_DESKTOP_DIR="$DESKTOP_DIR" \
-        TINYALPINE_MODULES_DIR="$MODULES_DIR" \
         bash "$REPO/scripts/sprint4-boot/assemble-guest-root.sh"
+    # Split the firmware out of root.sqfs into firmware.sqfs (a separate
+    # read-only extension) now that the guest root is fully populated.
+    FIRMWARE_DIR="$W/guest-root/lib/firmware"
+    if [ -d "$FIRMWARE_DIR" ] && [ -n "$(ls -A "$FIRMWARE_DIR" 2>/dev/null)" ]; then
+        rm -rf "$W/firmware-image"
+        mkdir -p "$W/firmware-image/lib"
+        cp -a "$FIRMWARE_DIR" "$W/firmware-image/lib/firmware"
+        mksquashfs "$W/firmware-image" "$W/out/firmware.sqfs" -comp zstd \
+            -all-root -no-xattrs -processors 1 -noappend >/dev/null
+        echo "firmware.sqfs: $(stat -c %s "$W/out/firmware.sqfs") bytes"
+        rm -rf "$W/guest-root/lib/firmware"
+    else
+        echo "firmware.sqfs: no firmware in the guest root; skipped"
+    fi
     ROOT="$W/out/root.sqfs"
     mkdir -p "$W/out"
     mksquashfs "$W/guest-root" "$ROOT" -comp zstd -all-root -no-xattrs \
