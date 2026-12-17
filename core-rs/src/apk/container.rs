@@ -32,9 +32,9 @@
 //! chunk, signature/control metadata are decompressed in memory under
 //! [`MAX_METADATA_BYTES`], and the (potentially large) data member is **never**
 //! read into RAM here — its compressed range and SHA-256 are computed by
-//! reading the file in chunks. Extraction likewise decompresses the data
-//! member to a temporary file on disk and streams entries into the staging
-//! tree, so package size does not translate into RAM usage.
+//! reading the file in chunks. Extraction decompresses the data member as a
+//! stream and copies entries one by one into the staging tree (no temporary
+//! copy of the package), so package size does not translate into RAM usage.
 
 use crate::apk::index::{Checksum, Dependency, Provides};
 use crate::apk::version::AlpineVersion;

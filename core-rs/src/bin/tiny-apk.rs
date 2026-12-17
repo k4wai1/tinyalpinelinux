@@ -726,7 +726,9 @@ fn trim_sqfs(name: &str) -> &str {
 }
 
 fn mount_matches_package(record: &MountRecord, package: &str) -> bool {
-    if record.fstype != "squashfs" {
+    // SquashFS loop mounts (legacy single-image mode) and the OverlayFS merged
+    // view (package + dependency lowerdirs) both belong to the package.
+    if record.fstype != "squashfs" && record.fstype != "overlay" {
         return false;
     }
     let source_name = record
@@ -742,7 +744,11 @@ fn mount_matches_package(record: &MountRecord, package: &str) -> bool {
         .next()
         .unwrap_or(&record.mountpoint);
     let source_stem = trim_sqfs(source_name);
-    let mount_stem = trim_sqfs(mount_name);
+    let mount_stem = trim_sqfs(mount_name).trim_end_matches(".lower");
+    let mount_stem = mount_stem
+        .rsplit_once(".lower-")
+        .map(|(head, _)| head)
+        .unwrap_or(mount_stem);
     image_stem_matches_package(source_stem, package)
         || image_stem_matches_package(mount_stem, package)
 }
@@ -753,7 +759,13 @@ fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {
         .filter(|record| mount_matches_package(record, package))
         .map(|record| record.mountpoint)
         .collect();
-    points.sort();
+    // The OverlayFS merged view must be unmounted before its loop-backed
+    // lowerdirs, so sort the merged mountpoint first and the `.lower*`
+    // siblings after it, deepest path last.
+    points.sort_by(|a, b| {
+        let key = |p: &String| (p.contains(".lower"), p.matches('/').count(), p.clone());
+        key(a).cmp(&key(b))
+    });
     points.dedup();
     points
 }
@@ -2937,6 +2949,26 @@ mod tests {
             vec!["/ext/glibc-compat.sqfs"]
         );
         assert!(mounted_package_points(text, "missing").is_empty());
+    }
+
+    #[test]
+    fn proc_mounts_detects_overlay_with_lowerdirs() {
+        // `run --mode ephemeral` composes an OverlayFS merged view at <pkg>
+        // with the package and its dependencies loop-mounted below it.
+        let text = "overlay /run/tinyapk/ephemeral/python3 overlay ro,lowerdir=/x 0 0\n\
+                    /dev/loop0 /run/tinyapk/ephemeral/python3.lower squashfs ro 0 0\n\
+                    /dev/loop1 /run/tinyapk/ephemeral/python3.lower-0 squashfs ro 0 0\n\
+                    tmpfs /run tmpfs rw 0 0\n";
+        assert!(is_image_mounted(text, "python3"));
+        // The merged view is unmounted first, then the lowerdirs.
+        assert_eq!(
+            mounted_package_points(text, "python3"),
+            vec![
+                "/run/tinyapk/ephemeral/python3",
+                "/run/tinyapk/ephemeral/python3.lower",
+                "/run/tinyapk/ephemeral/python3.lower-0",
+            ]
+        );
     }
 
     #[test]
