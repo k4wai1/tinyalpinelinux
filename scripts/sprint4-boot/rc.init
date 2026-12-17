@@ -189,7 +189,10 @@ start_runsvdir
 # SSH access: install root's authorized_keys from the read-only host share
 # (9p) when present. The key never goes on the kernel command line.
 provision_ssh_keys() {
-    [ -d /run/hostshare/ssh ] || return 0
+    [ -r /proc/cmdline ] || return 0
+    grep -q 'hostshare' /proc/cmdline 2>/dev/null || return 0
+    mkdir -p /run/hostshare
+    mount -t 9p -o trans=virtio,version=9p2000.L hostshare /run/hostshare 2>/dev/null || return 0
     [ -f /run/hostshare/ssh/authorized_keys ] || return 0
     mkdir -p /root/.ssh
     chmod 700 /root/.ssh
@@ -201,21 +204,33 @@ provision_ssh_keys() {
 # get DHCP; a Wi-Fi card is only touched when a wpa_supplicant config exists.
 bring_up_network() {
     provision_ssh_keys
+    echo "--- net: interfaces ---"
+    for iface_path in /sys/class/net/*; do
+        [ -e "$iface_path" ] || continue
+        echo "  $(basename "$iface_path"): carrier=$(cat "$iface_path/carrier" 2>/dev/null || echo -) operstate=$(cat "$iface_path/operstate" 2>/dev/null || echo -)"
+    done
     for iface_path in /sys/class/net/*; do
         [ -e "$iface_path" ] || continue
         iface=$(basename "$iface_path")
         [ "$iface" = "lo" ] && continue
         case "$iface" in
             eth*|en*)
-                ip link set "$iface" up 2>/dev/null || continue
+                ip link set "$iface" up 2>/dev/null || { echo "NET_UP_FAIL: $iface"; continue; }
                 i=0
                 while [ "$i" -lt 15 ]; do
                     [ "$(cat "$iface_path/carrier" 2>/dev/null)" = "1" ] && break
                     sleep 0.5; i=$((i+1))
                 done
+                echo "NET_CARRIER: $iface=$(cat "$iface_path/carrier" 2>/dev/null || echo -)"
                 if command -v udhcpc >/dev/null 2>&1; then
-                    udhcpc -i "$iface" -q -n -t 10 -T 3 >/dev/null 2>&1 && \
-                        echo "DHCP_OK: $iface"
+                    if udhcpc -i "$iface" -q -n -t 10 -T 3 >/run/tinyalpine/log/dhcp.log 2>&1; then
+                        echo "DHCP_OK: $iface $(ip -4 -br addr show "$iface")"
+                    else
+                        echo "DHCP_FAIL: $iface"
+                        tail -n 5 /run/tinyalpine/log/dhcp.log 2>/dev/null || true
+                    fi
+                else
+                    echo "DHCP_CLIENT_MISSING: $iface"
                 fi ;;
             wlan*|wl*)
                 conf=/etc/wpa_supplicant.conf
@@ -230,7 +245,19 @@ bring_up_network() {
         esac
     done
     if [ -d /run/service/dropbear ]; then
-        sv up dropbear >/dev/null 2>&1 && echo "SSHD_STARTED"
+        # `sv up NAME` would look in /etc/service; always pass the full path.
+        i=0
+        while [ "$i" -lt 50 ] && [ ! -d /run/service/dropbear/supervise ]; do
+            sleep 0.1; i=$((i+1))
+        done
+        if sv up /run/service/dropbear >/dev/null 2>&1; then
+            echo "SSHD_STARTED"
+        else
+            echo "SSHD_START_FAIL"
+        fi
+        sv status /run/service/dropbear 2>&1 || true
+    else
+        echo "SSHD_SERVICE_MISSING"
     fi
 }
 if [ ! -e /run/tinyalpine/network_up ]; then

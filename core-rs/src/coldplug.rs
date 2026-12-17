@@ -366,7 +366,7 @@ pub fn run(profile_name: &str, lower_base: &Path) -> io::Result<ColdplugReport> 
         warn("coldplug: no modules.alias found; nothing can be resolved");
     }
 
-    for bus in ["/sys/bus/pci/devices", "/sys/bus/usb/devices"] {
+    for bus in ["/sys/bus/pci/devices", "/sys/bus/usb/devices", "/sys/bus/virtio/devices"] {
         for device in read_dir_sorted(Path::new(bus)) {
             let Some(modalias) = modalias_of(&device) else {
                 continue;
