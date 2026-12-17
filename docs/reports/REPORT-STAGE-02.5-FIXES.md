@@ -23,10 +23,11 @@ Arreglo (sin recomprimir módulos ni recompilar kmod):
 - `all-modules.sqfs` mantiene los `.ko.zst` (SquashFS ya va comprimido con
   zstd; kmod los descomprime en vuelo).
 
-Verificación en QEMU+KVM (pendiente en este informe hasta la prueba final):
-`modprobe` vía `modprobe-ta` carga `mac80211_hwsim` con sus dependencias
-(`mac80211`, `cfg80211`, `libarc4`) y la exclusión en
-`/etc/tinyalpine/module-exclusions.conf` lo bloquea.
+Verificado en QEMU+KVM (ISO del CI `50049091611`): `modprobe -v
+mac80211_hwsim` → `rc=0`, cargando en orden `libarc4`, `cfg80211`,
+`mac80211` y `mac80211_hwsim` (todos `.ko.zst`); con `mac80211_hwsim` en
+`/etc/tinyalpine/module-exclusions.conf` el wrapper lo rechaza (`rc=1`, 0
+módulos cargados).
 
 ## 2. RAM del perfil Server
 
@@ -37,9 +38,17 @@ Verificación en QEMU+KVM (pendiente en este informe hasta la prueba final):
   (`hwsim0`, `sit0`): `classify_interface` devuelve `Other` si no hay
   `device` ni `wireless`. `mac80211_hwsim` se sigue mostrando como Wi-Fi de
   prueba.
-- Medición (QEMU+KVM `-m 256M`, pendiente de la prueba final): `free -m`,
-  `MemAvailable`, `Slab`, `AnonPages` en (a) Ethernet+SSH y (b) con
-  `mac80211_hwsim`.
+
+Medición en QEMU+KVM (`-m 256M`, ISO del CI, red + SSH arriba):
+
+| Escenario | `free -m` usado | MemAvailable | Slab | AnonPages |
+|---|---|---|---|---|
+| a) Server + Ethernet + SSH | **31 MB** | 132552 kB | 15984 kB | 916 kB |
+| b) + `mac80211_hwsim` | **32 MB** | 128276 kB | 17144 kB | 924 kB |
+
+La radio Wi-Fi añade ~1 MB. La mayor parte del uso es kernel + Slab (~16 MB),
+no procesos (≈6 MB). Queda en el límite: no hay holgura, aunque sí se cumple
+< 32 MB en el escenario base.
 
 ## 3. Otros NITs
 
@@ -53,6 +62,8 @@ Verificación en QEMU+KVM (pendiente en este informe hasta la prueba final):
 ## Validación
 
 - `bash -n`/`sh -n` de los scripts tocados.
-- `cargo test --manifest-path core-rs/Cargo.toml` (resultado en el commit).
-- QEMU+KVM `-m 256M`: modprobe con dependencias, exclusión, RAM en dos
-  escenarios y SSH.
+- `cargo test --manifest-path core-rs/Cargo.toml`: 169 passed (17 init,
+  78 tiny-apk, 40 tiny-net, 21 tiny-persist, 13 tiny-sys).
+- CI `50049091611` verde (kernel, MangoWC, rust, ISO).
+- QEMU+KVM `-m 256M`: SSH por clave pública, DHCP, modprobe con
+  dependencias, exclusión y las mediciones de RAM de arriba.
