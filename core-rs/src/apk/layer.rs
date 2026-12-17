@@ -23,8 +23,19 @@
 //! default. Only when `--run-scripts` is requested by the caller or
 //! `TINYAPK_RUN_SCRIPTS=1` is set in the environment are they run inside a
 //! `chroot(2)` of the package staging tree with `cwd=/`, a cleared environment
-//! and a 120 s timeout. They run as **root** (the caller must already hold
-//! `CAP_SYS_CHROOT`/root) and the staging tree must provide `/bin/sh`.
+//! and a 120 s timeout. They run as **root** (the caller must already be root
+//! with `CAP_SYS_CHROOT`) and the staging tree must provide `/bin/sh`. The
+//! child starts a new session/process group (`setsid`), sets
+//! `PR_SET_NO_NEW_PRIVS`, clears supplementary groups and is killed as a whole
+//! process group on timeout.
+//!
+//! # Staging filesystem check
+//!
+//! [`ensure_disk_staging`] rejects volatile filesystems using `statfs(2)`
+//! (`TMPFS_MAGIC`/`RAMFS_MAGIC`), in addition to the lexical `/tmp`, `/run`,
+//! `/dev/shm`, `/proc`, `/sys` guard. `TINYAPK_ALLOW_VOLATILE_STAGING=1`
+//! (exact value `"1"`) overrides both checks for build hosts that know the
+//! path is backed by disk.
 //!
 //! At activation time each image is mounted `loop,ro` and composed with
 //! OverlayFS:
@@ -47,7 +58,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -385,13 +396,66 @@ pub fn effective_staging_dir(requested: &Path) -> PathBuf {
     }
 }
 
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const RAMFS_MAGIC: u64 = 0x8584_58f6;
+
+fn override_enabled_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn staging_override_enabled() -> bool {
+    let value = std::env::var("TINYAPK_ALLOW_VOLATILE_STAGING").ok();
+    override_enabled_from(value.as_deref())
+}
+
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut current = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    loop {
+        if current.exists() {
+            return Some(current.to_path_buf());
+        }
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+            Some(_) => {
+                let dot = Path::new(".");
+                return dot.exists().then(|| dot.to_path_buf());
+            }
+            None => return None,
+        }
+    }
+}
+
+/// `statfs(2)` magic of the filesystem holding `path` (or its nearest
+/// existing ancestor when the directory has not been created yet).
+fn filesystem_magic(path: &Path) -> Result<u64> {
+    let target = existing_ancestor(path)
+        .ok_or_else(|| LayerError::Config(format!("sin ancestro para {}", path.display())))?;
+    let raw = CString::new(target.as_os_str().as_encoded_bytes())
+        .map_err(|_| LayerError::Config("ruta de staging contiene NUL".into()))?;
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(raw.as_ptr(), &mut stats) };
+    if rc != 0 {
+        return Err(LayerError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(stats.f_type as u64)
+}
+
+fn volatile_magic(magic: u64) -> bool {
+    magic == TMPFS_MAGIC || magic == RAMFS_MAGIC
+}
+
 /// Refuse volatile staging directories.
 ///
-/// TinyAlpine policy forbids decompressing packages into RAM. A build host may
-/// explicitly override this with `TINYAPK_ALLOW_VOLATILE_STAGING=1` when it
-/// knows `/tmp` is backed by disk.
+/// TinyAlpine policy forbids decompressing packages into RAM. Both the lexical
+/// guard and a real `statfs(2)` check on the path (or its nearest existing
+/// ancestor) reject tmpfs/ramfs. A build host may explicitly override this
+/// with `TINYAPK_ALLOW_VOLATILE_STAGING=1` (exactly `"1"`).
 pub fn ensure_disk_staging(path: &Path) -> Result<()> {
-    if std::env::var_os("TINYAPK_ALLOW_VOLATILE_STAGING").is_some() {
+    if staging_override_enabled() {
         return Ok(());
     }
     let owned = path.to_string_lossy();
@@ -399,6 +463,14 @@ pub fn ensure_disk_staging(path: &Path) -> Result<()> {
     for forbidden in ["/tmp", "/run", "/dev/shm", "/proc", "/sys"] {
         if text == forbidden || text.starts_with(&format!("{forbidden}/")) {
             return Err(LayerError::VolatileStaging(text.to_string()));
+        }
+    }
+    if existing_ancestor(path).is_some() {
+        let magic = filesystem_magic(path)?;
+        if volatile_magic(magic) {
+            return Err(LayerError::VolatileStaging(format!(
+                "{text} (fs magic 0x{magic:08x})"
+            )));
         }
     }
     Ok(())
@@ -448,17 +520,27 @@ impl TempStaging {
         &self.path
     }
 
-    fn cleanup(&mut self) {
-        if self.active {
-            let _ = fs::remove_dir_all(&self.path);
-            self.active = false;
+    fn cleanup(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
     }
 }
 
 impl Drop for TempStaging {
     fn drop(&mut self) {
-        self.cleanup();
+        if let Err(error) = self.cleanup() {
+            eprintln!(
+                "tinyapk: no se pudo borrar el staging temporal {}: {error}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -526,7 +608,7 @@ pub fn build_package_layer_with(
         packages: vec![pkgname.clone()],
     };
     spec.build_atomic(temp.path())?;
-    temp.cleanup();
+    temp.cleanup()?;
 
     let image_size = fs::metadata(image).map(|meta| meta.len()).unwrap_or(0);
     Ok(PackageLayerReport {
@@ -637,7 +719,7 @@ pub fn build_layer_with_options(
             .collect(),
     };
     spec.build_atomic(temp.path())?;
-    temp.cleanup();
+    temp.cleanup()?;
 
     let image_size = fs::metadata(image).map(|meta| meta.len()).unwrap_or(0);
     Ok(LayerBuildReport {
@@ -698,10 +780,21 @@ fn run_script_in_chroot(
         command.stdout(Stdio::null());
         command.stderr(Stdio::null());
 
-        // SAFETY: pre_exec runs between fork and exec; chroot(2)/chdir(2) are
-        // async-signal-safe syscalls and the CStrings live in the closure.
+        // SAFETY: pre_exec runs between fork and exec; setsid/setgroups/
+        // prctl/chroot/chdir are async-signal-safe syscalls and the CStrings
+        // live in the closure. The child becomes its own session/process
+        // group leader so a timeout can kill the whole tree via kill(-pid).
         unsafe {
             command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgroups(0, std::ptr::null()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if libc::chroot(c_root.as_ptr()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -712,37 +805,47 @@ fn run_script_in_chroot(
             });
         }
 
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|error| LayerError::Command(format!("chroot {script_name}: {error}")))?;
-        let start = Instant::now();
-        loop {
-            match child.try_wait()? {
-                Some(status) => {
-                    if status.success() {
-                        return Ok(());
-                    }
-                    return Err(LayerError::Command(format!(
-                        "script {script_name} falló ({status})"
-                    )));
-                }
-                None => {
-                    if start.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(LayerError::Command(format!(
-                            "script {script_name} agotó el timeout de {}s",
-                            timeout.as_secs()
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
+        wait_with_timeout(child, timeout, &format!("script {script_name}"))
     })();
 
     let _ = fs::remove_file(&host_script);
     result
+}
+
+/// Wait for `child`, killing its whole process group on timeout.
+fn wait_with_timeout(mut child: Child, timeout: Duration, label: &str) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(LayerError::Command(format!("{label} falló ({status})")));
+            }
+            None => {
+                if start.elapsed() >= timeout {
+                    let pid = child.id() as i32;
+                    // SAFETY: negative pid targets the process group created
+                    // with setsid()/process_group(0); the direct kill is a
+                    // fallback should the group have been changed.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    return Err(LayerError::Command(format!(
+                        "{label} agotó el timeout de {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 fn run_command(argv: &[String]) -> Result<()> {
@@ -768,7 +871,8 @@ fn run_command(argv: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::apk::container::{
-        is_protected_path, safe_join, symlink_escapes, ApkContainer,
+        is_protected_path, is_protected_symlink, resolve_link_path, safe_join,
+        symlink_escapes, ApkContainer,
     };
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -855,6 +959,56 @@ mod tests {
         assert!(symlink_escapes("usr/bin/evil", "../../../etc/passwd"));
         assert!(!symlink_escapes("usr/bin/evil", "hello"));
         assert!(!symlink_escapes("usr/bin/evil", "../lib/hello"));
+
+        assert_eq!(
+            resolve_link_path("usr/bin/x", "../../sbin/modprobe").as_deref(),
+            Some("sbin/modprobe")
+        );
+        assert!(is_protected_symlink("usr/bin/x", "../../sbin/modprobe"));
+        assert!(is_protected_symlink(
+            "usr/lib/foo/x",
+            "../../../usr/lib/kmod/modprobe"
+        ));
+        assert!(is_protected_symlink(
+            "usr/bin/x",
+            "../../etc/tinyalpine/module-exclusions.conf"
+        ));
+        assert!(!is_protected_symlink("usr/bin/x", "../bin/hello"));
+    }
+
+    #[test]
+    fn staging_override_requires_exact_value_one() {
+        assert!(!override_enabled_from(None));
+        assert!(!override_enabled_from(Some("0")));
+        assert!(!override_enabled_from(Some("true")));
+        assert!(override_enabled_from(Some("1")));
+        assert!(volatile_magic(0x0102_1994));
+        assert!(volatile_magic(0x8584_58f6));
+        assert!(!volatile_magic(0xef53));
+    }
+
+    #[test]
+    fn rejects_real_tmpfs_staging_dir() {
+        let mut tested = false;
+        for base in ["/dev/shm", "/run"] {
+            let path = Path::new(base);
+            if !path.exists() {
+                continue;
+            }
+            let Ok(magic) = filesystem_magic(path) else {
+                continue;
+            };
+            if volatile_magic(magic) {
+                tested = true;
+                let staging = path.join("tinyapk-stage-test-not-created");
+                assert!(
+                    matches!(ensure_disk_staging(&staging), Err(LayerError::VolatileStaging(_)))
+                );
+            }
+        }
+        if !tested {
+            eprintln!("skip: no hay un tmpfs/ramfs real montado en /dev/shm ni /run");
+        }
     }
 
     fn gzip(data: &[u8]) -> Vec<u8> {
@@ -950,6 +1104,16 @@ mod tests {
             ("dotdot", ("../escape.txt", b"bad".as_slice(), 0o644, b'0', "")),
             ("abs-symlink", ("usr/bin/evil", b"".as_slice(), 0o777, b'2', "/etc/passwd")),
             ("protected", ("sbin/modprobe", b"bad".as_slice(), 0o755, b'0', "")),
+            (
+                "rel-protected-symlink",
+                (
+                    "usr/bin/probe",
+                    b"".as_slice(),
+                    0o777,
+                    b'2',
+                    "../../sbin/modprobe",
+                ),
+            ),
         ] {
             let apk_path = dir.join(format!("{label}.apk"));
             let pkg = synthetic_apk(&apk_path, &[entry]);
@@ -960,6 +1124,9 @@ mod tests {
             assert!(!dir.join("escape.txt").exists());
             if label == "abs-symlink" {
                 assert!(!dest.join("usr/bin/evil").exists());
+            }
+            if label == "rel-protected-symlink" {
+                assert!(!dest.join("usr/bin/probe").exists());
             }
         }
         let _ = fs::remove_dir_all(dir);
@@ -1004,7 +1171,9 @@ mod tests {
     fn package_build_failure_also_cleans_temp_dir() {
         let dir = unique_test_dir("cleanup");
         let staging = dir.join("staging");
-        let image = dir.join("layers/testpkg.sqfs");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let image = blocker.join("testpkg.sqfs");
         let apk_path = dir.join("testpkg.apk");
         let pkg = synthetic_apk(
             &apk_path,
@@ -1014,7 +1183,11 @@ mod tests {
             run_scripts: false,
             script_timeout: Duration::from_secs(5),
         };
-        let _ = build_package_layer_with(&pkg, &staging, &image, &options);
+        let result = build_package_layer_with(&pkg, &staging, &image, &options);
+        assert!(
+            result.is_err(),
+            "crear la imagen bajo un fichero debe fallar de verdad"
+        );
         let leftovers: Vec<_> = fs::read_dir(&staging)
             .unwrap()
             .filter_map(|entry| entry.ok())
@@ -1024,6 +1197,45 @@ mod tests {
             leftovers.is_empty(),
             "no deben quedar directorios temporales: {leftovers:?}"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn script_timeout_kills_process_group() {
+        let dir = unique_test_dir("timeout");
+        let pid_file = dir.join("child.pid");
+        let script = format!("echo $$ > '{}'; sleep 10", pid_file.display());
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.process_group(0);
+        let child = command.spawn().expect("/bin/sh debe existir");
+        let start = Instant::now();
+        let result = wait_with_timeout(child, Duration::from_millis(200), "script de prueba");
+        let error = result.expect_err("el script debe agotar el timeout");
+        assert!(error.to_string().contains("timeout"), "{error}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "el timeout no debe esperar al sleep completo"
+        );
+        if let Ok(text) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                let mut alive = true;
+                for _ in 0..20 {
+                    let rc = unsafe { libc::kill(pid, 0) };
+                    if rc != 0 {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(!alive, "el proceso {pid} del script debe estar muerto");
+            }
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

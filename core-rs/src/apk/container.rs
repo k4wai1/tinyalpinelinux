@@ -1409,7 +1409,7 @@ fn extract_tar_stream<R: Read>(mut stream: TarStream<R>, dest: &Path) -> Result<
                         entry.linkname
                     )));
                 }
-                if is_protected_path(&entry.linkname) {
+                if is_protected_symlink(&raw_name, &entry.linkname) {
                     return Err(ApkError::Format(format!(
                         "symlink apunta a ruta protegida: {raw_name} -> {}",
                         entry.linkname
@@ -1528,15 +1528,15 @@ pub fn is_protected_path(raw: &str) -> bool {
     }
 }
 
-/// True when a symlink entry at `entry_path` pointing to `linkname` would
-/// escape the staging root (absolute target or `..` climbing above the root).
-pub fn symlink_escapes(entry_path: &str, linkname: &str) -> bool {
+/// Resolve a symlink target relative to the symlink's own entry path.
+///
+/// Returns the normalized path inside the staging root (`None` when the link
+/// is absolute, malformed, or escapes the root with `..`).
+pub fn resolve_link_path(entry_path: &str, linkname: &str) -> Option<String> {
     if linkname.is_empty() || linkname.starts_with('/') || linkname.contains('\0') {
-        return true;
+        return None;
     }
-    let Some(normalized) = normalize_relative(entry_path) else {
-        return true;
-    };
+    let normalized = normalize_relative(entry_path)?;
     let mut stack: Vec<&str> = Vec::new();
     let mut parts: Vec<&str> = normalized.split('/').collect();
     if !parts.is_empty() {
@@ -1545,17 +1545,37 @@ pub fn symlink_escapes(entry_path: &str, linkname: &str) -> bool {
     stack.extend(parts);
     for component in Path::new(linkname).components() {
         match component {
-            Component::Normal(part) => stack.push(part.to_str().unwrap_or("")),
+            Component::Normal(part) => stack.push(part.to_str()?),
             Component::CurDir => {}
             Component::ParentDir => {
-                if stack.pop().is_none() {
-                    return true;
-                }
+                stack.pop()?;
             }
-            Component::RootDir | Component::Prefix(_) => return true,
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    false
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+/// True when a symlink entry at `entry_path` pointing to `linkname` would
+/// escape the staging root (absolute target or `..` climbing above the root).
+pub fn symlink_escapes(entry_path: &str, linkname: &str) -> bool {
+    resolve_link_path(entry_path, linkname).is_none()
+}
+
+/// True when a symlink at `entry_path` resolves to one of TinyAlpine's
+/// protected modprobe paths (relative targets are resolved first).
+pub fn is_protected_symlink(entry_path: &str, linkname: &str) -> bool {
+    if is_protected_path(linkname) {
+        return true;
+    }
+    match resolve_link_path(entry_path, linkname) {
+        Some(resolved) => is_protected_path(&resolved),
+        None => false,
+    }
 }
 
 fn parents_are_safe(dest: &Path, target: &Path) -> bool {
