@@ -549,6 +549,39 @@ run_smoke() {
     else
         echo "sv missing"
     fi
+    echo "--- stage-01: mode, modules, loaded drivers ---"
+    mode=$(sed -n 's/^tinyalpine\.mode=//p' /proc/cmdline | head -1)
+    echo "mode=${mode:-server}"
+    echo "module tree: $(ls -d /lib/modules/*/ 2>/dev/null | head -1)"
+    for f in /lib/modules/*/modules.alias /lib/modules/*/modules.dep; do
+        [ -f "$f" ] && echo "have $(basename "$f") ($(wc -l <"$f") lines)"
+    done
+    if command -v lsmod >/dev/null 2>&1; then
+        lsmod | awk 'NR>1{print $1}' | tr '\n' ' '; echo
+        for pat in 'snd' 'bluetooth' 'drm' 'bridge'; do
+            if lsmod | awk 'NR>1{print $1}' | grep -q "^$pat"; then
+                echo "LSDMOD_HAS: $pat"
+            else
+                echo "LSDMOD_ABSENT: $pat"
+            fi
+        done
+        if lsmod | grep -qE '^(r8169|e1000|e1000e|virtio_net)'; then
+            echo "LSDMOD_ETHERNET_OK"
+        else
+            echo "LSDMOD_ETHERNET_NONE"
+        fi
+    fi
+    echo "--- stage-01: exclusion rule blocks a module ---"
+    echo "r8169" > /etc/tinyalpine/module-exclusions.conf
+    if modprobe r8169 2>&1 | grep -q 'excluido'; then
+        echo "EXCLUSION_BLOCKED"
+    else
+        modprobe r8169 2>&1 | head -2
+        echo "EXCLUSION_NOT_ENFORCED"
+    fi
+    rm -f /etc/tinyalpine/module-exclusions.conf
+    echo "--- zramctl ---"
+    zramctl 2>&1 || true
     echo "--- sound ---"
     for c in /sys/class/sound/card[0-9]*; do
         [ -e "$c" ] && echo "card: $(basename "$c") $(cat "$c/id" 2>/dev/null)"
