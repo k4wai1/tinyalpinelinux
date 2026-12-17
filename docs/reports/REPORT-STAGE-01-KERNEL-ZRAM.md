@@ -98,3 +98,13 @@ SMOKE_DONE
 - Árbol de módulos disponible vía las capas SquashFS (0 MB descomprimidos).
 - Modo server: sin `snd*`, `bluetooth`, `drm` ni `bridge`; driver Ethernet cargado.
 - La exclusión de `r8169` bloquea `modprobe r8169`.
+
+### ISO final (`78cf761`)
+
+- `/ext`: `all-modules.sqfs` (6 MB), `firmware.sqfs` (15 MB), `root.sqfs`
+  (110 MB), docker, glibc y opencode.
+- `root.sqfs` ya no contiene `/lib/firmware` ni `/lib/modules` (mount directo
+  verificado); `sbin/modprobe -> modprobe-ta`, `modprobe.kmod -> ../bin/kmod`.
+- QEMU + KVM `-m 256M` modo server: `firmware.sqfs` montado como lowerdir,
+  zram0 zstd, `LSDMOD_ABSENT` snd/bluetooth/drm/bridge, `LSDMOD_ETHERNET_OK`,
+  `EXCLUSION_BLOCKED`, `SMOKE_DONE`.
