@@ -917,10 +917,18 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
         let tag = &package.repo_tag;
         let file_name = format!("{name}-{version}.apk");
         let dest = opts.cache.join(tag).join(&file_name);
-        if !dest.is_file() {
+        // A cached file is trusted only when its size matches the index
+        // (`S:`), so an interrupted download (0-byte or truncated) is fetched
+        // again instead of failing later with "failed to fill whole buffer".
+        let cached_ok = dest.is_file()
+            && (package.entry.size == 0
+                || fs::metadata(&dest).map(|meta| meta.len()).ok()
+                    == Some(package.entry.size));
+        if !cached_ok {
             if opts.offline {
+                let reason = if dest.is_file() { "está truncado" } else { "falta" };
                 return Err(format!(
-                    "modo offline: falta {} en la caché local; no se descarga",
+                    "modo offline: {reason} {} en la caché local; no se descarga",
                     dest.display()
                 ));
             }
