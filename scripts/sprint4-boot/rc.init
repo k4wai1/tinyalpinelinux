@@ -186,9 +186,21 @@ hostname tinyalpine 2>/dev/null || true
 setup_services
 start_runsvdir
 
+# SSH access: install root's authorized_keys from the read-only host share
+# (9p) when present. The key never goes on the kernel command line.
+provision_ssh_keys() {
+    [ -d /run/hostshare/ssh ] || return 0
+    [ -f /run/hostshare/ssh/authorized_keys ] || return 0
+    mkdir -p /root/.ssh
+    chmod 700 /root/.ssh
+    install -m 600 /run/hostshare/ssh/authorized_keys /root/.ssh/authorized_keys
+    echo "SSH_AUTHORIZED_KEYS_INSTALLED: $(wc -l </root/.ssh/authorized_keys) key(s)"
+}
+
 # Bring the network up and then start SSH (server profile). Wired interfaces
 # get DHCP; a Wi-Fi card is only touched when a wpa_supplicant config exists.
 bring_up_network() {
+    provision_ssh_keys
     for iface_path in /sys/class/net/*; do
         [ -e "$iface_path" ] || continue
         iface=$(basename "$iface_path")
@@ -217,7 +229,7 @@ bring_up_network() {
                 fi ;;
         esac
     done
-    if [ -S /run/service/dropbear/supervise/control ]; then
+    if [ -d /run/service/dropbear ]; then
         sv up dropbear >/dev/null 2>&1 && echo "SSHD_STARTED"
     fi
 }

@@ -311,6 +311,7 @@ BUILDER_IMAGE="${TINYALPINE_BUILDER_IMAGE:-alpine:3.22}"
 docker run --rm \
     "${MOUNTS[@]}" \
     -e HOME=/home/usb \
+    -e TINYALPINE_MODE="${TINYALPINE_MODE:-desktop}" \
     -w "$REPO" \
     "$BUILDER_IMAGE" \
     sh -c 'command -v bash >/dev/null 2>&1 || apk add --no-cache bash >/dev/null; exec bash "$0" "$@"' \

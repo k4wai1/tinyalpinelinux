@@ -33,6 +33,24 @@ fi
 rm -rf -- "$GR"
 mkdir -p "$GR"
 echo "[guest] installing packages"
+# TinyAlpine has two guest profiles:
+#   server  - headless: no compositor, no graphics/audio stack, no MangoWC.
+#          Just what boots, brings up the network and serves SSH.
+#   desktop - the full Wayland stack (MangoWC, foot, mesa, ALSA...).
+GUEST_MODE=${TINYALPINE_MODE:-}
+if [ -z "$GUEST_MODE" ] && [ -f "$W/mode" ]; then
+    GUEST_MODE=$(head -1 "$W/mode")
+fi
+GUEST_MODE=${GUEST_MODE:-desktop}
+
+if [ "$GUEST_MODE" = "server" ]; then
+    SERVER_PKGS="alpine-baselayout busybox-static musl alpine-keys kmod \
+        dropbear runit iw wpa_supplicant wireless-regdb iproute2 \
+        squashfs-tools ca-certificates curl eudev util-linux"
+    # shellcheck disable=SC2086
+    apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
+        $REPOS add --no-cache $SERVER_PKGS >/dev/null
+else
 # eudev + libinput-udev are required so wlroots' libinput backend can enumerate
 # /dev/input devices; without a running udevd libinput sees none.
 apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
@@ -47,6 +65,7 @@ apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
     pango cairo mesa mesa-egl mesa-gbm \
     libxkbcommon pixman libdrm pcre2 cjson libdisplay-info libliftoff \
     eudev-libs >/dev/null
+fi
 
 # Preconfigure the guest's own package sources: stable v3.22 main+community.
 # Edge stays commented so a runtime `apk add` cannot pull an incompatible
@@ -72,10 +91,17 @@ for tool in runsvdir sv runsv; do
     fi
 done
 missing=
-for bin in /usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
+if [ "$GUEST_MODE" = "server" ]; then
+    REQUIRED_BINS="/usr/sbin/iw /sbin/wpa_supplicant /usr/sbin/runsvdir \
+           /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates \
+           /usr/sbin/dropbear"
+else
+    REQUIRED_BINS="/usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
            /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/sbin/runsvdir \
            /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates \
-           /usr/bin/aplay /usr/bin/amixer /usr/sbin/alsactl /usr/sbin/dropbear; do
+           /usr/bin/aplay /usr/bin/amixer /usr/sbin/alsactl /usr/sbin/dropbear"
+fi
+for bin in $REQUIRED_BINS; do
     if [ ! -x "$GR$bin" ]; then
         echo "[guest] ERROR: missing executable: $bin" >&2
         missing=1
@@ -121,23 +147,29 @@ install -m755 "$CORE/init" "$GR/sbin/init"
 for b in tiny-sys tiny-persist tiny-apk tiny-net; do
     install -m755 "$CORE/$b" "$GR/usr/sbin/$b"
 done
-for b in tiny-launcher tiny-panel; do
-    install -m755 "$DESK/$b" "$GR/usr/bin/$b"
-done
+if [ "$GUEST_MODE" != "server" ]; then
+    for b in tiny-launcher tiny-panel; do
+        install -m755 "$DESK/$b" "$GR/usr/bin/$b"
+    done
+fi
 # MangoWC is mandatory: fail closed instead of shipping a non-functional stub.
 # CI downloads the real binary built by .github/workflows/build-artifacts.yml
 # (job `mango`) and passes it through build-unified-iso.sh --mango.
 MANGO_SRC=${TINYALPINE_MANGO:-$W/mango-build/mango}
-if [ ! -x "$MANGO_SRC" ]; then
+if [ "$GUEST_MODE" = "server" ]; then
+    echo "[guest] server profile: no MangoWC/desktop binaries"
+elif [ ! -x "$MANGO_SRC" ]; then
     echo "[guest] ERROR: mango binary not found or not executable: $MANGO_SRC" >&2
     echo "[guest] build it with scripts/sprint8/build-mango.sh or pass --mango FILE" >&2
     exit 1
+else
+    install -m755 "$MANGO_SRC" "$GR/usr/bin/mango"
 fi
-install -m755 "$MANGO_SRC" "$GR/usr/bin/mango"
 
 echo "[guest] overlay"
 cp -a "$W/rootfs-overlay/." "$GR/"
-chmod 755 "$GR/etc/tinyalpine/rc.init" "$GR/usr/bin/tinyalpine-session"
+chmod 755 "$GR/etc/tinyalpine/rc.init"
+[ -e "$GR/usr/bin/tinyalpine-session" ] && chmod 755 "$GR/usr/bin/tinyalpine-session" || true
 
 # Kernel modules travel in all-modules.sqfs (built by build-unified-iso.sh and
 # linked into /lib/modules/<ver> at boot), not inside root.sqfs, so they are not
