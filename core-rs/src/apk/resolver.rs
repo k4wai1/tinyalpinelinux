@@ -30,6 +30,9 @@ pub type Candidate = (usize, usize);
 
 /// Upper bound on recursive solver steps per resolution pass.
 const MAX_STEPS: usize = 250_000;
+/// Upper bound on candidates tried for one dependency before giving up, so a
+/// pathological provider list cannot blow up the backtracking search.
+const MAX_CANDIDATE_ATTEMPTS: usize = 256;
 /// Upper bound on `install_if` fixpoint rounds.
 const MAX_INSTALL_IF_ROUNDS: usize = 16;
 
@@ -170,6 +173,43 @@ impl<'a> Resolver<'a> {
         out
     }
 
+    /// Candidates ordered by OR alternative first, then by preference.
+    ///
+    /// `a,b` is a true OR group: every candidate of alternative `a` is tried
+    /// before any candidate of alternative `b`, so the first *satisfiable*
+    /// alternative wins (matching apk). Inside one alternative direct package
+    /// names are tried before virtual providers, and both are sorted by
+    /// repository priority, provider priority and version.
+    fn ranked_candidates(&self, dep: &Dependency, policy: RepoPolicy) -> Vec<Candidate> {
+        let mut out: Vec<Candidate> = Vec::new();
+        for alternative in dep.alternatives() {
+            let mut direct = Vec::new();
+            if let DepName::Package(name) = &alternative.name {
+                if let Some(list) = self.by_name.get(name) {
+                    direct.extend(list.iter().copied());
+                }
+            }
+            let mut provided = Vec::new();
+            if let Some(list) = self.by_provide.get(&alternative.name) {
+                provided.extend(list.iter().copied());
+            }
+            let keep = |candidate: &Candidate| {
+                self.repo_allowed(*candidate, policy)
+                    && matches_single(alternative, self.package(*candidate))
+            };
+            direct.retain(|candidate| keep(candidate));
+            provided.retain(|candidate| keep(candidate));
+            direct.sort_by(|left, right| self.candidate_order(*right, *left));
+            provided.sort_by(|left, right| self.candidate_order(*right, *left));
+            for candidate in direct.into_iter().chain(provided) {
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+            }
+        }
+        out
+    }
+
     /// Best candidate for `dep`, or `None` if none satisfies it.
     pub fn best_candidate(&self, dep: &Dependency, policy: RepoPolicy) -> Option<Candidate> {
         self.candidates(dep)
@@ -266,23 +306,16 @@ impl<'a> Resolver<'a> {
             return self.solve(policy, selection, rest, steps);
         }
 
-        let mut candidates: Vec<Candidate> = self
-            .candidates(dep)
-            .into_iter()
-            .filter(|&candidate| {
-                self.repo_allowed(candidate, policy)
-                    && matches_any(dep, self.package(candidate))
-            })
-            .collect();
-        candidates.sort_by(|left, right| self.candidate_order(*right, *left));
+        let candidates = self.ranked_candidates(dep, policy);
 
         if candidates.is_empty() {
-            let name_exists = match &dep.name {
+            let name_exists = dep.alternatives().any(|alternative| match &alternative.name {
                 DepName::Package(name) => {
-                    self.by_name.contains_key(name) || self.by_provide.contains_key(&dep.name)
+                    self.by_name.contains_key(name)
+                        || self.by_provide.contains_key(&alternative.name)
                 }
-                _ => self.by_provide.contains_key(&dep.name),
-            };
+                _ => self.by_provide.contains_key(&alternative.name),
+            });
             return Err(if name_exists {
                 ResolveError::VersionMismatch(dep.name.bare().to_string())
             } else {
@@ -291,7 +324,7 @@ impl<'a> Resolver<'a> {
         }
 
         let mut last_error = None;
-        for candidate in candidates {
+        for candidate in candidates.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
             if selection.chosen.contains(&candidate) {
                 continue;
             }
@@ -758,5 +791,114 @@ mod tests {
         req.policy = RepoPolicy::StableOnly;
         let result = resolver.resolve(&req).unwrap();
         assert_eq!(result.packages[0].entry.version.as_str(), "1.0-r0");
+    }
+
+    #[test]
+    fn resolves_or_group_using_first_satisfiable_alternative() {
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                pkg("b", "9.0-r0", &[], &[], Some(100)),
+                pkg("a", "1.0-r0", &[], &[], None),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["a,b"])).unwrap();
+        assert_eq!(result.packages.len(), 1);
+        assert_eq!(result.packages[0].entry.name, "a");
+    }
+
+    #[test]
+    fn resolves_or_group_falls_back_to_second_alternative() {
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![pkg("a", "1.0-r0", &[], &["missing"], None), pkg("b", "1.0-r0", &[], &[], None)],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["a,b"])).unwrap();
+        let names: Vec<_> = result.packages.iter().map(|p| p.entry.name.as_str()).collect();
+        assert_eq!(names, vec!["b"]);
+    }
+
+    #[test]
+    fn enforces_version_greater_or_equal() {
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                pkg("foo", "2.5-r0", &[], &[], None),
+                pkg("foo", "1.0-r0", &[], &[], None),
+                pkg("app", "1.0-r0", &[], &["foo>=2.0"], None),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["app"])).unwrap();
+        let names: Vec<_> = result.packages.iter().map(|p| p.entry.name.as_str()).collect();
+        assert_eq!(names, vec!["foo", "app"]);
+        assert_eq!(result.packages[0].entry.version.as_str(), "2.5-r0");
+    }
+
+    #[test]
+    fn enforces_version_ranges_and_exact() {
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                pkg("lib", "1.0-r0", &[], &[], None),
+                pkg("lib", "2.0-r0", &[], &[], None),
+                pkg("lib", "3.0-r0", &[], &[], None),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["lib>1.0", "lib<3.0"])).unwrap();
+        assert_eq!(result.packages.len(), 1);
+        assert_eq!(result.packages[0].entry.version.as_str(), "2.0-r0");
+        let result = resolver.resolve(&request(&["lib<=1.0-r0"])).unwrap();
+        assert_eq!(result.packages[0].entry.version.as_str(), "1.0-r0");
+        let result = resolver.resolve(&request(&["lib=3.0-r0"])).unwrap();
+        assert_eq!(result.packages[0].entry.version.as_str(), "3.0-r0");
+    }
+
+    #[test]
+    fn handles_dependency_cycle_without_looping() {
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                pkg("a", "1.0-r0", &[], &["b"], None),
+                pkg("b", "1.0-r0", &[], &["a"], None),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["a"])).unwrap();
+        assert_eq!(result.packages.len(), 2);
+        assert_eq!(result.packages[0].entry.name, "b");
+        assert_eq!(result.packages[1].entry.name, "a");
+    }
+
+    #[test]
+    fn backtracks_when_preferred_provider_fails() {
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                pkg("bad", "1.0-r0", &["virtual"], &["missing"], Some(10)),
+                pkg("good", "1.0-r0", &["virtual"], &[], Some(1)),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["virtual"])).unwrap();
+        assert_eq!(result.packages.len(), 1);
+        assert_eq!(result.packages[0].entry.name, "good");
+    }
+
+    #[test]
+    fn reports_unsatisfiable_missing_package() {
+        let repos = vec![repo("main", 10, vec![pkg("foo", "1.0-r0", &[], &[], None)])];
+        let resolver = Resolver::new(&repos);
+        let error = resolver.resolve(&request(&["foo", "ghost"])).unwrap_err();
+        assert_eq!(error, ResolveError::Unsatisfiable("ghost".into()));
     }
 }
