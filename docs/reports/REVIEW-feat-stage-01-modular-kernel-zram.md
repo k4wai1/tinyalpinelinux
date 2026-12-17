@@ -208,3 +208,144 @@ Con eso, el resto (config modular, ZRAM, SPDX, orden de arranque) ya está en
 buen estado y solo quedarían los NITs como tareas futuras.
 
 Review-Status: BLOCKED
+
+## Re-revisión ef2d0a7
+
+| Campo | Valor |
+|---|---|
+| Rama | `feat/stage-01-modular-kernel-zram` |
+| Commit auditado | `ef2d0a7` (diff `21850ff..ef2d0a7`) |
+| Base de la revisión anterior | `21850ff` |
+| Revisor | hy4 (solo lectura; sin QEMU ni builds) |
+| Fecha | 2026-12-17 |
+| Veredicto | **BLOCKED** (regresión nueva R1; B1–B3/B5 cerrados, B4 parcial) |
+
+### Estado de los bloqueantes anteriores
+
+- **B1 — CERRADO.** `core-rs/src/coldplug.rs:229-260` resuelve el modalias
+  parseando `modules.alias` (texto) con `alias_matches`/`resolve_modalias`, sin
+  `modprobe -R`; `run()` pasa el nombre de driver explícito a `modprobe`
+  (`coldplug.rs:375-387`), que en el initramfs es el `modprobe` de BusyBox y
+  sabe cargar por nombre desde `modules.dep`. Tests nuevos
+  `alias_matching_handles_wildcards` y
+  `modalias_resolves_to_drivers_from_modules_alias` (`coldplug.rs:470-490`).
+  Evidencia QEMU: `coldplug: loaded ahci …` y `3144 aliases`. Nota menor:
+  `alias_matches` (`coldplug.rs:200-224`) asume que el patrón no empieza por
+  `*` (el primer fragmento se exige como prefijo); los `modules.alias` reales
+  no suelen empezar por `*`, así que no bloquea.
+- **B2 — CERRADO.** `load_exclusions(&[PathBuf])` (`coldplug.rs:184-197`) y
+  `read_modules_alias` (`coldplug.rs:250-260`) recorren `/` + capas
+  `lower_base/*`; `run()` construye `roots` con `/` y
+  `read_dir_sorted(lower_base)` (`coldplug.rs:352-355`). `boot_mode` en
+  `core-rs/src/bin/init.rs:422-441` hace lo mismo con
+  `/run/tinyalpine/lower`. `prepare_lowers` monta cada extensión en
+  `/run/tinyalpine/lower/NN-nombre` (`init.rs:600-614`), donde está
+  `root.sqfs` con `etc/...`. El log QEMU muestra `0 exclusions` porque los
+  ficheros por defecto solo tienen comentarios; el smoke de stage 2 prueba el
+  bloqueo con `r8169` (`EXCLUSION_BLOCKED`).
+- **B3 — CERRADO en instalación, pero introduce R1.** `modprobe-ta:39` hace
+  `exec /bin/busybox modprobe "$@"` y `assemble-guest-root.sh:180-185` lo
+  instala como `/sbin/modprobe` (mueve el de kmod a `/sbin/modprobe.kmod`).
+  `/bin/busybox` existe en el guest (`assemble-guest-root.sh:170-176`), y el
+  smoke de QEMU demuestra `EXCLUSION_BLOCKED` a través del wrapper. Ver R1 por
+  la pérdida de opciones de kmod.
+- **B4 — PARCIAL.** Jerarquía corregida:
+  `scripts/sprint7/build-unified-iso.sh:197-214` empaqueta
+  `lib/modules/<ver>` y `lib/firmware`, y `assemble-guest-root.sh:180-185`
+  conserva la ruta estándar. Evidencia QEMU:
+  `coldplug: firmware from /run/tinyalpine/lower/01-root/lib/firmware` y
+  `module tree: /lib/modules/6.18.67-tinyalpine/`. **Pero no se eliminó la
+  duplicación** que pedía el arreglo: `assemble-guest-root.sh:146-167` sigue
+  copiando el árbol completo (`.ko.zst` descomprimidos) a `root.sqfs` y
+  `apk` ya deja `/lib/firmware` en `root.sqfs`; por tanto
+  `all-modules.sqfs` y `firmware.sqfs` son extensiones redundantes que
+  duplican peso en la ISO (el log QEMU ni siquiera los usa: enlaza desde
+  `01-root`). No rompe el arranque, pero B4 no está cerrado del todo.
+- **B5 — CERRADO.** `scripts/sprint4-boot/rc.init:497-510` lee
+  `tinyalpine.mode=` de `/proc/cmdline` (o `/etc/tinyalpine/mode`) y solo
+  llama `wifi_setup` en `desktop` y `sound_setup` en `desktop` o con
+  `tinyalpine.audio=1`. Evidencia QEMU: `WIFI_DISABLED: mode=server` y
+  `SOUND_DISABLED: mode=server`, `LSDMOD_ABSENT: snd/bluetooth/drm/bridge`.
+  `wifi_setup`/`sound_setup` no se invocan en ningún otro punto del árbol.
+
+### Regresión nueva (bloqueante)
+
+**R1 — `/sbin/modprobe` pasa a BusyBox y rompe `modprobe -R` (Wi-Fi de
+escritorio) y opciones de kmod.**
+`scripts/sprint4-boot/assemble-guest-root.sh:180-185` reemplaza el
+`/sbin/modprobe` de kmod por un symlink a `modprobe-ta`, que termina en
+`exec /bin/busybox modprobe "$@"` (`iso-builder/rootfs-overlay/sbin/modprobe-ta:39`).
+BusyBox `modprobe` **no soporta** `-R`/`--resolve-alias` (ni las directivas
+`install`/`remove`/`softdep` de `modprobe.d`, ni opciones como `-d`/`-C` de
+kmod). Sin embargo `scripts/sprint4-boot/rc.init:367` (introducido en sprint8)
+sigue haciendo:
+
+```sh
+for drv in $(modprobe -R "$m" 2>/dev/null); do
+```
+
+Al resolver `modprobe` por `PATH` (`/sbin` antes que `/bin`), ahora se ejecuta
+`modprobe-ta` → BusyBox `modprobe -R`, que falla y no devuelve drivers; la
+autodetección Wi-Fi de `desktop` (`wifi_setup`) deja de cargar el driver por
+modalias. El `/sbin/modprobe.kmod` movido en `assemble-guest-root.sh:182`
+queda sin usar. Antes de esta rama ese camino usaba el `modprobe` de kmod
+(el paquete `kmod` está instalado en `assemble-guest-root.sh:40`) y sí
+funcionaba. Es una regresión funcional respecto a sprint8, además de perder
+la semántica de kmod para `install`/`remove`.
+
+Arreglo sugerido: que `modprobe-ta` delegue en `/sbin/modprobe.kmod` (kmod)
+en lugar de BusyBox, o al menos reconozca las opciones de consulta (`-R`,
+`-D`/`--show-depends`, etc.) y las pase a `modprobe.kmod`; alternativamente,
+sustituir `modprobe -R` en `rc.init:367` por resolución directa de
+`modules.alias` como ya hace Rust. Si se mantiene BusyBox como backend, hay
+que eliminar el uso de `-R` en `rc.init`.
+
+### NITs: estado
+
+- **N1 CERRADO:** `CONFIG_FB=y` (`kernel/configs/tinyalpine.config:234`).
+- **N7 CERRADO:** SPDX en `REPORT-STAGE-01-KERNEL-ZRAM.md:3`.
+- **N2 PARCIAL:** Rust distingue exacto vs prefijo `*`
+  (`coldplug.rs:172-179`), pero `modprobe-ta:18-24` sigue haciendo
+  `sub(/\*$/,"",e)` + `index(n,e)==1` (siempre prefijo), de modo que una
+  entrada plana `e1000` bloquea también `e1000e` en carga bajo demanda y no
+  coincide con `module-exclusions.conf:3` ni con el coldplug. Además el
+  comentario del test `coldplug.rs:451` menciona `r8169_foo` pero no lo
+  asevera.
+- **N3 PARCIAL:** el informe sigue afirmando `modprobe -R` en
+  `REPORT-STAGE-01-KERNEL-ZRAM.md:42-43`, "Ethernet (clase PCI `0x02`)"
+  (`:44`, la clasificación es por prefijo de nombre) y "15 tests OK"
+  (`:38`, son 17: 11 en `init.rs` + 6 en `coldplug.rs`, como sí dice `:62`).
+- **N4:** `ModuleClass::Container` se usa en `classify`/tests, pero
+  `Profile::server`/`desktop` mantienen `container:false`
+  (`coldplug.rs:67-78`), así que coldplug nunca carga bridge/veth.
+- **N5:** sigue la línea muerta `[ -d "$lower/lib/modules" ] || true`
+  (`rc.init:464`).
+- **N6:** `mount_extra_images` sigue dentro del bloque de hooks
+  (`rc.init:494-496`).
+- **N8:** `/etc/tinyalpine/mode` sigue sin generarse en ningún script; el
+  perfil solo es alcanzable por `tinyalpine.mode=`. `boot_mode` de Rust y el
+  gate de `rc.init` mantienen ese fallback inútil.
+- **N9/N10:** sin cambios (initramfs sin `nvme`; `link_tree` usa
+  `target.exists()`).
+
+### Validación de esta re-revisión
+
+- Revisión estática de `git diff 21850ff..ef2d0a7` y de los ficheros
+  completos afectados.
+- `sh -n` de `modprobe-ta`, `rc.init`, `assemble-guest-root.sh`; `bash -n` de
+  `build-unified-iso.sh` y `kernel/build.sh`: OK.
+- Recuento de tests: `core-rs/src/bin/init.rs` 11 + `coldplug.rs` 6 = 17.
+- Trazado de `modprobe`/`modprobe.kmod`/`-R` en todo el árbol (único uso de
+  `-R` en `rc.init:367`).
+- **No** se ejecutó QEMU ni builds (reglas del encargo).
+
+### Veredicto
+
+B1, B2, B3 (instalación), B5 y los NITs N1/N7 están resueltos; la evidencia
+QEMU+KVM de `ef2d0a7` es coherente con el código para el modo `server`. Sin
+embargo, R1 es una regresión funcional nueva (Wi-Fi de `desktop` vía
+`modprobe -R` y pérdida de kmod tras el wrapper) y B4 dejó pendiente la
+eliminación de la duplicación de módulos/firmware. Por ello no es apta para
+merge todavía.
+
+Review-Status: BLOCKED

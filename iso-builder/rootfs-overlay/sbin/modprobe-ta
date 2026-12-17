@@ -5,8 +5,8 @@
 # exclusions before delegating to the real modprobe.
 #
 # Usage: modprobe-ta [-options] MODULE ...
-# Excluded modules (see below) are refused with exit code 1 and a message,
-# so a device hotplug or a user cannot load them by accident.
+# A plain entry matches the module exactly; an entry ending in `*` matches
+# every module with that prefix. Excluded modules are refused with exit 1.
 
 EXCLUSIONS="/etc/modprobe.d/tinyalpine-blacklist.conf /etc/tinyalpine/module-exclusions.conf"
 
@@ -19,8 +19,11 @@ excluded_entry() {
             NF {
                 e = $1
                 if (e == "blacklist") e = $2
-                sub(/\*$/, "", e)
-                if (e != "" && index(n, e) == 1) { print e; exit }
+                if (e == "") next
+                if (substr(e, length(e)) == "*") {
+                    p = substr(e, 1, length(e) - 1)
+                    if (p != "" && index(n, p) == 1) { print e; exit }
+                } else if (n == e) { print e; exit }
             }'
     done
 }
@@ -36,4 +39,9 @@ for arg in "$@"; do
             fi ;;
     esac
 done
+# Delegate to kmod's real modprobe (kept as modprobe.kmod by the guest root) so
+# -R/install/softdep and every other option keep working.
+if [ -x /sbin/modprobe.kmod ]; then
+    exec /sbin/modprobe.kmod "$@"
+fi
 exec /bin/busybox modprobe "$@"

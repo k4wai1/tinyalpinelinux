@@ -138,33 +138,9 @@ echo "[guest] overlay"
 cp -a "$W/rootfs-overlay/." "$GR/"
 chmod 755 "$GR/etc/tinyalpine/rc.init" "$GR/usr/bin/tinyalpine-session"
 
-# Kernel modules for hardware hotplug at runtime (Wi-Fi drivers, firmware
-# helpers...). init-media.sh already loads what the initramfs carries; here the
-# full module tree lands in /lib/modules/$(uname -r) so busybox modprobe can
-# resolve modules.alias/modules.dep after switch_root. .ko.zst is decompressed
-# because modprobe/insmod cannot read zstd-compressed modules.
-MODULES_SRC=${TINYALPINE_MODULES_DIR:-}
-if [ -n "$MODULES_SRC" ] && [ -d "$MODULES_SRC" ]; then
-    ver_dir=$(find "$MODULES_SRC" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
-    if [ -n "$ver_dir" ]; then
-        dest_root="$GR/lib/modules/$ver_dir"
-        mkdir -p "$dest_root"
-        ( cd "$MODULES_SRC/$ver_dir" && find . -type f ) | while read -r rel; do
-            src="$MODULES_SRC/$ver_dir/$rel"
-            case "$rel" in
-                *.ko.zst)
-                    dst="$dest_root/${rel%.zst}"
-                    mkdir -p "$(dirname "$dst")"
-                    zstd -dc "$src" > "$dst" 2>/dev/null || true ;;
-                *.ko|modules.dep|modules.alias|modules.builtin|modules.order|modules.devname|modules.softdep)
-                    dst="$dest_root/$rel"
-                    mkdir -p "$(dirname "$dst")"
-                    cp "$src" "$dst" ;;
-            esac
-        done
-        echo "[guest] kernel modules: $(find "$dest_root" -name '*.ko' | wc -l) modules in /lib/modules/$ver_dir"
-    fi
-fi
+# Kernel modules travel in all-modules.sqfs (built by build-unified-iso.sh and
+# linked into /lib/modules/<ver> at boot), not inside root.sqfs, so they are not
+# duplicated here.
 
 echo "[guest] busybox applets"
 if [ -f "$GR/bin/busybox.static" ]; then
@@ -175,10 +151,12 @@ else
     cp /bin/busybox "$GR/bin/busybox"
 fi
 chmod 755 "$GR/bin/busybox"
-# modprobe-ta is the on-demand loader that honours the exclusions; install it
-# as /sbin/modprobe so every caller goes through it (it execs busybox modprobe).
+# modprobe-ta is the on-demand loader that honours the exclusions. Install it
+# as /sbin/modprobe (kmod's real binary is kept as modprobe.kmod and the
+# wrapper execs it, so -R/install/softdep keep working).
 if [ -x "$GR/sbin/modprobe-ta" ]; then
-    if [ -e "$GR/sbin/modprobe" ] || [ -L "$GR/sbin/modprobe" ]; then
+    if [ -e "$GR/sbin/modprobe" ] && [ ! -e "$GR/sbin/modprobe.kmod" ] \
+       && [ "$(readlink -f "$GR/sbin/modprobe" 2>/dev/null)" != "$GR/sbin/modprobe-ta" ]; then
         mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.kmod" 2>/dev/null || true
     fi
     ln -sfn modprobe-ta "$GR/sbin/modprobe"

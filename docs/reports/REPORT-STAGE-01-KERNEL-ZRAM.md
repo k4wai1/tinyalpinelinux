@@ -35,13 +35,15 @@
   - tamaño = 50 % de `MemTotal` (antes 25 %), mismos topes y alineación.
   - `swapon` con `SWAP_FLAG_PREFER | 100` para que zram gane a cualquier swap de disco.
   - prefiere `/dev/zram0` si está libre (antes `hot_add` daba `zram1`).
-  - test actualizado (`zram_size_is_half_capped_and_aligned`, 15 tests OK).
+  - test actualizado (`zram_size_is_half_capped_and_aligned`; 17 tests OK).
 
 ## Coldplug y exclusiones (`core-rs/src/coldplug.rs`)
 
-- Recorre `/sys/bus/{pci,usb}/devices/*/modalias`, resuelve el driver con
-  `modprobe -R` y lo carga con `modprobe` solo si el perfil lo permite.
-- `server`: almacenamiento, HID y Ethernet (clase PCI `0x02`). Sin Wi-Fi, DRM,
+- Recorre `/sys/bus/{pci,usb}/devices/*/modalias`, resuelve el driver con un
+  glob en Rust sobre `modules.alias` (`resolve_modalias`, sin depender de
+  `modprobe -R`) y lo carga con `modprobe` solo si el perfil lo permite.
+- `server`: almacenamiento, HID y Ethernet (drivers de la familia de tarjetas
+  de red cableadas, p. ej. `r8169`, `e1000`). Sin Wi-Fi, DRM,
   audio, Bluetooth ni módulos de contenedores.
 - `desktop`: además Wi-Fi y DRM. Audio/Bluetooth extras siguen apagados.
 - Perfil: `tinyalpine.mode=server|desktop` en cmdline, luego

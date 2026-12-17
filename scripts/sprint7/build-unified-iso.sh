@@ -189,9 +189,9 @@ mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
 
 # all-modules.sqfs: the full module tree (modules.alias/dep for modprobe) as a
 # read-only SquashFS under lib/modules/<ver>, so coldplug can load drivers
-# without unpacking them into RAM. firmware.sqfs: lib/firmware from the guest
-# root, if present. Both are mounted as extensions (lowerdirs), so they must
-# keep the standard layout instead of a bare directory.
+# without unpacking them into RAM. firmware.sqfs: the firmware tree under
+# lib/firmware. Both are mounted as extensions (lowerdirs), so they keep the
+# standard layout; root.sqfs does not carry them (no duplication).
 mkdir -p "$W/out"
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
@@ -212,6 +212,8 @@ if [ -d "$FIRMWARE_DIR" ] && [ -n "$(ls -A "$FIRMWARE_DIR" 2>/dev/null)" ]; then
     mksquashfs "$W/firmware-image" "$W/out/firmware.sqfs" -comp zstd \
         -all-root -no-xattrs -processors 1 -noappend >/dev/null
     echo "firmware.sqfs: $(stat -c %s "$W/out/firmware.sqfs") bytes"
+    # The firmware lives in firmware.sqfs now; drop the copy from root.sqfs.
+    rm -rf "$W/guest-root/lib/firmware"
 fi
 
 if [ -n "$ROOT" ]; then
