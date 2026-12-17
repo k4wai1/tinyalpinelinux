@@ -355,9 +355,8 @@ fn read_gzip_member_stream(file: &mut File, start: u64) -> Result<(GzipMember, u
                     file.seek(SeekFrom::Start(chunk_start + read as u64))?;
                     file.read_exact(&mut trailer[available..])?;
                 }
-                let expected_crc = u32::from_le_bytes([
-                    trailer[0], trailer[1], trailer[2], trailer[3],
-                ]);
+                let expected_crc =
+                    u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
                 let expected_size =
                     u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
                 if crc32(&out) != expected_crc {
@@ -395,11 +394,7 @@ fn skip_nul_stream(file: &mut File, mut offset: u64) -> Result<u64> {
     }
 }
 
-fn hash_file_range<D: Digest>(
-    path: &Path,
-    range: &Range<usize>,
-    hasher: &mut D,
-) -> Result<()> {
+fn hash_file_range<D: Digest>(path: &Path, range: &Range<usize>, hasher: &mut D) -> Result<()> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(range.start as u64))?;
     let mut remaining = range.len();
@@ -836,21 +831,11 @@ impl PkgInfo {
                 "commit" => commit = value.to_string(),
                 "maintainer" => maintainer = value.to_string(),
                 "license" => license = value.to_string(),
-                "provides" => provides.extend(
-                    value
-                        .split_whitespace()
-                        .filter_map(Provides::parse),
-                ),
-                "depend" => depend.extend(
-                    value
-                        .split_whitespace()
-                        .filter_map(Dependency::parse),
-                ),
-                "install_if" => install_if.extend(
-                    value
-                        .split_whitespace()
-                        .filter_map(Dependency::parse),
-                ),
+                "provides" => provides.extend(value.split_whitespace().filter_map(Provides::parse)),
+                "depend" => depend.extend(value.split_whitespace().filter_map(Dependency::parse)),
+                "install_if" => {
+                    install_if.extend(value.split_whitespace().filter_map(Dependency::parse))
+                }
                 "replaces" => replaces.extend(value.split_whitespace().map(str::to_string)),
                 "replaces_priority" => replaces_priority = value.parse().ok(),
                 "triggers" => triggers.extend(value.split_whitespace().map(str::to_string)),
@@ -946,8 +931,7 @@ impl ApkContainer {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         let (signature_member, signature_end) = read_gzip_member_stream(&mut file, 0)?;
-        let (control_member, control_end) =
-            read_gzip_member_stream(&mut file, signature_end)?;
+        let (control_member, control_end) = read_gzip_member_stream(&mut file, signature_end)?;
 
         let data_start = control_end;
         if data_start + 2 > file_len {
@@ -964,9 +948,8 @@ impl ApkContainer {
 
         let signature = parse_signature(&signature_member.data)?;
         let control = parse_control(&control_member.data)?;
-        let control_checksum =
-            Checksum::sha1(&sha1_file_range(path, &control_member.compressed)?)
-                .ok_or_else(|| ApkError::Checksum("SHA-1 interno".into()))?;
+        let control_checksum = Checksum::sha1(&sha1_file_range(path, &control_member.compressed)?)
+            .ok_or_else(|| ApkError::Checksum("SHA-1 interno".into()))?;
         let data_range = data_start as usize..file_len as usize;
         let data_sha256 = sha256_file_range(path, &data_range)?;
         let datahash_matches = control
@@ -995,9 +978,7 @@ impl ApkContainer {
         validate_key_name(&signature.key_name)?;
         let key_path = keys_dir.join(&signature.key_name);
         if !key_path.is_file() {
-            return Ok(SignatureStatus::KeyMissing(
-                key_path.display().to_string(),
-            ));
+            return Ok(SignatureStatus::KeyMissing(key_path.display().to_string()));
         }
         let pem = fs::read_to_string(&key_path)?;
         let key = parse_rsa_public_key(&pem)?;
@@ -1247,9 +1228,7 @@ pub fn verify_index_signature(index_path: &Path, keys_dir: &Path) -> Result<Sign
     validate_key_name(&signature.key_name)?;
     let key_path = keys_dir.join(&signature.key_name);
     if !key_path.is_file() {
-        return Ok(SignatureStatus::KeyMissing(
-            key_path.display().to_string(),
-        ));
+        return Ok(SignatureStatus::KeyMissing(key_path.display().to_string()));
     }
     let pem = fs::read_to_string(&key_path)?;
     let key = parse_rsa_public_key(&pem)?;
@@ -1359,16 +1338,19 @@ fn extract_tar_stream<R: Read>(mut stream: TarStream<R>, dest: &Path) -> Result<
                     }
                 }
                 fs::create_dir_all(&target)?;
-                apply_metadata(&target, &TarHeader {
-                    name: entry.name.clone(),
-                    mode: entry.mode,
-                    uid: entry.uid,
-                    gid: entry.gid,
-                    size: entry.size,
-                    mtime: entry.mtime,
-                    typeflag: entry.typeflag,
-                    linkname: entry.linkname.clone(),
-                });
+                apply_metadata(
+                    &target,
+                    &TarHeader {
+                        name: entry.name.clone(),
+                        mode: entry.mode,
+                        uid: entry.uid,
+                        gid: entry.gid,
+                        size: entry.size,
+                        mtime: entry.mtime,
+                        typeflag: entry.typeflag,
+                        linkname: entry.linkname.clone(),
+                    },
+                );
                 report.dirs += 1;
             }
             b'0' | 0 => {
@@ -1391,16 +1373,19 @@ fn extract_tar_stream<R: Read>(mut stream: TarStream<R>, dest: &Path) -> Result<
                 }
                 out.flush()?;
                 drop(out);
-                apply_metadata(&target, &TarHeader {
-                    name: entry.name.clone(),
-                    mode: entry.mode,
-                    uid: entry.uid,
-                    gid: entry.gid,
-                    size: entry.size,
-                    mtime: entry.mtime,
-                    typeflag: entry.typeflag,
-                    linkname: entry.linkname.clone(),
-                });
+                apply_metadata(
+                    &target,
+                    &TarHeader {
+                        name: entry.name.clone(),
+                        mode: entry.mode,
+                        uid: entry.uid,
+                        gid: entry.gid,
+                        size: entry.size,
+                        mtime: entry.mtime,
+                        typeflag: entry.typeflag,
+                        linkname: entry.linkname.clone(),
+                    },
+                );
                 report.files += 1;
                 report.bytes += copied;
             }
@@ -1524,10 +1509,11 @@ pub const PROTECTED_PATHS: &[&str] = &[
 
 /// True when `raw` refers to one of TinyAlpine's protected modprobe paths.
 ///
-/// The staging tree is mounted at `/`, so an absolute target (`/sbin/modprobe`)
-/// is the same path as its relative form and is normalized the same way.
+/// The staging tree is mounted at `/`, so an absolute target (`/sbin/modprobe`,
+/// also with repeated slashes) is the same path as its relative form and is
+/// normalized the same way.
 pub fn is_protected_path(raw: &str) -> bool {
-    let raw = raw.strip_prefix('/').unwrap_or(raw);
+    let raw = raw.trim_start_matches('/');
     match normalize_relative(raw) {
         Some(path) => PROTECTED_PATHS.iter().any(|protected| *protected == path),
         None => false,

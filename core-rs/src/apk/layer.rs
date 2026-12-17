@@ -462,15 +462,23 @@ fn unescape_mount_field(field: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 3 < bytes.len() {
-            let octal = &field[index + 1..index + 4];
-            if let Ok(code) = u8::from_str_radix(octal, 8) {
-                out.push(code as char);
-                index += 4;
-                continue;
+            let octal = &bytes[index + 1..index + 4];
+            if octal.iter().all(u8::is_ascii_digit) {
+                let digits = std::str::from_utf8(octal).unwrap_or_default();
+                if let Ok(code) = u8::from_str_radix(digits, 8) {
+                    out.push(code as char);
+                    index += 4;
+                    continue;
+                }
             }
         }
-        out.push(bytes[index] as char);
-        index += 1;
+        // Copy the whole UTF-8 character, never a single byte.
+        let ch = field[index..]
+            .chars()
+            .next()
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        out.push(ch);
+        index += ch.len_utf8();
     }
     out
 }
@@ -715,7 +723,12 @@ pub fn build_package_layer(
     staging_root: &Path,
     image: &Path,
 ) -> Result<PackageLayerReport> {
-    build_package_layer_with(package, staging_root, image, &PackageBuildOptions::from_env())
+    build_package_layer_with(
+        package,
+        staging_root,
+        image,
+        &PackageBuildOptions::from_env(),
+    )
 }
 
 /// Same as [`build_package_layer`] with explicit options and env-driven
@@ -777,7 +790,12 @@ pub fn build_package_layers(
         let name = safe_image_component(&package.control.pkginfo.pkgname);
         let version = safe_image_component(package.control.pkginfo.pkgver.as_str());
         let image = image_dir.join(format!("{name}-{version}.sqfs"));
-        reports.push(build_package_layer_with(package, staging_root, &image, options)?);
+        reports.push(build_package_layer_with(
+            package,
+            staging_root,
+            &image,
+            options,
+        )?);
     }
     Ok(reports)
 }
@@ -877,11 +895,7 @@ pub fn build_layer_with_options(
 
 /// Run the package's `.post-install` and `.trigger` scripts inside a chroot of
 /// `root`. The scripts execute as root in the isolated staging tree.
-fn run_package_scripts(
-    package: &ApkContainer,
-    root: &Path,
-    timeout: Duration,
-) -> Result<()> {
+fn run_package_scripts(package: &ApkContainer, root: &Path, timeout: Duration) -> Result<()> {
     let scripts = &package.control.scripts;
     if let Some(body) = &scripts.post_install {
         run_script_in_chroot(root, ".tinyapk-post-install", body, timeout)?;
@@ -918,7 +932,10 @@ fn run_script_in_chroot(
         let mut command = Command::new("/bin/sh");
         command.arg(format!("/{script_name}"));
         command.env_clear();
-        command.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        command.env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
         command.env("HOME", "/root");
         command.env("TMPDIR", "/tmp");
         command.env("LC_ALL", "C");
@@ -1017,8 +1034,8 @@ fn run_command(argv: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::apk::container::{
-        is_protected_path, is_protected_symlink, resolve_link_path, safe_join,
-        symlink_escapes, ApkContainer,
+        is_protected_path, is_protected_symlink, resolve_link_path, safe_join, symlink_escapes,
+        ApkContainer,
     };
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -1077,7 +1094,9 @@ mod tests {
         let spec = layer("base", 0);
         let argv = spec.mksquashfs_argv(Path::new("/var/lib/tinyapk/staging/base"));
         assert_eq!(argv[0], "mksquashfs");
-        assert!(argv.windows(2).any(|pair| pair[0] == "-comp" && pair[1] == "zstd"));
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair[0] == "-comp" && pair[1] == "zstd"));
         assert!(argv.iter().any(|arg| arg == "-all-root"));
         assert!(argv.iter().any(|arg| arg == "-noappend"));
     }
@@ -1111,9 +1130,12 @@ mod tests {
 
         assert!(is_protected_path("sbin/modprobe"));
         assert!(is_protected_path("/sbin/modprobe"));
+        assert!(is_protected_path("//sbin/modprobe"));
         assert!(is_protected_path("./usr/lib/kmod/modprobe"));
         assert!(is_protected_path("etc/tinyalpine/module-exclusions.conf"));
-        assert!(is_protected_path("etc/modprobe.d/tinyalpine-blacklist.conf"));
+        assert!(is_protected_path(
+            "etc/modprobe.d/tinyalpine-blacklist.conf"
+        ));
         assert!(!is_protected_path("usr/bin/modprobe"));
 
         assert!(!symlink_escapes("usr/bin/evil", "/etc/passwd"));
@@ -1164,9 +1186,8 @@ tmpfs /run tmpfs rw 0 0
         let plain = "/dev/sr0 /media iso9660 ro 0 0\ntmpfs /run tmpfs rw 0 0\n";
         assert_eq!(overlay_upper_from_mounts(plain, Path::new("/media")), None);
         // The deepest overlay mountpoint wins.
-        let nested = format!(
-            "{mounts}data /var overlay rw,upperdir=/data/upper,workdir=/data/work 0 0\n"
-        );
+        let nested =
+            format!("{mounts}data /var overlay rw,upperdir=/data/upper,workdir=/data/work 0 0\n");
         assert_eq!(
             overlay_upper_from_mounts(&nested, Path::new("/var/cache/apk")),
             Some(PathBuf::from("/data/upper"))
@@ -1175,9 +1196,15 @@ tmpfs /run tmpfs rw 0 0
 
     #[test]
     fn mount_fields_are_unescaped() {
-        assert_eq!(unescape_mount_field("/mnt/with\\040space"), "/mnt/with space");
+        assert_eq!(
+            unescape_mount_field("/mnt/with\\040space"),
+            "/mnt/with space"
+        );
         assert_eq!(unescape_mount_field("plain/path"), "plain/path");
         assert_eq!(unescape_mount_field("back\\134slash"), "back\\slash");
+        // Multibyte UTF-8 and a non-octal escape must not panic or mojibake.
+        assert_eq!(unescape_mount_field("/mnt/ñandú"), "/mnt/ñandú");
+        assert_eq!(unescape_mount_field("/mnt/\\9x"), "/mnt/\\9x");
         let mounts =
             "rootfs /mnt/with\\040space overlay rw,upperdir=/run/up\\040per,workdir=/w 0 0\n";
         assert_eq!(
@@ -1188,11 +1215,13 @@ tmpfs /run tmpfs rw 0 0
 
     #[test]
     fn volatile_staging_error_names_the_flags() {
-        let message = volatile_staging_error("/var/cache/apk/tinyapk/staging", "tmpfs")
-            .to_string();
+        let message = volatile_staging_error("/var/cache/apk/tinyapk/staging", "tmpfs").to_string();
         assert!(message.contains("--stage"), "{message}");
         assert!(message.contains("TINYAPK_STAGE_DIR"), "{message}");
-        assert!(message.contains("TINYAPK_ALLOW_VOLATILE_STAGING=1"), "{message}");
+        assert!(
+            message.contains("TINYAPK_ALLOW_VOLATILE_STAGING=1"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1211,9 +1240,10 @@ tmpfs /run tmpfs rw 0 0
             if volatile_magic(magic) {
                 tested = true;
                 let staging = path.join("tinyapk-stage-test-not-created");
-                assert!(
-                    matches!(ensure_disk_staging(&staging), Err(LayerError::VolatileStaging(_)))
-                );
+                assert!(matches!(
+                    ensure_disk_staging(&staging),
+                    Err(LayerError::VolatileStaging(_))
+                ));
             }
         }
         if !tested {
@@ -1227,13 +1257,7 @@ tmpfs /run tmpfs rw 0 0
         encoder.finish().unwrap()
     }
 
-    fn tar_block(
-        name: &str,
-        size: usize,
-        mode: u32,
-        typeflag: u8,
-        linkname: &str,
-    ) -> [u8; 512] {
+    fn tar_block(name: &str, size: usize, mode: u32, typeflag: u8, linkname: &str) -> [u8; 512] {
         let mut block = [0u8; 512];
         let name_bytes = name.as_bytes();
         let name_len = name_bytes.len().min(100);
@@ -1301,21 +1325,30 @@ tmpfs /run tmpfs rw 0 0
     fn extracts_normal_entry_and_rejects_unsafe_entries() {
         let dir = unique_test_dir("extract");
         let apk_path = dir.join("normal.apk");
-        let pkg = synthetic_apk(
-            &apk_path,
-            &[("usr/bin/hello", b"hi\n", 0o755, b'0', "")],
-        );
+        let pkg = synthetic_apk(&apk_path, &[("usr/bin/hello", b"hi\n", 0o755, b'0', "")]);
         let dest = dir.join("out");
         let report = pkg.extract_data_to_staging(&dest).unwrap();
         assert_eq!(report.files, 1);
         assert_eq!(fs::read(dest.join("usr/bin/hello")).unwrap(), b"hi\n");
 
         for (label, entry) in [
-            ("dotdot", ("../escape.txt", b"bad".as_slice(), 0o644, b'0', "")),
-            ("protected", ("sbin/modprobe", b"bad".as_slice(), 0o755, b'0', "")),
+            (
+                "dotdot",
+                ("../escape.txt", b"bad".as_slice(), 0o644, b'0', ""),
+            ),
+            (
+                "protected",
+                ("sbin/modprobe", b"bad".as_slice(), 0o755, b'0', ""),
+            ),
             (
                 "abs-protected-symlink",
-                ("usr/bin/evil", b"".as_slice(), 0o777, b'2', "/sbin/modprobe"),
+                (
+                    "usr/bin/evil",
+                    b"".as_slice(),
+                    0o777,
+                    b'2',
+                    "/sbin/modprobe",
+                ),
             ),
             (
                 "rel-protected-symlink",
@@ -1349,7 +1382,13 @@ tmpfs /run tmpfs rw 0 0
         let apk_path = dir.join("abs-symlink.apk");
         let pkg = synthetic_apk(
             &apk_path,
-            &[("etc/ssl1.1/cert.pem", b"".as_slice(), 0o777, b'2', "/etc/ssl/cert.pem")],
+            &[(
+                "etc/ssl1.1/cert.pem",
+                b"".as_slice(),
+                0o777,
+                b'2',
+                "/etc/ssl/cert.pem",
+            )],
         );
         let dest = dir.join("out-abs-symlink");
         let report = pkg.extract_data_to_staging(&dest).unwrap();
@@ -1371,10 +1410,7 @@ tmpfs /run tmpfs rw 0 0
         let staging = dir.join("staging");
         let image = dir.join("layers/testpkg.sqfs");
         let apk_path = dir.join("testpkg.apk");
-        let pkg = synthetic_apk(
-            &apk_path,
-            &[("usr/bin/hello", b"hi\n", 0o755, b'0', "")],
-        );
+        let pkg = synthetic_apk(&apk_path, &[("usr/bin/hello", b"hi\n", 0o755, b'0', "")]);
         let options = PackageBuildOptions {
             run_scripts: false,
             script_timeout: Duration::from_secs(5),
@@ -1417,10 +1453,7 @@ tmpfs /run tmpfs rw 0 0
         fs::write(&blocker, b"not a directory").unwrap();
         let image = blocker.join("testpkg.sqfs");
         let apk_path = dir.join("testpkg.apk");
-        let pkg = synthetic_apk(
-            &apk_path,
-            &[("usr/bin/hello", b"hi\n", 0o755, b'0', "")],
-        );
+        let pkg = synthetic_apk(&apk_path, &[("usr/bin/hello", b"hi\n", 0o755, b'0', "")]);
         let options = PackageBuildOptions {
             run_scripts: false,
             script_timeout: Duration::from_secs(5),

@@ -33,9 +33,7 @@
 #[path = "../apk/mod.rs"]
 mod apk;
 
-use apk::container::{
-    read_index_text, verify_index_signature, ApkContainer, SignatureStatus,
-};
+use apk::container::{read_index_text, verify_index_signature, ApkContainer, SignatureStatus};
 use apk::index::{parse_apkindex, DepName, Dependency, IndexEntry};
 use apk::layer::{build_layer, cleanup_stale_staging, ensure_disk_staging, LayerBuildReport};
 use apk::modes::{
@@ -573,11 +571,7 @@ fn dependency_images_for(package: &str, primary: &Path) -> Vec<PathBuf> {
         .iter()
         .filter(|resolved| resolved.entry.name != base_name)
         .filter_map(|resolved| {
-            info_image(
-                &opts,
-                &resolved.entry.name,
-                resolved.entry.version.as_str(),
-            )
+            info_image(&opts, &resolved.entry.name, resolved.entry.version.as_str())
         })
         .filter(|path| path.is_file() && path != primary)
         .collect();
@@ -596,10 +590,8 @@ fn default_package_image(cache: &Path, package: &str) -> PathBuf {
 
 fn layer_names(dir: &Path) -> Vec<String> {
     let manifest = read_image_manifest(dir);
-    let manifest_files: BTreeSet<String> = manifest
-        .iter()
-        .map(|record| record.file.clone())
-        .collect();
+    let manifest_files: BTreeSet<String> =
+        manifest.iter().map(|record| record.file.clone()).collect();
     let mut names: BTreeSet<String> = manifest
         .into_iter()
         .filter(|record| dir.join(&record.file).is_file())
@@ -765,17 +757,20 @@ fn loop_backing_mount(image: &Path) -> Option<String> {
         if !name.starts_with("loop") {
             continue;
         }
-        let Ok(backing) = fs::read_to_string(format!("/sys/block/{name}/loop/backing_file"))
-        else {
+        let Ok(backing) = fs::read_to_string(format!("/sys/block/{name}/loop/backing_file")) else {
             continue;
         };
-        if Path::new(backing.trim()) == target {
+        let backing = Path::new(backing.trim());
+        let backing = fs::canonicalize(backing).unwrap_or_else(|_| backing.to_path_buf());
+        if backing == target {
             loops.push(name);
         }
     }
     if loops.is_empty() {
         return None;
     }
+    // Only a real mount blocks deletion: an attached-but-unmounted loop keeps
+    // the inode alive by itself and is not in use.
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
     for record in parse_mounts(&mounts) {
         let source = record
@@ -789,10 +784,11 @@ fn loop_backing_mount(image: &Path) -> Option<String> {
             return Some(record.mountpoint);
         }
     }
-    loops.first().map(|name| format!("/dev/{name}"))
+    None
 }
 
-fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {    let mut points: Vec<String> = parse_mounts(mounts_text)
+fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {
+    let mut points: Vec<String> = parse_mounts(mounts_text)
         .into_iter()
         .filter(|record| mount_matches_package(record, package))
         .map(|record| record.mountpoint)
@@ -886,8 +882,8 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
         .collect();
     for token in &opts.positionals {
         let token = token.trim();
-        let dependency = Dependency::parse(token)
-            .ok_or_else(|| format!("paquete inválido: {token:?}"))?;
+        let dependency =
+            Dependency::parse(token).ok_or_else(|| format!("paquete inválido: {token:?}"))?;
         validate_package_name(&package_name(token))?;
         requested.push(dependency);
     }
@@ -922,11 +918,14 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
         // again instead of failing later with "failed to fill whole buffer".
         let cached_ok = dest.is_file()
             && (package.entry.size == 0
-                || fs::metadata(&dest).map(|meta| meta.len()).ok()
-                    == Some(package.entry.size));
+                || fs::metadata(&dest).map(|meta| meta.len()).ok() == Some(package.entry.size));
         if !cached_ok {
             if opts.offline {
-                let reason = if dest.is_file() { "está truncado" } else { "falta" };
+                let reason = if dest.is_file() {
+                    "está truncado"
+                } else {
+                    "falta"
+                };
                 return Err(format!(
                     "modo offline: {reason} {} en la caché local; no se descarga",
                     dest.display()
@@ -935,7 +934,10 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
             download(&package.download_url, &dest)?;
         }
         let container = ApkContainer::open(&dest).map_err(|e| e.to_string())?;
-        match container.verify_signature(&opts.keys).map_err(|e| e.to_string())? {
+        match container
+            .verify_signature(&opts.keys)
+            .map_err(|e| e.to_string())?
+        {
             SignatureStatus::Verified => {}
             SignatureStatus::Missing => {
                 if opts.require_signature {
@@ -995,9 +997,18 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     for (name, version, image, _, report) in built {
         publish_package_image(&layers_dir, &name, &version)?;
         for stale in package_images(&opts, &name) {
-            if stale != image && stale.is_file() {
-                let _ = fs::remove_file(&stale);
+            if stale == image || !stale.is_file() {
+                continue;
             }
+            // Keep an old image that another package still loop-mounts.
+            if let Some(holder) = loop_backing_mount(&stale) {
+                eprintln!(
+                    "tiny-apk: se conserva {} (versión anterior aún montada en {holder})",
+                    stale.display()
+                );
+                continue;
+            }
+            let _ = fs::remove_file(&stale);
         }
         println!(
             "imagen '{name}-{version}': paquete {}, {} ficheros, {} bytes, imagen {} ({} bytes)",
@@ -1119,9 +1130,8 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
                         image.display()
                     ));
                 }
-                fs::remove_file(&image).map_err(|error| {
-                    format!("no se pudo eliminar {}: {error}", image.display())
-                })?;
+                fs::remove_file(&image)
+                    .map_err(|error| format!("no se pudo eliminar {}: {error}", image.display()))?;
                 println!("imagen eliminada: {}", image.display());
                 removed_images += 1;
             }
@@ -1176,8 +1186,9 @@ fn parse_world_entries(text: &str) -> Result<Vec<(usize, String, Dependency)>, S
         }
         let dependency = Dependency::parse(line)
             .ok_or_else(|| format!("world inválida en línea {}: {line:?}", index + 1))?;
-        valid_world_name(&dependency.name.bare())
-            .map_err(|error| format!("world inválida en línea {}: {line:?} ({error})", index + 1))?;
+        valid_world_name(&dependency.name.bare()).map_err(|error| {
+            format!("world inválida en línea {}: {line:?} ({error})", index + 1)
+        })?;
         entries.push((index + 1, line.to_string(), dependency));
     }
     Ok(entries)
@@ -1216,7 +1227,10 @@ fn reverse_dependents(
         let dependency = Dependency::parse(name)?;
         let (repo_index, package_index) =
             resolver.best_candidate(&dependency, RepoPolicy::AllowEdge, arch)?;
-        Some((name.to_string(), indexes[repo_index].packages[package_index].clone()))
+        Some((
+            name.to_string(),
+            indexes[repo_index].packages[package_index].clone(),
+        ))
     };
 
     let mut installed_entries: BTreeMap<String, IndexEntry> = BTreeMap::new();
@@ -1249,7 +1263,10 @@ fn reverse_dependents(
                 .or_else(|| {
                     dependency.alternatives().find_map(|alternative| {
                         let bare = alternative.name.bare();
-                        targets.iter().find(|target| target.as_str() == bare).cloned()
+                        targets
+                            .iter()
+                            .find(|target| target.as_str() == bare)
+                            .cloned()
                     })
                 });
             let Some(target) = hit else {
@@ -1341,10 +1358,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         return Err("falta la consulta de búsqueda".into());
     };
     let indexes = load_indexes(&opts)?;
-    let entries: Vec<IndexEntry> = indexes
-        .into_iter()
-        .flat_map(|repo| repo.packages)
-        .collect();
+    let entries: Vec<IndexEntry> = indexes.into_iter().flat_map(|repo| repo.packages).collect();
     let hits = search::search(&entries, query, 20);
     if hits.is_empty() {
         println!("sin resultados para {query:?}");
@@ -1385,7 +1399,9 @@ fn cmd_mode(args: &[String]) -> Result<(), String> {
                 .positionals
                 .get(1)
                 .and_then(|value| LifecycleMode::parse(value))
-                .ok_or_else(|| "modo inválido (usa onboot|ondemand|ephemeral|offline)".to_string())?;
+                .ok_or_else(|| {
+                    "modo inválido (usa onboot|ondemand|ephemeral|offline)".to_string()
+                })?;
             let packages = &opts.positionals[2..];
             if packages.is_empty() {
                 return Err("mode set requiere al menos un paquete".into());
@@ -1431,10 +1447,7 @@ fn cmd_onboot(args: &[String]) -> Result<(), String> {
         table.set(package, LifecycleMode::OnBoot);
     }
     table.save(&path)?;
-    println!(
-        "{} paquete(s) marcados como onboot",
-        opts.positionals.len()
-    );
+    println!("{} paquete(s) marcados como onboot", opts.positionals.len());
     Ok(())
 }
 
@@ -1574,10 +1587,7 @@ fn ensure_mountpoint(path: &Path) -> Result<(), String> {
                 }
             }
             _ => {
-                return Err(format!(
-                    "punto de montaje inválido: {}",
-                    path.display()
-                ));
+                return Err(format!("punto de montaje inválido: {}", path.display()));
             }
         }
     }
@@ -1677,9 +1687,8 @@ fn merged_library_path(
     }
 }
 
-fn run_argv(argv: &[String]) -> Result<(), String> {    let (program, args) = argv
-        .split_first()
-        .ok_or_else(|| "argv vacío".to_string())?;
+fn run_argv(argv: &[String]) -> Result<(), String> {
+    let (program, args) = argv.split_first().ok_or_else(|| "argv vacío".to_string())?;
     let status = Command::new(program)
         .args(args)
         .status()
@@ -1825,10 +1834,10 @@ fn parse_run_args(args: &[String], default_state: &Path) -> Result<RunArgs, Stri
             }
             "--extensions" => {
                 index += 1;
-                extensions = Some(PathBuf::from(
-                    args.get(index)
-                        .ok_or_else(|| "--extensions requiere una ruta".to_string())?,
-                ));
+                extensions =
+                    Some(PathBuf::from(args.get(index).ok_or_else(|| {
+                        "--extensions requiere una ruta".to_string()
+                    })?));
             }
             "--dry-run" => dry_run = true,
             other if other.starts_with("--") => {
@@ -1958,10 +1967,10 @@ fn parse_glibc_args(args: &[String]) -> Result<GlibcArgs, String> {
             }
             "--extensions" => {
                 index += 1;
-                extensions = Some(PathBuf::from(
-                    args.get(index)
-                        .ok_or_else(|| "--extensions requiere una ruta".to_string())?,
-                ));
+                extensions =
+                    Some(PathBuf::from(args.get(index).ok_or_else(|| {
+                        "--extensions requiere una ruta".to_string()
+                    })?));
             }
             "--dry-run" => dry_run = true,
             other if other.starts_with("--") => {
@@ -2143,7 +2152,8 @@ impl ApkTui {
     }
 
     fn selected_entry(&self) -> Option<&IndexEntry> {
-        self.selected_index().and_then(|index| self.entries.get(index))
+        self.selected_index()
+            .and_then(|index| self.entries.get(index))
     }
 
     fn push_log(&mut self, text: String) {
@@ -2242,7 +2252,8 @@ impl ApkTui {
             }
             KeyCode::Char(ch) if !ch.is_control() => {
                 self.filter.start();
-                self.filter.handle(KeyEvent::new(KeyCode::Char(ch), key.modifiers));
+                self.filter
+                    .handle(KeyEvent::new(KeyCode::Char(ch), key.modifiers));
                 self.refilter();
             }
             _ => {}
@@ -2355,7 +2366,9 @@ fn draw(frame: &mut Frame, state: &mut ApkTui) {
                 Block::default()
                     .title(" detalle ")
                     .borders(Borders::ALL)
-                    .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)),
+                    .border_style(
+                        ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+                    ),
             )
             .wrap(Wrap { trim: true }),
         chunks[2],
@@ -2383,10 +2396,7 @@ fn draw(frame: &mut Frame, state: &mut ApkTui) {
 fn cmd_tui(args: &[String]) -> Result<(), String> {
     let opts = Options::parse(args)?;
     let indexes = load_indexes(&opts)?;
-    let entries: Vec<IndexEntry> = indexes
-        .into_iter()
-        .flat_map(|repo| repo.packages)
-        .collect();
+    let entries: Vec<IndexEntry> = indexes.into_iter().flat_map(|repo| repo.packages).collect();
     let path = modes_path(&opts);
     let table = ModeTable::load(&path)?;
     let mut state = ApkTui::new(entries, table, path);
@@ -2432,8 +2442,9 @@ fn update_world(path: &Path, packages: &[String], add: bool) -> Result<usize, St
         let Some(dependency) = Dependency::parse(line) else {
             return Err(format!("world inválida en línea {}: {line:?}", index + 1));
         };
-        valid_world_name(&dependency.name.bare())
-            .map_err(|error| format!("world inválida en línea {}: {line:?} ({error})", index + 1))?;
+        valid_world_name(&dependency.name.bare()).map_err(|error| {
+            format!("world inválida en línea {}: {line:?} ({error})", index + 1)
+        })?;
         entries.insert(package_name(line), line.to_string());
     }
     let mut changed = 0;
@@ -2453,8 +2464,7 @@ fn update_world(path: &Path, packages: &[String], add: bool) -> Result<usize, St
                 // Keep an existing version pin when adding the bare name, but
                 // let `pkg` and `!pkg` replace each other: they are opposite
                 // constraints, not the same world entry.
-                Some(existing)
-                    if trimmed == name && existing.starts_with('!') == new_conflict => {}
+                Some(existing) if trimmed == name && existing.starts_with('!') == new_conflict => {}
                 Some(_) | None => {
                     entries.insert(name, trimmed.to_string());
                     changed += 1;
@@ -2546,9 +2556,7 @@ fn is_series(segment: &str) -> bool {
         return false;
     };
     !rest.is_empty()
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.')
+        && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
         && rest.chars().any(|c| c.is_ascii_digit())
 }
 
@@ -2696,14 +2704,10 @@ impl Options {
                 "--mode" => {
                     let value = next(&mut iter, arg)?;
                     let mode = LifecycleMode::parse(&value).ok_or_else(|| {
-                        format!(
-                            "modo inválido {value:?} (usa onboot|ondemand|ephemeral)"
-                        )
+                        format!("modo inválido {value:?} (usa onboot|ondemand|ephemeral)")
                     })?;
                     if !mode.is_mount_mode() {
-                        return Err(
-                            "--mode solo acepta onboot|ondemand|ephemeral".to_string()
-                        );
+                        return Err("--mode solo acepta onboot|ondemand|ephemeral".to_string());
                     }
                     options.mode = Some(mode);
                 }
@@ -2732,10 +2736,7 @@ impl Options {
     }
 }
 
-fn next<'a>(
-    iter: &mut impl Iterator<Item = &'a String>,
-    flag: &str,
-) -> Result<String, String> {
+fn next<'a>(iter: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<String, String> {
     iter.next()
         .cloned()
         .ok_or_else(|| format!("{flag} requiere un valor"))
@@ -2800,8 +2801,7 @@ mod tests {
         let offline = Options::parse(&["--offline".to_string(), "foo".to_string()]).unwrap();
         assert!(offline.offline);
         assert_eq!(offline.positionals, vec!["foo"]);
-        let unsigned =
-            Options::parse(&["--allow-unsigned".to_string()]).unwrap();
+        let unsigned = Options::parse(&["--allow-unsigned".to_string()]).unwrap();
         assert!(!unsigned.require_signature);
     }
 
@@ -2831,18 +2831,14 @@ mod tests {
         assert!(parsed.dry_run);
         assert_eq!(parsed.command, vec!["/usr/bin/firefox", "--safe-mode"]);
 
-        let default_cmd = parse_lifecycle_args(
-            &["tool".to_string()],
-            Path::new("/var/lib/tinyapk"),
-        )
-        .unwrap();
+        let default_cmd =
+            parse_lifecycle_args(&["tool".to_string()], Path::new("/var/lib/tinyapk")).unwrap();
         assert_eq!(default_cmd.command, vec!["/bin/sh"]);
         assert!(parse_lifecycle_args(&[], Path::new("/x")).is_err());
-        assert!(parse_lifecycle_args(
-            &["tool".to_string(), "extra".to_string()],
-            Path::new("/x")
-        )
-        .is_err());
+        assert!(
+            parse_lifecycle_args(&["tool".to_string(), "extra".to_string()], Path::new("/x"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2878,7 +2874,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let pkgs = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
-        assert_eq!(update_world(&path, &pkgs(&["tree", "jq"]), true).unwrap(), 2);
+        assert_eq!(
+            update_world(&path, &pkgs(&["tree", "jq"]), true).unwrap(),
+            2
+        );
         // Re-adding the same packages changes nothing.
         assert_eq!(update_world(&path, &pkgs(&["tree"]), true).unwrap(), 0);
         assert_eq!(update_world(&path, &pkgs(&["tree"]), false).unwrap(), 1);
@@ -2901,22 +2900,17 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "tiny-apk-{label}-{}-{serial}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("tiny-apk-{label}-{}-{serial}", std::process::id()))
     }
 
     #[test]
     fn add_mode_flag_parses_and_defaults_to_onboot() {
         let defaults = Options::parse(&args(&["firefox"])).unwrap();
         assert_eq!(defaults.mode, None);
-        let ondemand =
-            Options::parse(&args(&["--mode", "ondemand", "docker"])).unwrap();
+        let ondemand = Options::parse(&args(&["--mode", "ondemand", "docker"])).unwrap();
         assert_eq!(ondemand.mode, Some(LifecycleMode::OnDemand));
         assert_eq!(ondemand.positionals, vec!["docker"]);
-        let ephemeral =
-            Options::parse(&args(&["--mode", "ephemeral", "firefox"])).unwrap();
+        let ephemeral = Options::parse(&args(&["--mode", "ephemeral", "firefox"])).unwrap();
         assert_eq!(ephemeral.mode, Some(LifecycleMode::Ephemeral));
         // offline is a resolution policy, not a mount mode.
         assert!(Options::parse(&args(&["--mode", "offline", "x"])).is_err());
@@ -2956,11 +2950,7 @@ mod tests {
         // A command is mandatory and must follow `--`.
         assert!(parse_run_args(&args(&["firefox"]), Path::new("/x")).is_err());
         assert!(parse_run_args(&args(&["firefox", "--"]), Path::new("/x")).is_err());
-        assert!(parse_run_args(
-            &args(&["firefox", "/usr/bin/firefox"]),
-            Path::new("/x")
-        )
-        .is_err());
+        assert!(parse_run_args(&args(&["firefox", "/usr/bin/firefox"]), Path::new("/x")).is_err());
         assert!(parse_run_args(
             &args(&["firefox", "extra", "--", "/bin/true"]),
             Path::new("/x")
@@ -3033,7 +3023,8 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_propagate_through_the_helper() {        assert_eq!(propagated_exit_code(0), 0);
+    fn exit_codes_propagate_through_the_helper() {
+        assert_eq!(propagated_exit_code(0), 0);
         assert_eq!(propagated_exit_code(7), 7);
         assert_eq!(propagated_exit_code(255), 255);
         assert_eq!(propagated_exit_code(-1), 1);
@@ -3166,7 +3157,10 @@ mod tests {
         );
         assert!(image_stem_matches_package("firefox-120.0-r0", "firefox"));
         assert!(!image_stem_matches_package("firefox-120.0-r0", "fire"));
-        assert!(!image_stem_matches_package("firefox-120.0-r0", "firefox-120.0"));
+        assert!(!image_stem_matches_package(
+            "firefox-120.0-r0",
+            "firefox-120.0"
+        ));
         // Prefix collision: `foo-2-1.0-r0` belongs to package `foo-2`, not
         // `foo`, even though the suffix after `foo-` starts with a digit.
         assert!(!image_stem_matches_package("foo-2-1.0-r0", "foo"));
@@ -3320,15 +3314,9 @@ mod tests {
         assert!(stored.contains("busybox>=1.36"));
         assert!(stored.contains("firefox~120.0"));
         assert!(stored.contains("# pin"));
-        assert_eq!(
-            update_world(&path, &pkgs(&["jq>=1.7"]), true).unwrap(),
-            1
-        );
+        assert_eq!(update_world(&path, &pkgs(&["jq>=1.7"]), true).unwrap(), 1);
         assert!(fs::read_to_string(&path).unwrap().contains("jq>=1.7"));
-        assert_eq!(
-            update_world(&path, &pkgs(&["busybox"]), false).unwrap(),
-            1
-        );
+        assert_eq!(update_world(&path, &pkgs(&["busybox"]), false).unwrap(), 1);
         assert!(!fs::read_to_string(&path).unwrap().contains("busybox"));
         assert!(update_world(&path, &pkgs(&["bad token"]), true).is_err());
 
@@ -3353,9 +3341,7 @@ mod tests {
     }
 
     fn test_index_entry(name: &str, depends: &str) -> IndexEntry {
-        let checksum = apk::index::Checksum::sha1(&[0u8; 20])
-            .unwrap()
-            .encode();
+        let checksum = apk::index::Checksum::sha1(&[0u8; 20]).unwrap().encode();
         let mut record = format!(
             "C:{checksum}\nP:{name}\nV:1.0-r0\nA:x86_64\nS:10\nI:10\nT:t\nU:u\n\
              L:MIT\no:o\nm:m\nt:0\nc:c\n"
@@ -3366,11 +3352,7 @@ mod tests {
         parse_apkindex(&record).into_iter().next().unwrap()
     }
 
-    fn test_index_entry_with_provides(
-        name: &str,
-        depends: &str,
-        provides: &[&str],
-    ) -> IndexEntry {
+    fn test_index_entry_with_provides(name: &str, depends: &str, provides: &[&str]) -> IndexEntry {
         let mut entry = test_index_entry(name, depends);
         entry.provides = provides
             .iter()
@@ -3401,8 +3383,8 @@ mod tests {
             ],
         }];
         let installed = pkgs(&[
-            "root", "lib", "libz", "other", "tool", "cmdtool", "libpc", "pcdep", "alt1",
-            "orapp", "provider",
+            "root", "lib", "libz", "other", "tool", "cmdtool", "libpc", "pcdep", "alt1", "orapp",
+            "provider",
         ]);
         assert_eq!(
             reverse_dependents(&pkgs(&["lib"]), &installed, &indexes, "x86_64"),
@@ -3432,8 +3414,10 @@ mod tests {
         assert!(reverse_dependents(&pkgs(&["alt1"]), &with_alt2, &indexes, "x86_64").is_empty());
         // Conflicts (`!lib`) are not dependents.
         assert!(reverse_dependents(&pkgs(&["root"]), &installed, &indexes, "x86_64").is_empty());
-        assert!(Options::parse(&args(&["--force", "del", "lib"]))
-            .unwrap()
-            .force);
+        assert!(
+            Options::parse(&args(&["--force", "del", "lib"]))
+                .unwrap()
+                .force
+        );
     }
 }
