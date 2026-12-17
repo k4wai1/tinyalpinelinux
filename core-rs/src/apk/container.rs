@@ -1004,27 +1004,191 @@ impl ApkContainer {
         Ok(SignatureStatus::Verified)
     }
 
-    /// Decompress the data member to a temporary file **on disk**, then extract
-    /// its entries into `staging`.
+    /// Stream the data member from the `.apk` and extract its entries into
+    /// `staging` one by one.
+    ///
+    /// The compressed data member is decoded directly from the container on
+    /// disk (`GzDecoder` over a bounded reader); regular file payloads are
+    /// copied in 64 KiB blocks with [`io::copy`]. Neither the `.apk`, the
+    /// decompressed tar nor any individual file is ever loaded into RAM.
     pub fn extract_data_to_staging(&self, staging: &Path) -> Result<ExtractionReport> {
         fs::create_dir_all(staging)?;
-        let temp_tar = staging.join(".tinyapk-data.tar");
-        let _ = fs::remove_file(&temp_tar);
+        let mut source = File::open(&self.path)?;
+        source.seek(SeekFrom::Start(self.data_range.start as u64))?;
+        let limited = source.take(self.data_range.len() as u64);
+        let decoder = GzDecoder::new(limited);
+        let stream = TarStream::new(decoder);
+        extract_tar_stream(stream, staging)
+    }
+}
 
-        let result = (|| -> Result<ExtractionReport> {
-            let mut source = File::open(&self.path)?;
-            source.seek(SeekFrom::Start(self.data_range.start as u64))?;
-            let limited = source.take(self.data_range.len() as u64);
-            let mut decoder = GzDecoder::new(limited);
-            let mut tar_file = File::create(&temp_tar)?;
-            io::copy(&mut decoder, &mut tar_file)?;
-            tar_file.flush()?;
-            drop(tar_file);
-            extract_tar_file(&temp_tar, staging)
-        })();
+/// Streaming tar reader: yields one entry at a time without buffering payloads.
+///
+/// `next_entry` returns a [`StreamEntry`] whose [`Read`] implementation exposes
+/// only the payload of that entry (bounded by its `size`). Unread payload and
+/// tar padding are skipped lazily before the next header is read.
+pub struct TarStream<R: Read> {
+    reader: R,
+    remaining: u64,
+    padding: u64,
+    long_name: Option<String>,
+    long_link: Option<String>,
+    pax: BTreeMap<String, String>,
+    done: bool,
+}
 
-        let _ = fs::remove_file(&temp_tar);
-        result
+/// One entry yielded by [`TarStream`]. Its payload can be read as a stream via
+/// the [`Read`] trait; reading past `size` returns EOF.
+pub struct StreamEntry<'a, R: Read> {
+    /// Entry path.
+    pub name: String,
+    /// Permission bits.
+    pub mode: u32,
+    /// Owner uid.
+    pub uid: u32,
+    /// Owner gid.
+    pub gid: u32,
+    /// Payload size in bytes.
+    pub size: u64,
+    /// Modification time (unix seconds).
+    pub mtime: i64,
+    /// Tar type flag (`0`, `5`, `2`, `1`, …).
+    pub typeflag: u8,
+    /// Link target for symlinks/hardlinks.
+    pub linkname: String,
+    reader: &'a mut R,
+    remaining: &'a mut u64,
+}
+
+impl<R: Read> Read for StreamEntry<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if *self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = std::cmp::min(buf.len() as u64, *self.remaining) as usize;
+        let read = self.reader.read(&mut buf[..limit])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "payload tar truncado",
+            ));
+        }
+        *self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+impl<R: Read> TarStream<R> {
+    /// Wrap a tar byte stream.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            padding: 0,
+            long_name: None,
+            long_link: None,
+            pax: BTreeMap::new(),
+            done: false,
+        }
+    }
+
+    fn finish_current(&mut self) -> Result<()> {
+        if self.remaining > 0 {
+            let mut sink = io::sink();
+            let copied = io::copy(&mut (&mut self.reader).take(self.remaining), &mut sink)?;
+            if copied != self.remaining {
+                return Err(ApkError::Format("payload tar truncado".into()));
+            }
+            self.remaining = 0;
+        }
+        if self.padding > 0 {
+            let mut pad = [0u8; 512];
+            let len = self.padding as usize;
+            self.reader.read_exact(&mut pad[..len])?;
+            self.padding = 0;
+        }
+        Ok(())
+    }
+
+    /// Read the next entry header. Returns `None` at the end-of-archive marker.
+    pub fn next_entry(&mut self) -> Result<Option<StreamEntry<'_, R>>> {
+        if self.done {
+            return Ok(None);
+        }
+        self.finish_current()?;
+        loop {
+            let mut block = [0u8; 512];
+            let mut first = [0u8; 1];
+            self.reader.read_exact(&mut first)?;
+            if first[0] == 0 {
+                block[0] = 0;
+                let mut rest = [0u8; 511];
+                match self.reader.read_exact(&mut rest) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                block[1..].copy_from_slice(&rest);
+                if block.iter().all(|&b| b == 0) {
+                    self.done = true;
+                    return Ok(None);
+                }
+            } else {
+                block[0] = first[0];
+                self.reader.read_exact(&mut block[1..])?;
+            }
+            let mut header = TarHeader::parse(&block)?;
+            if matches!(header.typeflag, b'L' | b'K' | b'x' | b'g') {
+                let payload = read_small_bytes(&mut self.reader, header.size)?;
+                let pad = padding_for(header.size);
+                if pad > 0 {
+                    let mut discard = [0u8; 512];
+                    self.reader.read_exact(&mut discard[..pad as usize])?;
+                }
+                match header.typeflag {
+                    b'L' => self.long_name = Some(cstr_trim(&payload)),
+                    b'K' => self.long_link = Some(cstr_trim(&payload)),
+                    b'x' => self.pax.extend(parse_pax(&payload)),
+                    b'g' => {}
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            apply_overrides(
+                &mut header,
+                &mut self.long_name,
+                &mut self.long_link,
+                &mut self.pax,
+            );
+            self.remaining = header.size;
+            self.padding = padding_for(header.size);
+            let reader = &mut self.reader;
+            let remaining = &mut self.remaining;
+            return Ok(Some(StreamEntry {
+                name: header.name,
+                mode: header.mode,
+                uid: header.uid,
+                gid: header.gid,
+                size: header.size,
+                mtime: header.mtime,
+                typeflag: header.typeflag,
+                linkname: header.linkname,
+                reader,
+                remaining,
+            }));
+        }
+    }
+}
+
+fn padding_for(size: u64) -> u64 {
+    let rem = size % 512;
+    if rem == 0 {
+        0
+    } else {
+        512 - rem
     }
 }
 
@@ -1163,78 +1327,29 @@ pub struct ExtractionReport {
     pub bytes: u64,
 }
 
-/// Stream a tar file from disk into `dest`.
-fn extract_tar_file(tar_path: &Path, dest: &Path) -> Result<ExtractionReport> {
-    let mut file = File::open(tar_path)?;
+/// Stream a tar archive into `dest`, enforcing path safety on every entry.
+fn extract_tar_stream<R: Read>(mut stream: TarStream<R>, dest: &Path) -> Result<ExtractionReport> {
     let mut report = ExtractionReport::default();
-    let mut long_name: Option<String> = None;
-    let mut long_link: Option<String> = None;
-    let mut pax: BTreeMap<String, String> = BTreeMap::new();
 
-    loop {
-        let mut block = [0u8; 512];
-        match file.read_exact(&mut block) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
+    while let Some(mut entry) = stream.next_entry()? {
+        let raw_name = entry.name.clone();
+        if is_protected_path(&raw_name) {
+            return Err(ApkError::Format(format!(
+                "el paquete intenta sobrescribir una ruta crítica de TinyAlpine: {raw_name}"
+            )));
         }
-        if block.iter().all(|&b| b == 0) {
-            break;
-        }
-        let mut header = TarHeader::parse(&block)?;
-        let meta = matches!(header.typeflag, b'L' | b'K' | b'x' | b'g');
-        if !meta {
-            // Resolve PAX/GNU overrides before sizing the payload so that a
-            // `size` override is honoured for both the body and the next offset.
-            apply_overrides(&mut header, &mut long_name, &mut long_link, &mut pax);
-        }
-        let data_start = file.stream_position()?;
-        let size = header.size;
-        let padded = usize::try_from(size)
-            .ok()
-            .and_then(|value| value.checked_add(511))
-            .map(|value| (value & !511) as u64)
-            .ok_or_else(|| ApkError::Format("tamaño tar desbordado".into()))?;
-        let next = data_start
-            .checked_add(padded)
-            .ok_or_else(|| ApkError::Format("offset tar desbordado".into()))?;
-
-        match header.typeflag {
-            b'L' => {
-                long_name = Some(read_small_payload(&mut file, size)?);
-                file.seek(SeekFrom::Start(next))?;
-                continue;
-            }
-            b'K' => {
-                long_link = Some(read_small_payload(&mut file, size)?);
-                file.seek(SeekFrom::Start(next))?;
-                continue;
-            }
-            b'x' => {
-                let raw = read_small_bytes(&mut file, size)?;
-                pax.extend(parse_pax(&raw));
-                file.seek(SeekFrom::Start(next))?;
-                continue;
-            }
-            b'g' => {
-                file.seek(SeekFrom::Start(next))?;
-                continue;
-            }
-            _ => {}
-        }
-
-        let Some(target) = safe_join(dest, &header.name) else {
-            report.skipped_special.push(header.name.clone());
-            file.seek(SeekFrom::Start(next))?;
-            continue;
+        let Some(target) = safe_join(dest, &raw_name) else {
+            return Err(ApkError::Format(format!(
+                "ruta insegura en tar (absoluta o con '..'): {raw_name}"
+            )));
         };
         if !parents_are_safe(dest, &target) {
-            report.skipped_special.push(header.name.clone());
-            file.seek(SeekFrom::Start(next))?;
-            continue;
+            return Err(ApkError::Format(format!(
+                "ruta atraviesa un symlink existente: {raw_name}"
+            )));
         }
 
-        match header.typeflag {
+        match entry.typeflag {
             b'5' => {
                 if let Ok(meta) = fs::symlink_metadata(&target) {
                     if meta.file_type().is_symlink() {
@@ -1242,7 +1357,16 @@ fn extract_tar_file(tar_path: &Path, dest: &Path) -> Result<ExtractionReport> {
                     }
                 }
                 fs::create_dir_all(&target)?;
-                apply_metadata(&target, &header);
+                apply_metadata(&target, &TarHeader {
+                    name: entry.name.clone(),
+                    mode: entry.mode,
+                    uid: entry.uid,
+                    gid: entry.gid,
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    typeflag: entry.typeflag,
+                    linkname: entry.linkname.clone(),
+                });
                 report.dirs += 1;
             }
             b'0' | 0 => {
@@ -1257,63 +1381,87 @@ fn extract_tar_file(tar_path: &Path, dest: &Path) -> Result<ExtractionReport> {
                     }
                 }
                 let mut out = File::create(&target)?;
-                let copied = {
-                    let mut limited = (&mut file).take(size);
-                    io::copy(&mut limited, &mut out)?
-                };
+                let copied = io::copy(&mut entry, &mut out)?;
+                if copied != entry.size {
+                    return Err(ApkError::Format(format!(
+                        "payload truncado para {raw_name}"
+                    )));
+                }
                 out.flush()?;
                 drop(out);
-                apply_metadata(&target, &header);
+                apply_metadata(&target, &TarHeader {
+                    name: entry.name.clone(),
+                    mode: entry.mode,
+                    uid: entry.uid,
+                    gid: entry.gid,
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    typeflag: entry.typeflag,
+                    linkname: entry.linkname.clone(),
+                });
                 report.files += 1;
                 report.bytes += copied;
             }
             b'2' => {
+                if symlink_escapes(&raw_name, &entry.linkname) {
+                    return Err(ApkError::Format(format!(
+                        "symlink escapa del staging: {raw_name} -> {}",
+                        entry.linkname
+                    )));
+                }
+                if is_protected_path(&entry.linkname) {
+                    return Err(ApkError::Format(format!(
+                        "symlink apunta a ruta protegida: {raw_name} -> {}",
+                        entry.linkname
+                    )));
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let _ = fs::remove_file(&target);
-                std::os::unix::fs::symlink(&header.linkname, &target)?;
+                std::os::unix::fs::symlink(&entry.linkname, &target)?;
                 report.symlinks += 1;
             }
             b'1' => {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                let Some(link_target) = safe_join(dest, &entry.linkname) else {
+                    return Err(ApkError::Format(format!(
+                        "hardlink escapa del staging: {raw_name} -> {}",
+                        entry.linkname
+                    )));
+                };
+                if is_protected_path(&entry.linkname) {
+                    return Err(ApkError::Format(format!(
+                        "hardlink apunta a ruta protegida: {raw_name} -> {}",
+                        entry.linkname
+                    )));
+                }
                 let _ = fs::remove_file(&target);
-                if let Some(link_target) = safe_join(dest, &header.linkname) {
-                    if parents_are_safe(dest, &link_target)
-                        && link_target.exists()
-                        && fs::hard_link(&link_target, &target).is_ok()
-                    {
-                        report.hardlinks += 1;
-                    } else {
-                        report.skipped_special.push(header.name.clone());
-                    }
+                if parents_are_safe(dest, &link_target)
+                    && link_target.exists()
+                    && fs::hard_link(&link_target, &target).is_ok()
+                {
+                    report.hardlinks += 1;
                 } else {
-                    report.skipped_special.push(header.name.clone());
+                    report.skipped_special.push(raw_name);
                 }
             }
-            _ => report.skipped_special.push(header.name.clone()),
+            _ => report.skipped_special.push(raw_name),
         }
-
-        file.seek(SeekFrom::Start(next))?;
     }
 
     Ok(report)
 }
 
-fn read_small_payload(file: &mut File, size: u64) -> Result<String> {
-    let bytes = read_small_bytes(file, size)?;
-    Ok(cstr_trim(&bytes))
-}
-
-fn read_small_bytes(file: &mut File, size: u64) -> Result<Vec<u8>> {
+fn read_small_bytes<R: Read>(reader: &mut R, size: u64) -> Result<Vec<u8>> {
     const MAX_META: u64 = 1024 * 1024;
     if size > MAX_META {
         return Err(ApkError::Format("metadato tar demasiado grande".into()));
     }
     let mut buffer = vec![0u8; size as usize];
-    file.read_exact(&mut buffer)?;
+    reader.read_exact(&mut buffer)?;
     Ok(buffer)
 }
 
@@ -1323,7 +1471,9 @@ fn apply_metadata(path: &Path, header: &TarHeader) {
     let _ = std::os::unix::fs::chown(path, Some(header.uid), Some(header.gid));
 }
 
-fn safe_join(dest: &Path, raw: &str) -> Option<PathBuf> {
+/// Join a tar entry path onto `dest`, rejecting absolute paths and any `..`
+/// component. Returns `None` for empty or escaping paths.
+pub fn safe_join(dest: &Path, raw: &str) -> Option<PathBuf> {
     let mut out = dest.to_path_buf();
     let mut any = false;
     for component in Path::new(raw).components() {
@@ -1341,6 +1491,71 @@ fn safe_join(dest: &Path, raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Normalize a relative tar path (`.` components removed) or return `None` when
+/// it is absolute or contains `..`.
+pub fn normalize_relative(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Paths inside a package that must never be shipped by a SquashFS layer:
+/// TinyAlpine owns modprobe and its module exclusion/blacklist configuration.
+pub const PROTECTED_PATHS: &[&str] = &[
+    "sbin/modprobe",
+    "usr/lib/kmod/modprobe",
+    "etc/tinyalpine/module-exclusions.conf",
+    "etc/modprobe.d/tinyalpine-blacklist.conf",
+];
+
+/// True when `raw` refers to one of TinyAlpine's protected modprobe paths.
+pub fn is_protected_path(raw: &str) -> bool {
+    match normalize_relative(raw) {
+        Some(path) => PROTECTED_PATHS.iter().any(|protected| *protected == path),
+        None => false,
+    }
+}
+
+/// True when a symlink entry at `entry_path` pointing to `linkname` would
+/// escape the staging root (absolute target or `..` climbing above the root).
+pub fn symlink_escapes(entry_path: &str, linkname: &str) -> bool {
+    if linkname.is_empty() || linkname.starts_with('/') || linkname.contains('\0') {
+        return true;
+    }
+    let Some(normalized) = normalize_relative(entry_path) else {
+        return true;
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    let mut parts: Vec<&str> = normalized.split('/').collect();
+    if !parts.is_empty() {
+        parts.pop();
+    }
+    stack.extend(parts);
+    for component in Path::new(linkname).components() {
+        match component {
+            Component::Normal(part) => stack.push(part.to_str().unwrap_or("")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return true;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
 }
 
 fn parents_are_safe(dest: &Path, target: &Path) -> bool {
