@@ -132,13 +132,18 @@ add_service() {
 # bridge/veth/nftables). Set DOCKERD_ARGS in the environment or pass
 # `tinyalpine.docker.hostonly=1` to fall back to --bridge=none --iptables=false.
 setup_services() {
+    # udevd is only needed for the desktop (libinput/DRM device enumeration).
+    # The server profile relies on devtmpfs plus the modalias coldplug, which
+    # covers network, storage and SSH while saving ~2.8 MB RSS.
     udevd=
-    for candidate in /sbin/udevd /usr/sbin/udevd /bin/udevd /usr/bin/udevd; do
-        [ -x "$candidate" ] && { udevd=$candidate; break; }
-    done
-    if [ -n "$udevd" ]; then
-        add_service udevd "#!/bin/sh
+    if grep -q 'tinyalpine.desktop=1' /proc/cmdline 2>/dev/null; then
+        for candidate in /sbin/udevd /usr/sbin/udevd /bin/udevd /usr/bin/udevd; do
+            [ -x "$candidate" ] && { udevd=$candidate; break; }
+        done
+        if [ -n "$udevd" ]; then
+            add_service udevd "#!/bin/sh
 exec $udevd"
+        fi
     fi
     if command -v seatd >/dev/null 2>&1 && \
        grep -q 'tinyalpine.desktop=1' /proc/cmdline 2>/dev/null; then

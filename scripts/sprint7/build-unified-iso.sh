@@ -206,12 +206,10 @@ if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
 fi
 
 if [ -n "$ROOT" ]; then
-    :
+    ROOT_SRC_DIR=
 elif [ -n "$ROOT_DIR" ]; then
+    ROOT_SRC_DIR="$ROOT_DIR"
     ROOT="$W/out/root.sqfs"
-    mkdir -p "$W/out"
-    mksquashfs "$ROOT_DIR" "$ROOT" -comp zstd -all-root -no-xattrs \
-        -processors 1 -noappend >/dev/null
 else
     mkdir -p "$W/guest-root"
     if [ -n "$MANGO" ]; then
@@ -221,24 +219,37 @@ else
     TINYALPINE_SPRINT4="$W" TINYALPINE_GUEST_ROOT="$W/guest-root" \
         TINYALPINE_CORE_DIR="$CORE_DIR" TINYALPINE_DESKTOP_DIR="$DESKTOP_DIR" \
         bash "$REPO/scripts/sprint4-boot/assemble-guest-root.sh"
-    # Split the firmware out of root.sqfs into firmware.sqfs (a separate
-    # read-only extension) now that the guest root is fully populated.
-    FIRMWARE_DIR="$W/guest-root/lib/firmware"
+    ROOT_SRC_DIR="$W/guest-root"
+    ROOT="$W/out/root.sqfs"
+fi
+
+# Split the firmware out of root.sqfs into firmware.sqfs (a separate
+# read-only extension). Works for the assembled guest root and for
+# --root-dir: the firmware directory is moved out of the tree and the root
+# image is built afterwards from the remaining tree.
+if [ -n "$ROOT_SRC_DIR" ]; then
+    FIRMWARE_DIR="$ROOT_SRC_DIR/lib/firmware"
     if [ -d "$FIRMWARE_DIR" ] && [ -n "$(ls -A "$FIRMWARE_DIR" 2>/dev/null)" ]; then
         rm -rf "$W/firmware-image"
         mkdir -p "$W/firmware-image/lib"
         cp -a "$FIRMWARE_DIR" "$W/firmware-image/lib/firmware"
+        mkdir -p "$W/out"
         mksquashfs "$W/firmware-image" "$W/out/firmware.sqfs" -comp zstd \
             -all-root -no-xattrs -processors 1 -noappend >/dev/null
         echo "firmware.sqfs: $(stat -c %s "$W/out/firmware.sqfs") bytes"
-        rm -rf "$W/guest-root/lib/firmware"
+        # A source dir passed by the user is not modified: only the assembled
+        # guest root is trimmed in place.
+        if [ "$ROOT_SRC_DIR" = "$W/guest-root" ]; then
+            rm -rf "$FIRMWARE_DIR"
+        fi
     else
-        echo "firmware.sqfs: no firmware in the guest root; skipped"
+        echo "firmware.sqfs: no firmware in the root tree; skipped"
     fi
-    ROOT="$W/out/root.sqfs"
     mkdir -p "$W/out"
-    mksquashfs "$W/guest-root" "$ROOT" -comp zstd -all-root -no-xattrs \
-        -processors 1 -noappend >/dev/null
+    if [ "$ROOT_SRC_DIR" = "$W/guest-root" ] || [ -n "$ROOT_DIR" ]; then
+        mksquashfs "$ROOT_SRC_DIR" "$ROOT" -comp zstd -all-root -no-xattrs \
+            -processors 1 -noappend >/dev/null
+    fi
 fi
 [ -f "$ROOT" ] || { echo "root image not found: $ROOT" >&2; exit 1; }
 

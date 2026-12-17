@@ -39,9 +39,10 @@ for arg in "$@"; do
             fi ;;
     esac
 done
-# Delegate to kmod's real modprobe (kept as modprobe.kmod by the guest root) so
-# -R/install/softdep and every other option keep working.
-if [ -x /sbin/modprobe.kmod ]; then
-    exec /sbin/modprobe.kmod "$@"
+# Delegate to kmod through a correctly named symlink: kmod picks the
+# subcommand from argv[0], so `modprobe.kmod` would be rejected as an unknown
+# command while `/usr/lib/kmod/modprobe` works (zstd .ko.zst included).
+if [ -x /usr/lib/kmod/modprobe ]; then
+    exec /usr/lib/kmod/modprobe "$@"
 fi
 exec /bin/busybox modprobe "$@"

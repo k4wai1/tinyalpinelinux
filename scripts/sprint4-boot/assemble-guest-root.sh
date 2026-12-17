@@ -94,7 +94,7 @@ missing=
 if [ "$GUEST_MODE" = "server" ]; then
     REQUIRED_BINS="/usr/sbin/iw /sbin/wpa_supplicant /usr/sbin/runsvdir \
            /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates \
-           /usr/sbin/dropbear"
+           /usr/sbin/dropbear /usr/bin/dropbearkey"
 else
     REQUIRED_BINS="/usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
            /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/sbin/runsvdir \
@@ -185,20 +185,18 @@ else
 fi
 chmod 755 "$GR/bin/busybox"
 # modprobe-ta is the on-demand loader that honours the exclusions. Install it
-# as /sbin/modprobe only when kmod's real binary is safely kept as
-# modprobe.kmod (the wrapper execs it, so -R/install/softdep keep working).
+# as /sbin/modprobe; kmod (the real implementation) stays reachable through a
+# correctly named symlink because kmod chooses its subcommand from argv[0]
+# (`modprobe.kmod` would be an unknown command). The kernel modules are
+# zstd-compressed and kmod is built with +ZSTD, so no decompression is needed.
 if [ -x "$GR/sbin/modprobe-ta" ]; then
-    if [ -e "$GR/sbin/modprobe" ] && [ ! -e "$GR/sbin/modprobe.kmod" ] \
-       && [ "$(readlink -f "$GR/sbin/modprobe" 2>/dev/null)" != "$GR/sbin/modprobe-ta" ]; then
-        if mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.kmod"; then
-            echo "[guest] modprobe: kmod kept as /sbin/modprobe.kmod"
-        else
-            echo "[guest] WARN: cannot move modprobe; keeping kmod without the exclusion wrapper" >&2
-        fi
+    mkdir -p "$GR/usr/lib/kmod"
+    ln -sfn /bin/kmod "$GR/usr/lib/kmod/modprobe"
+    ln -sfn /bin/kmod "$GR/usr/lib/kmod/modinfo"
+    if [ -e "$GR/sbin/modprobe" ] && [ ! -L "$GR/sbin/modprobe" ]; then
+        mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.upstream" 2>/dev/null || true
     fi
-    if [ -x "$GR/sbin/modprobe.kmod" ]; then
-        ln -sfn modprobe-ta "$GR/sbin/modprobe"
-    fi
+    ln -sfn modprobe-ta "$GR/sbin/modprobe"
 fi
 # Create applets as *relative* symlinks. `busybox --install -s "$GR/bin"`
 # would bake the host path into the link target, which does not exist inside
