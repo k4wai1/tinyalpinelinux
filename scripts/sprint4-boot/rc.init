@@ -43,7 +43,7 @@ setup_console
 # appears in a few seconds. The QEMU harness boots without these flags and
 # still gets every evidence marker.
 interactive=0
-if grep -qE 'tinyalpine\.(mode=console|shell=1|desktop=1)' /proc/cmdline 2>/dev/null; then
+if grep -qE 'tinyalpine\.(mode=console|mode=server|shell=1|desktop=1)' /proc/cmdline 2>/dev/null; then
     interactive=1
 fi
 
@@ -140,9 +140,22 @@ setup_services() {
         add_service udevd "#!/bin/sh
 exec $udevd"
     fi
-    if command -v seatd >/dev/null 2>&1; then
+    if command -v seatd >/dev/null 2>&1 && \
+       grep -q 'tinyalpine.desktop=1' /proc/cmdline 2>/dev/null; then
         add_service seatd "#!/bin/sh
 exec seatd -g root"
+    fi
+    # SSH: dropbear on port 22, host keys generated once at boot. It is
+    # started after the network is up (see bring_up_network below).
+    if command -v dropbear >/dev/null 2>&1 || [ -x /usr/sbin/dropbear ]; then
+        add_service dropbear "#!/bin/sh
+mkdir -p /etc/dropbear
+[ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
+    dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+[ -s /etc/dropbear/dropbear_rsa_host_key ] || \
+    dropbearkey -t rsa -s 2048 -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
+exec dropbear -F -E -p 22"
+        : > /run/service/dropbear/down
     fi
     if command -v dockerd >/dev/null 2>&1 && \
        [ ! -x /usr/lib/tinyalpine/extensions/docker/activate.sh ]; then
@@ -172,6 +185,46 @@ hostname tinyalpine 2>/dev/null || true
 # runit supervises the native services (udevd, seatd, dockerd on demand).
 setup_services
 start_runsvdir
+
+# Bring the network up and then start SSH (server profile). Wired interfaces
+# get DHCP; a Wi-Fi card is only touched when a wpa_supplicant config exists.
+bring_up_network() {
+    for iface_path in /sys/class/net/*; do
+        [ -e "$iface_path" ] || continue
+        iface=$(basename "$iface_path")
+        [ "$iface" = "lo" ] && continue
+        case "$iface" in
+            eth*|en*)
+                ip link set "$iface" up 2>/dev/null || continue
+                i=0
+                while [ "$i" -lt 15 ]; do
+                    [ "$(cat "$iface_path/carrier" 2>/dev/null)" = "1" ] && break
+                    sleep 0.5; i=$((i+1))
+                done
+                if command -v udhcpc >/dev/null 2>&1; then
+                    udhcpc -i "$iface" -q -n -t 10 -T 3 >/dev/null 2>&1 && \
+                        echo "DHCP_OK: $iface"
+                fi ;;
+            wlan*|wl*)
+                conf=/etc/wpa_supplicant.conf
+                [ -f "$conf" ] || conf=/etc/wpa_supplicant/wpa_supplicant.conf
+                if [ -f "$conf" ] && command -v wpa_supplicant >/dev/null 2>&1; then
+                    ip link set "$iface" up 2>/dev/null || true
+                    wpa_supplicant -B -i "$iface" -c "$conf" \
+                        >/run/tinyalpine/log/wpa.log 2>&1 || true
+                    command -v udhcpc >/dev/null 2>&1 && \
+                        udhcpc -i "$iface" -q -n -t 10 -T 3 >/dev/null 2>&1 || true
+                fi ;;
+        esac
+    done
+    if [ -S /run/service/dropbear/supervise/control ]; then
+        sv up dropbear >/dev/null 2>&1 && echo "SSHD_STARTED"
+    fi
+}
+if [ ! -e /run/tinyalpine/network_up ]; then
+    bring_up_network
+    : > /run/tinyalpine/network_up
+fi
 
 # Arm the lazy Docker socket at boot when the Docker extension is present:
 # /run/docker.sock exists and dockerd starts on the first client connection
@@ -756,7 +809,7 @@ if grep -q 'tinyalpine.desktop=1' /proc/cmdline && \
 else
     echo "===== text console boot verified ====="
     echo "BOOT_TEXT_OK"
-    if grep -qE 'nomodeset|tinyalpine\.mode=console|tinyalpine\.shell=1' /proc/cmdline; then
+    if grep -qE 'nomodeset|tinyalpine\.(mode=console|mode=server)|tinyalpine\.shell=1' /proc/cmdline; then
         run_console
     fi
     sync
