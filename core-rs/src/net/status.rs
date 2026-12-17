@@ -233,4 +233,169 @@ default via 10.0.0.1 dev wlan0 metric 600
         assert!(json.contains("w\\\"0"));
         assert!(json.contains("ca\\\"fe"));
     }
+
+    fn valid_json(text: &str) -> bool {
+        struct Parser<'a> {
+            bytes: &'a [u8],
+            index: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn peek(&self) -> Option<u8> {
+                self.bytes.get(self.index).copied()
+            }
+            fn ws(&mut self) {
+                while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+                    self.index += 1;
+                }
+            }
+            fn literal(&mut self, word: &str) -> bool {
+                if self.bytes[self.index..].starts_with(word.as_bytes()) {
+                    self.index += word.len();
+                    true
+                } else {
+                    false
+                }
+            }
+            fn string(&mut self) -> bool {
+                if self.peek() != Some(b'"') {
+                    return false;
+                }
+                self.index += 1;
+                while let Some(ch) = self.peek() {
+                    self.index += 1;
+                    match ch {
+                        b'"' => return true,
+                        b'\\' => match self.peek() {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                self.index += 1;
+                            }
+                            Some(b'u') => {
+                                self.index += 1;
+                                for _ in 0..4 {
+                                    match self.peek() {
+                                        Some(hex) if hex.is_ascii_hexdigit() => self.index += 1,
+                                        _ => return false,
+                                    }
+                                }
+                            }
+                            _ => return false,
+                        },
+                        value if value < 0x20 => return false,
+                        _ => {}
+                    }
+                }
+                false
+            }
+            fn value(&mut self) -> bool {
+                self.ws();
+                match self.peek() {
+                    Some(b'[') => self.array(),
+                    Some(b'{') => self.object(),
+                    Some(b'"') => self.string(),
+                    Some(b't') => self.literal("true"),
+                    Some(b'f') => self.literal("false"),
+                    Some(b'n') => self.literal("null"),
+                    Some(value) if value == b'-' || value.is_ascii_digit() => {
+                        self.index += 1;
+                        while matches!(self.peek(), Some(d) if d.is_ascii_digit() || matches!(d, b'.' | b'e' | b'E' | b'+' | b'-'))
+                        {
+                            self.index += 1;
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            fn array(&mut self) -> bool {
+                self.index += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.index += 1;
+                    return true;
+                }
+                loop {
+                    if !self.value() {
+                        return false;
+                    }
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.index += 1,
+                        Some(b']') => {
+                            self.index += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            fn object(&mut self) -> bool {
+                self.index += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.index += 1;
+                    return true;
+                }
+                loop {
+                    self.ws();
+                    if !self.string() {
+                        return false;
+                    }
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return false;
+                    }
+                    self.index += 1;
+                    if !self.value() {
+                        return false;
+                    }
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.index += 1,
+                        Some(b'}') => {
+                            self.index += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            index: 0,
+        };
+        parser.value() && {
+            parser.ws();
+            parser.index == parser.bytes.len()
+        }
+    }
+
+    #[test]
+    fn rendered_json_is_valid_and_echo_free() {
+        let rows = vec![
+            StatusRow {
+                iface: "eth0".into(),
+                up: true,
+                driver: Some("e1000e".into()),
+                ip: vec!["192.168.1.5/24".into()],
+                gateway: Some("192.168.1.1".into()),
+                dns: vec!["1.1.1.1".into()],
+                wifi: None,
+            },
+            StatusRow {
+                iface: "wlan0".into(),
+                up: false,
+                driver: None,
+                ip: vec![],
+                gateway: None,
+                dns: vec![],
+                wifi: Some("Cafe \"Net\"".into()),
+            },
+        ];
+        let json = render_status_json(&rows);
+        assert!(json.starts_with('['));
+        assert!(!json.contains("$ "));
+        assert!(valid_json(&json), "JSON inválido: {json}");
+        assert!(valid_json(&render_status_json(&[])));
+    }
 }

@@ -165,14 +165,16 @@ fn validate_interface(interface: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the interface to use: explicit positional, `--iface`, or the first
-/// suitable auto-detected interface.
-fn chosen_interface(cli: &Cli, positional: Option<&str>, want_wifi: bool) -> Result<String> {
-    if let Some(name) = positional.or(cli.interface.as_deref()) {
+/// Pick an interface from explicit input or a detected list.
+fn choose_interface_from(
+    explicit: Option<&str>,
+    interfaces: &[Interface],
+    want_wifi: bool,
+) -> Result<String> {
+    if let Some(name) = explicit {
         validate_interface(name)?;
         return Ok(name.to_string());
     }
-    let interfaces = detect_interfaces(&net_sysfs());
     let chosen = if want_wifi {
         interfaces
             .iter()
@@ -194,6 +196,17 @@ fn chosen_interface(cli: &Cli, positional: Option<&str>, want_wifi: bool) -> Res
             "no se detectó ninguna interfaz de red (usa --iface)"
         })
     })
+}
+
+/// Resolve the interface to use: explicit positional, `--iface`, or the first
+/// suitable auto-detected interface.
+fn chosen_interface(cli: &Cli, positional: Option<&str>, want_wifi: bool) -> Result<String> {
+    let explicit = positional.or(cli.interface.as_deref());
+    if explicit.is_some() {
+        return choose_interface_from(explicit, &[], want_wifi);
+    }
+    let interfaces = detect_interfaces(&net_sysfs());
+    choose_interface_from(None, &interfaces, want_wifi)
 }
 
 fn scan_argv(interface: &str) -> Vec<String> {
@@ -324,6 +337,14 @@ fn static_argv(interface: &str, config: &StaticConfig) -> Vec<Vec<String>> {
     ]
 }
 
+fn check_status(program: &str, code: i32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(NetError::new(format!("{program} falló (exit {code})")))
+    }
+}
+
 fn run_argv(argv: &[String], dry_run: bool) -> Result<i32> {
     println!("$ {}", argv.join(" "));
     if dry_run {
@@ -339,8 +360,14 @@ fn run_argv(argv: &[String], dry_run: bool) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+fn run_checked(argv: &[String], dry_run: bool) -> Result<()> {
+    let code = run_argv(argv, dry_run)?;
+    let program = argv.first().map(String::as_str).unwrap_or("comando");
+    check_status(program, code)
+}
+
 fn capture(argv: &[String], dry_run: bool) -> Result<String> {
-    println!("$ {}", argv.join(" "));
+    eprintln!("$ {}", argv.join(" "));
     if dry_run {
         return Ok(String::new());
     }
@@ -351,6 +378,14 @@ fn capture(argv: &[String], dry_run: bool) -> Result<String> {
         .args(args)
         .output()
         .map_err(|error| NetError::new(format!("{program}: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(NetError::new(format!(
+            "{program} falló (exit {}): {}",
+            output.status.code().unwrap_or(1),
+            stderr.trim()
+        )));
+    }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -474,35 +509,52 @@ fn cmd_detect(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum UpMode {
+    Static(StaticConfig),
+    Dhcp,
+}
+
+/// `--static` has priority over DHCP: when passed, `udhcpc` is never run.
+fn up_mode(static_config: Option<&str>, have_udhcpc: bool) -> Result<UpMode> {
+    if let Some(spec) = static_config {
+        return Ok(UpMode::Static(parse_static(spec)?));
+    }
+    if have_udhcpc {
+        Ok(UpMode::Dhcp)
+    } else {
+        Err(NetError::not_found(
+            "udhcpc no disponible y no se pasó --static addr/mask,gw,dns",
+        ))
+    }
+}
+
 fn cmd_up(cli: &Cli, explicit: Option<&str>) -> Result<()> {
     let interface = chosen_interface(cli, explicit, false)?;
     let root = net_sysfs();
-    run_argv(&ip_up_argv(&interface), cli.dry_run)?;
+    let have_udhcpc = cli.dry_run || command_available("udhcpc");
+    let mode = up_mode(cli.static_config.as_deref(), have_udhcpc)?;
+
+    run_checked(&ip_up_argv(&interface), cli.dry_run)?;
     if !cli.dry_run && !wait_for_carrier(&root, &interface, CARRIER_TIMEOUT) {
         eprintln!("tiny-net: aviso: {interface} sin carrier tras {}s", CARRIER_TIMEOUT.as_secs());
     }
 
-    let static_config = cli.static_config.as_deref().map(parse_static).transpose()?;
-    let have_udhcpc = cli.dry_run || command_available("udhcpc");
-    if have_udhcpc {
-        let code = run_argv(&dhcp_argv(&interface), cli.dry_run)?;
-        if code != 0 {
-            return Err(NetError::new(format!("udhcpc falló (exit {code})")));
+    match mode {
+        UpMode::Static(config) => {
+            println!("configuración estática (sin DHCP)");
+            for argv in static_argv(&interface, &config) {
+                run_checked(&argv, cli.dry_run)?;
+            }
+            if !cli.dry_run {
+                fs::write("/etc/resolv.conf", format!("nameserver {}\n", config.dns))?;
+            } else {
+                println!("$ escribir /etc/resolv.conf: nameserver {}", config.dns);
+            }
         }
-    } else if let Some(config) = static_config {
-        println!("udhcpc no disponible; aplicando configuración estática");
-        for argv in static_argv(&interface, &config) {
-            run_argv(&argv, cli.dry_run)?;
+        UpMode::Dhcp => {
+            run_checked(&dhcp_argv(&interface), cli.dry_run)?;
         }
-        if !cli.dry_run {
-            fs::write("/etc/resolv.conf", format!("nameserver {}\n", config.dns))?;
-        } else {
-            println!("$ escribir /etc/resolv.conf: nameserver {}", config.dns);
-        }
-    } else {
-        return Err(NetError::not_found(
-            "udhcpc no disponible y no se pasó --static addr/mask,gw,dns",
-        ));
     }
     Ok(())
 }
@@ -511,7 +563,7 @@ fn cmd_scan(cli: &Cli) -> Result<()> {
     let interface = chosen_interface(cli, None, true)?;
     let argv = scan_argv(&interface);
     if cli.dry_run {
-        return run_argv(&argv, true).map(|_| ());
+        return run_checked(&argv, true);
     }
     let output = Command::new(&argv[0])
         .args(&argv[1..])
@@ -572,7 +624,7 @@ fn cmd_connect(cli: &Cli, ssid: &str, psk: Option<&str>) -> Result<()> {
         println!("configuración escrita en {}", config.display());
     }
     for argv in connect_argv(&interface, &config) {
-        run_argv(&argv, cli.dry_run)?;
+        run_checked(&argv, cli.dry_run)?;
     }
     if !cli.dry_run && !wait_for_association(&interface, ASSOC_TIMEOUT) {
         eprintln!(
@@ -661,7 +713,7 @@ fn cmd_status(cli: &Cli, explicit: Option<&str>) -> Result<()> {
 
 fn cmd_disconnect(cli: &Cli) -> Result<()> {
     let interface = chosen_interface(cli, None, true)?;
-    run_argv(&disconnect_argv(&interface), cli.dry_run).map(|_| ())
+    run_checked(&disconnect_argv(&interface), cli.dry_run)
 }
 
 fn print_help() {
@@ -1587,5 +1639,87 @@ BSS bb
     fn connect_rejects_newlines_before_writing() {
         assert_eq!(validate_value("bad\nssid").unwrap_err(), "el valor no puede contener saltos de línea");
         assert_eq!(validate_value("bad\0").unwrap_err(), "el valor no puede contener NUL");
+    }
+
+    fn iface(name: &str, kind: InterfaceKind) -> Interface {
+        Interface {
+            name: name.to_string(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn missing_interface_is_exit_three() {
+        let no_ifaces: Vec<Interface> = Vec::new();
+        assert_eq!(
+            choose_interface_from(None, &no_ifaces, false)
+                .unwrap_err()
+                .code,
+            3
+        );
+        assert_eq!(
+            choose_interface_from(None, &no_ifaces, true)
+                .unwrap_err()
+                .code,
+            3
+        );
+        let only_wifi = vec![iface("wlan0", InterfaceKind::Wifi)];
+        assert_eq!(
+            choose_interface_from(None, &only_wifi, true).unwrap(),
+            "wlan0"
+        );
+        assert_eq!(
+            choose_interface_from(None, &only_wifi, false).unwrap(),
+            "wlan0"
+        );
+        let mixed = vec![
+            iface("wlan0", InterfaceKind::Wifi),
+            iface("eth0", InterfaceKind::Ethernet),
+        ];
+        assert_eq!(
+            choose_interface_from(None, &mixed, false).unwrap(),
+            "eth0"
+        );
+        assert_eq!(
+            choose_interface_from(None, &mixed, true).unwrap(),
+            "wlan0"
+        );
+    }
+
+    #[test]
+    fn invalid_interface_is_exit_two() {
+        assert_eq!(
+            choose_interface_from(Some("bad iface"), &[], false)
+                .unwrap_err()
+                .code,
+            2
+        );
+    }
+
+    #[test]
+    fn static_has_priority_over_dhcp() {
+        let spec = "10.0.0.2/24,10.0.0.1,1.1.1.1";
+        let parsed = parse_static(spec).unwrap();
+        assert_eq!(
+            up_mode(Some(spec), true).unwrap(),
+            UpMode::Static(parsed.clone())
+        );
+        assert_eq!(
+            up_mode(Some(spec), false).unwrap(),
+            UpMode::Static(parsed)
+        );
+        assert_eq!(up_mode(None, true).unwrap(), UpMode::Dhcp);
+        assert_eq!(up_mode(None, false).unwrap_err().code, 3);
+        assert_eq!(up_mode(Some("invalid"), true).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn failed_commands_become_exit_one() {
+        assert!(check_status("ip", 0).is_ok());
+        let error = check_status("ip", 2).unwrap_err();
+        assert_eq!(error.code, 1);
+        assert!(error.message.contains("ip"));
+        assert!(error.message.contains("exit 2"));
+        assert_eq!(check_status("iw", 1).unwrap_err().code, 1);
     }
 }
