@@ -63,6 +63,36 @@
 - `sh -n` de `rc.init`, `modprobe-ta`; `bash -n` de `build-unified-iso.sh` y
   `kernel/build.sh`.
 - `modprobe-ta` probado con `i915`/`snd*` (bloqueados) y `r8169` (permitido).
-- Kernel compilado en GitHub Actions (este host de 2 CPU tarda horas); la
-  prueba QEMU + KVM (`-m 256M`, modo server) y la auditoría del revisor se
-  añaden a este informe cuando el kernel modular esté disponible.
+- CI `49941764333` verde (kernel modular, MangoWC, rust, ISO con
+  `all-modules.sqfs`).
+
+### QEMU + KVM (`-m 256M`, `tinyalpine.mode=server`, ISO del CI)
+
+Log serie real (extracto):
+
+```
+zram zram0 comp_algorithm: [zstd]
+zram swap enabled on /dev/zram0 (119095296 bytes)
+coldplug: linked 15 module entries into /lib/modules/6.18.67-tinyalpine
+coldplug: firmware from /run/tinyalpine/lower/01-root/lib/firmware
+coldplug: loaded ahci for pci:v00008086d00002922sv00001AF4sd00001100bc01sc06i01
+coldplug[server]: 6 devices, 1 modules loaded, 0 skipped, 0 exclusions, 3144 aliases
+WIFI_DISABLED: mode=server
+SOUND_DISABLED: mode=server
+/dev/zram0 zstd        113.6M   4K   58B   20K         [SWAP]
+module tree: /lib/modules/6.18.67-tinyalpine/
+have modules.alias (3145 lines)
+have modules.dep (189 lines)
+LSDMOD_ABSENT: snd
+LSDMOD_ABSENT: bluetooth
+LSDMOD_ABSENT: drm
+LSDMOD_ABSENT: bridge
+LSDMOD_ETHERNET_OK
+EXCLUSION_BLOCKED
+SMOKE_DONE
+```
+
+- zram0 activo con zstd (~50 % de la RAM visible del guest).
+- Árbol de módulos disponible vía las capas SquashFS (0 MB descomprimidos).
+- Modo server: sin `snd*`, `bluetooth`, `drm` ni `bridge`; driver Ethernet cargado.
+- La exclusión de `r8169` bloquea `modprobe r8169`.
