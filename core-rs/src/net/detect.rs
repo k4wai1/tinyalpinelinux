@@ -145,7 +145,12 @@ pub fn classify_device(
 pub fn classify_interface(name: &str, has_device: bool, has_wireless: bool) -> InterfaceKind {
     if has_wireless || name.starts_with("wlan") || name.starts_with("wl") {
         InterfaceKind::Wifi
-    } else if name.starts_with("eth") || name.starts_with("en") || has_device {
+    } else if name.starts_with("eth") || name.starts_with("en") {
+        InterfaceKind::Ethernet
+    } else if name.starts_with("hwsim") || name.starts_with("sit") || name == "lo" {
+        // Virtual/test interfaces, not real network hardware.
+        InterfaceKind::Other
+    } else if has_device {
         InterfaceKind::Ethernet
     } else {
         InterfaceKind::Other
