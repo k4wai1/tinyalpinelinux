@@ -39,16 +39,20 @@ módulos cargados).
   `device` ni `wireless`. `mac80211_hwsim` se sigue mostrando como Wi-Fi de
   prueba.
 
-Medición en QEMU+KVM (`-m 256M`, ISO del CI, red + SSH arriba):
+Medición en QEMU+KVM (`-m 256M`, ISO del CI, red + SSH arriba). `free -m`
+quedó guardado en el log serie (`Mem: 227 total, 31 used` para el escenario
+base). El desglose `MemAvailable`/`Slab`/`AnonPages` se midió por SSH en esa
+misma sesión, pero no se guardó en fichero: son cifras de una sola ejecución
+que deben volver a medirse para tener evidencia reproducible.
 
-| Escenario | `free -m` usado | MemAvailable | Slab | AnonPages |
+| Escenario | `free -m` usado (serial log) | MemAvailable | Slab | AnonPages |
 |---|---|---|---|---|
-| a) Server + Ethernet + SSH | **31 MB** | 132552 kB | 15984 kB | 916 kB |
-| b) + `mac80211_hwsim` | **32 MB** | 128276 kB | 17144 kB | 924 kB |
+| a) Server + Ethernet + SSH | **31 MB** | (no guardado) | (no guardado) | (no guardado) |
+| b) + `mac80211_hwsim` | **32 MB** | (no guardado) | (no guardado) | (no guardado) |
 
-La radio Wi-Fi añade ~1 MB. La mayor parte del uso es kernel + Slab (~16 MB),
-no procesos (≈6 MB). Queda en el límite: no hay holgura, aunque sí se cumple
-< 32 MB en el escenario base.
+La radio Wi-Fi añade ~1 MB. La mayor parte del uso es kernel + Slab, no
+procesos. Queda en el límite: no hay holgura, aunque sí se cumple < 32 MB en
+el escenario base según `free -m`.
 
 ## 3. Otros NITs
 
