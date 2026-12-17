@@ -890,6 +890,17 @@ fn connect_captured(cli: &Cli, interface: &str, ssid: &str, password: Option<&st
         log.push_str(&run_capture(&argv, cli.dry_run));
         log.push('\n');
     }
+    if !cli.dry_run {
+        if wait_for_association(interface, ASSOC_TIMEOUT) {
+            log.push_str(&run_capture(&dhcp_argv(interface), false));
+            log.push('\n');
+        } else {
+            log.push_str(&format!(
+                "sin asociación Wi-Fi en {}s: no se ejecuta DHCP\n",
+                ASSOC_TIMEOUT.as_secs()
+            ));
+        }
+    }
     log.trim_end().to_string()
 }
 

@@ -185,26 +185,6 @@ else
     cp /bin/busybox "$GR/bin/busybox"
 fi
 chmod 755 "$GR/bin/busybox"
-# modprobe: every public path must go through modprobe-ta so the exclusion
-# rules cannot be bypassed. The real kmod binary lives in a private path
-# (/usr/lib/kmod-impl/modprobe) that only the wrapper calls; kmod picks its
-# subcommand from argv[0], hence the exact name.
-#   /sbin/modprobe      -> modprobe-ta   (PATH lookup)
-#   /usr/lib/kmod/modprobe -> modprobe-ta (legacy path used by older images)
-#   /bin/modprobe       -> modprobe-ta   (BusyBox applet link replaced)
-# Kernel modules are zstd-compressed and kmod is built with +ZSTD.
-if [ -x "$GR/sbin/modprobe-ta" ]; then
-    mkdir -p "$GR/usr/lib/kmod-impl" "$GR/usr/lib/kmod"
-    ln -sfn /bin/kmod "$GR/usr/lib/kmod-impl/modprobe"
-    ln -sfn /bin/kmod "$GR/usr/lib/kmod-impl/modinfo"
-    if [ -e "$GR/sbin/modprobe" ] && [ ! -L "$GR/sbin/modprobe" ]; then
-        mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.upstream" 2>/dev/null || true
-    fi
-    ln -sfn modprobe-ta "$GR/sbin/modprobe"
-    ln -sfn ../../sbin/modprobe-ta "$GR/usr/lib/kmod/modprobe"
-    [ -e "$GR/bin/modprobe" ] && rm -f "$GR/bin/modprobe"
-    ln -sfn ../sbin/modprobe-ta "$GR/bin/modprobe"
-fi
 # Create applets as *relative* symlinks. `busybox --install -s "$GR/bin"`
 # would bake the host path into the link target, which does not exist inside
 # the guest root (all applets would disappear after boot).
@@ -215,6 +195,28 @@ if [ -x "$GR/bin/busybox" ]; then
     done
 fi
 ln -sfn busybox "$GR/bin/sh"
+
+# modprobe: every public path must go through modprobe-ta so the exclusion
+# rules cannot be bypassed. Runs AFTER the BusyBox applet loop, which would
+# otherwise recreate /bin/modprobe -> busybox. The real kmod binary lives in a
+# private path (/usr/lib/kmod-impl/modprobe) that only the wrapper calls; kmod
+# picks its subcommand from argv[0], hence the exact name.
+#   /sbin/modprobe         -> modprobe-ta  (PATH lookup)
+#   /bin/modprobe          -> modprobe-ta  (BusyBox applet link replaced)
+#   /usr/lib/kmod/modprobe -> modprobe-ta  (legacy path used by older images)
+# Kernel modules are zstd-compressed and kmod is built with +ZSTD.
+if [ -x "$GR/sbin/modprobe-ta" ]; then
+    mkdir -p "$GR/usr/lib/kmod-impl" "$GR/usr/lib/kmod"
+    ln -sfn /bin/kmod "$GR/usr/lib/kmod-impl/modprobe"
+    ln -sfn /bin/kmod "$GR/usr/lib/kmod-impl/modinfo"
+    if [ -e "$GR/sbin/modprobe" ] && [ ! -L "$GR/sbin/modprobe" ]; then
+        mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.upstream" 2>/dev/null || true
+    fi
+    ln -sfn modprobe-ta "$GR/sbin/modprobe"
+    ln -sfn ../../../sbin/modprobe-ta "$GR/usr/lib/kmod/modprobe"
+    ln -sfn ../sbin/modprobe-ta "$GR/bin/modprobe"
+    rm -f "$GR/sbin/modprobe.upstream"
+fi
 
 echo "[guest] filesystem skeleton"
 mkdir -p "$GR/dev" "$GR/proc" "$GR/sys" "$GR/tmp" "$GR/run" "$GR/mnt/test" \

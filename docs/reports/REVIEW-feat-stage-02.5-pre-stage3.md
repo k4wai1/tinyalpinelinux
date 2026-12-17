@@ -149,3 +149,110 @@ longer labelled Ethernet", pero `tiny-net.rs` no está en
 3. Licencia: **OK** en los 5 ficheros del rango, sin dependencias nuevas.
 4. Coherencia del informe: **NO** en NITs 2 (orden asociación/DHCP), 3
    (RAM), 4 (`--root-dir`) y 5 (`dropbearkey`).
+
+---
+
+## Re-revisión de `baf0a8c` y `c3505a3` (2026-12-17, posteriores a 80fc2c1)
+
+Tras emitir el veredicto anterior, la rama avanzó con dos commits del
+builder: `baf0a8c` ("close the exclusion bypass and wifi/DHCP ordering",
+que además commiteó este informe) y `c3505a3` ("mark non-reproducible memory
+figures"). Revisado `git diff 80fc2c1..HEAD` (solo lectura, sin builds ni
+QEMU). SPDX GPL-3.0-or-later sigue presente en todos los ficheros tocados
+(`core-rs/src/bin/tiny-net.rs`, `modprobe-ta`,
+`assemble-guest-root.sh`, `build-unified-iso.sh`,
+`REPORT-STAGE-02.5-FIXES.md`); sin dependencias nuevas. Sin violación GPL,
+musl, panic/arranque ni RAM grave.
+
+**Veredicto tras re-revisión: `APPROVED-WITH-NITS`** (los NITs 1 y 2
+originales están parcialmente cerrados, pero la corrección de modprobe
+introduce nuevos defectos y queda una regresión en la TUI).
+
+### Cerrado correctamente
+
+- **`wifi connect` CLI (NIT 2 original, casi cerrado):** `connect_argv`
+  (`tiny-net.rs:270-292`) ya no incluye `udhcpc`; `cmd_connect`
+  (`:655-667`) espera asociación y solo después ejecuta `dhcp_argv`, y al
+  expirar devuelve `NetError::new` (código 1, `:53-65`). El orden y el
+  `rc != 0` quedan correctos para el CLI.
+- **`dropbearkey` (NIT 5 original):** añadido también al perfil desktop
+  (`assemble-guest-root.sh:99-104`). Cerrado.
+- **RAM del informe (NIT 3 original):** `c3505a3` retiró las cifras
+  `MemAvailable`/`Slab`/`AnonPages` y marca `(no guardado)`
+  (`REPORT-STAGE-02.5-FIXES.md:42-51`), dejando solo `free -m` respaldado
+  por el log serie. Honesto; cerrado.
+- **`--root-dir` (NIT 4 original):** `build-unified-iso.sh:252-261` usa
+  `mksquashfs ... -e lib/firmware` (sintaxis válida en squashfs-tools
+  4.6.1; excluye sin mutar el árbol del usuario). Cerrado; solo queda
+  comentario/redacción obsoleta (ver NIT 4 nuevo).
+- **Resolución de alias:** `modprobe-ta:47-53` añade `modprobe -R` sobre
+  cada argumento para detectar alias que resuelven a un módulo excluido.
+
+### NITs vigentes tras la re-revisión
+
+1. **NIT 1 original SIGUE ABIERTO (REAL) — el bypass de exclusiones no
+   está cerrado:**
+   - `/bin/kmod modprobe mac80211_hwsim` sigue saltando el wrapper: el
+     binario real permanece en `/bin/kmod` y no se reemplaza.
+   - `/usr/lib/kmod-impl/modprobe` (`assemble-guest-root.sh:197-199`) es un
+     symlink público a `/bin/kmod`; el comentario `:189-190` lo llama
+     "private path", pero cualquier proceso puede invocarlo directamente y
+     salta `modprobe-ta`.
+   - `/bin/modprobe -> ../sbin/modprobe-ta` (`assemble-guest-root.sh:205-206`)
+     se crea **antes** del bucle de applets de BusyBox (`:211-216`), que
+     vuelve a ejecutar `ln -sfn busybox "$GR/bin/$applet"` para `modprobe`
+     y pisa el symlink; `/bin/modprobe` queda otra vez apuntando a BusyBox
+     (bypass, como en `stage02/patch/.../bin/modprobe -> busybox`). Hay que
+     mover el bucle de applets antes de este bloque o excluir `modprobe`
+     del bucle.
+   - `/usr/lib/kmod/modprobe -> ../../sbin/modprobe-ta`
+     (`assemble-guest-root.sh:204`) resuelve a `/usr/sbin/modprobe-ta`, que
+     no existe (el overlay solo instala `/sbin/modprobe-ta`); el symlink
+     queda colgando. Debe ser `../../../sbin/modprobe-ta` (o
+     `/sbin/modprobe-ta`).
+   - Persiste `/sbin/modprobe.upstream` si `/sbin/modprobe` no era symlink
+     (`assemble-guest-root.sh:200-201`).
+   - Arreglo más robusto (además de corregir lo anterior): generar
+     `/etc/modprobe.d/99-tinyalpine-exclude.conf` con
+     `install <modulo> /bin/false` a partir de `module-exclusions.conf`
+     (expandir prefijos `*` sobre `/lib/modules/*/modules.dep`), para que
+     incluso una invocación directa a kmod (`/bin/kmod modprobe ...`) sea
+     rechazada por kmod; y añadir prueba de las rutas directas.
+
+2. **NIT 2 original residual — `wait_for_association` sin timeout por hijo:**
+   `tiny-net.rs:415-440` sigue usando `Command::output()` sin deadline en
+   `wpa_cli` (`:425`) e `iw` (`:430`); si uno se cuelga, el `ASSOC_TIMEOUT`
+   de 15 s no se respeta. Usar spawn + deadline con kill o un wrapper con
+   timeout. (Además, `--dry-run` de `wifi connect` ya no imprime el comando
+   `udhcpc`, menor.)
+
+3. **NIT 6 nuevo (regresión real) — la TUI de `tiny-net` ya no hace DHCP:**
+   `connect_captured` (`tiny-net.rs:874-894`) solo ejecuta los 3 comandos
+   de `connect_argv` (`:889-892`); al sacar `udhcpc` de `connect_argv`,
+   la TUI no espera asociación ni ejecuta DHCP, así que "conectar" desde la
+   TUI deja la interfaz sin IP (antes sí ejecutaba `udhcpc`). Extraer un
+   helper compartido (`conectar + esperar asociación + dhcp`) y usarlo en
+   `cmd_connect` y `connect_captured`.
+
+4. **NIT 4 original residual — informe desactualizado en la sección 1 y
+   comentarios:**
+   `REPORT-STAGE-02.5-FIXES.md:20-22` sigue diciendo
+   `/usr/lib/kmod/modprobe -> /bin/kmod` y que `modprobe-ta` delega en
+   `/usr/lib/kmod/modprobe`; ahora `modprobe-ta:16` delega en
+   `/usr/lib/kmod-impl/modprobe` y `/usr/lib/kmod/modprobe` apunta (o
+   debería apuntar) a `modprobe-ta`. Actualizar el informe con `baf0a8c`.
+   También `build-unified-iso.sh:226-229` dice que el firmware se "mueve
+   fuera del árbol" para `--root-dir`, pero ahora se excluye del SquashFS
+   con `-e` sin tocar el árbol; y el informe (`:63-64`) dice "extrae".
+   Redacción a corregir.
+
+### Resumen actualizado
+
+- Licencia: **OK**.
+- Arranque/RAM: sin bloqueo (cambios nuevos de `baf0a8c` no se validaron
+  en QEMU por la regla de solo lectura; el informe tampoco lo afirma).
+- Exclusión de módulos: **NO cerrada** (NIT 1 vigente).
+- `wifi connect` CLI: **OK** salvo timeout de hijo (NIT 2 residual).
+- TUI `wifi connect`: **regresión** sin DHCP (NIT 3 nuevo).
+- Informe: parcialmente actualizado; sección 1 obsoleta (NIT 4 nuevo).
+- **Veredicto final vigente: `APPROVED-WITH-NITS`.**
