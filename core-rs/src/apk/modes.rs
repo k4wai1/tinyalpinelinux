@@ -694,14 +694,28 @@ impl SharedSession {
         probe: &P,
         plan: &EphemeralPlan,
     ) -> Result<SessionOutcome, String> {
-        let count = self.acquire(ops, probe, plan)?;
+        self.acquire(ops, probe, plan)?;
         let run_result = ops.run(plan);
         if !plan.mode.auto_unmount() {
+            // `ondemand` keeps the mount, but this process no longer uses it:
+            // drop our reference so `del` can unmount once nobody else holds it.
+            let release_result = self.release(ops, probe, plan);
+            let (remaining_refs, unmounted) = match release_result {
+                Ok(values) => values,
+                Err(release_error) => match run_result {
+                    Ok(_) => return Err(release_error),
+                    Err(run_error) => {
+                        return Err(format!(
+                            "command failed: {run_error}; release/unmount failed: {release_error}"
+                        ));
+                    }
+                },
+            };
             let exit_code = run_result?;
             return Ok(SessionOutcome {
                 exit_code,
-                remaining_refs: count,
-                unmounted: false,
+                remaining_refs,
+                unmounted,
             });
         }
         let release_result = self.release(ops, probe, plan);
@@ -1046,6 +1060,42 @@ mod tests {
         assert!(unmounted);
         assert!(!mounted.get());
         assert_eq!(log.borrow().iter().filter(|l| l.starts_with("umount")).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_session_ondemand_releases_own_ref_but_keeps_mount() {
+        let dir = unique_dir("shared-ondemand");
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mounted = Rc::new(Cell::new(false));
+        let probe = TrackingProbe {
+            mounted: mounted.clone(),
+        };
+        let mut ops = TrackingOps {
+            log: log.clone(),
+            mounted: mounted.clone(),
+            fail_mount: false,
+        };
+        let mut session = SharedSession::new(&dir);
+        let plan = plan("docker", LifecycleMode::OnDemand);
+
+        let first = session.run(&mut ops, &probe, &plan).unwrap();
+        assert_eq!(first.remaining_refs, 0);
+        assert!(!first.unmounted);
+        assert!(mounted.get());
+        assert_eq!(session.refs().count(&plan.mount_key()).unwrap(), 0);
+
+        let second = session.run(&mut ops, &probe, &plan).unwrap();
+        assert_eq!(second.remaining_refs, 0);
+        assert!(mounted.get());
+        assert_eq!(
+            log.borrow().iter().filter(|l| l.starts_with("mount")).count(),
+            1
+        );
+        assert_eq!(
+            log.borrow().iter().filter(|l| l.starts_with("umount")).count(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
