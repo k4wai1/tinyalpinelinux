@@ -546,6 +546,28 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_prefix_stops_at_component_boundary() {
+        assert!(fuzzy_matches("3.12.3-r1", "3.12"));
+        assert!(fuzzy_matches("3.12.3_p1", "3.12"));
+        assert!(fuzzy_matches("3.12_rc1", "3.12"));
+        assert!(!fuzzy_matches("3.120", "3.12"));
+        assert!(!fuzzy_matches("3.13", "3.12"));
+        assert!(fuzzy_matches("3.12-r0", "3.12-r0"));
+        assert!(!fuzzy_matches("3.12-r1", "3.12-r0"));
+        assert!(!fuzzy_matches("3.12.3-r0", "3.12-r0"));
+    }
+
+    #[test]
+    fn compare_version_ordering_semantics() {
+        assert_eq!(v("1.2-r0").cmp_version(&v("1.2-r0")), Ordering::Equal);
+        assert_eq!(v("1.2-r1").cmp_version(&v("1.2-r0")), Ordering::Greater);
+        assert_eq!(v("1.2").cmp_version(&v("1.2.0")), Ordering::Less);
+        assert_eq!(v("1.2.3-r9").cmp_version(&v("1.2.3-r10")), Ordering::Less);
+        assert_eq!(v("1.2_p1").cmp_version(&v("1.2")), Ordering::Greater);
+        assert_eq!(v("1.2_rc1").cmp_version(&v("1.2")), Ordering::Less);
+    }
+
+    #[test]
     fn invalid_nothing_panics() {
         assert_eq!(compare("", ""), Ordering::Equal);
         assert_eq!(compare("1.0", "1.0"), Ordering::Equal);

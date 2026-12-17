@@ -776,6 +776,60 @@ p:so:libz.so.1=1.4";
     }
 
     #[test]
+    fn fuzzy_operator_requires_component_prefix_boundary() {
+        let dep = Dependency::parse("python3~3.12").unwrap();
+        assert_eq!(dep.op, Some(DepOp::Fuzzy));
+        // Prefix match: any 3.12.x, including suffixes/revisions of 3.12.
+        for have in ["3.12", "3.12.0", "3.12.3-r1", "3.12.3_p1", "3.12_rc1"] {
+            assert!(
+                dep.version_satisfied(&AlpineVersion::parse(have)),
+                "python3~3.12 debe aceptar {have}"
+            );
+        }
+        // Not a raw string prefix: 3.1, 3.13 and 3.120 are different versions.
+        for have in ["3.1", "3.13", "3.120"] {
+            assert!(
+                !dep.version_satisfied(&AlpineVersion::parse(have)),
+                "python3~3.12 no debe aceptar {have}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_operator_with_revision_stops_at_revision() {
+        let pinned = Dependency::parse("foo~1.2-r0").unwrap();
+        assert!(pinned.version_satisfied(&AlpineVersion::parse("1.2-r0")));
+        assert!(!pinned.version_satisfied(&AlpineVersion::parse("1.2-r1")));
+        assert!(!pinned.version_satisfied(&AlpineVersion::parse("1.2.3-r0")));
+        assert!(!pinned.version_satisfied(&AlpineVersion::parse("1.3-r0")));
+    }
+
+    #[test]
+    fn checksum_operator_is_identity_not_version_range() {
+        let tag = Checksum::sha1(&[0u8; 20]).unwrap();
+        let token = format!("busybox><{}", tag.encode());
+        let dep = Dependency::parse(&token).unwrap();
+        assert_eq!(dep.op, Some(DepOp::Checksum));
+        // `><` has apk's LESS|GREATER mask, reused by dependencies as an
+        // identity (checksum) constraint: it can never match a version alone.
+        for version in ["1.0", "1.0-r0", "2.0-r0"] {
+            assert!(!dep.version_satisfied(&AlpineVersion::parse(version)));
+        }
+        assert!(!DepOp::Checksum.matches(
+            &AlpineVersion::parse("1.0"),
+            &AlpineVersion::parse("1.0")
+        ));
+        let mut entry = IndexEntry::parse_record(ZLIB_RECORD).unwrap();
+        entry.name = "busybox".into();
+        entry.checksum = Checksum::sha1(&[0u8; 20]).unwrap();
+        assert!(crate::apk::resolver::matches_any(&dep, &entry));
+        entry.checksum = Checksum::sha1(&[1u8; 20]).unwrap();
+        assert!(!crate::apk::resolver::matches_any(&dep, &entry));
+        entry.checksum = Checksum::sha256(&[0u8; 32]).unwrap();
+        assert!(!crate::apk::resolver::matches_any(&dep, &entry));
+    }
+
+    #[test]
     fn dependency_or_groups_are_parsed() {
         let dep = Dependency::parse("busybox,cmd:sh>=1.0").unwrap();
         assert_eq!(dep.name, DepName::Package("busybox".into()));

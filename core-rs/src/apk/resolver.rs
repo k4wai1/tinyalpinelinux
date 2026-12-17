@@ -180,7 +180,7 @@ impl<'a> Resolver<'a> {
     /// alternative wins (matching apk). Inside one alternative direct package
     /// names are tried before virtual providers, and both are sorted by
     /// repository priority, provider priority and version.
-    fn ranked_candidates(&self, dep: &Dependency, policy: RepoPolicy) -> Vec<Candidate> {
+    fn ranked_candidates(&self, dep: &Dependency, policy: RepoPolicy, arch: &str) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
         for alternative in dep.alternatives() {
             let mut direct = Vec::new();
@@ -194,8 +194,10 @@ impl<'a> Resolver<'a> {
                 provided.extend(list.iter().copied());
             }
             let keep = |candidate: &Candidate| {
+                let pkg = self.package(*candidate);
                 self.repo_allowed(*candidate, policy)
-                    && matches_single(alternative, self.package(*candidate))
+                    && arch_allowed(&pkg.arch, arch)
+                    && matches_single(alternative, pkg)
             };
             direct.retain(|candidate| keep(candidate));
             provided.retain(|candidate| keep(candidate));
@@ -208,6 +210,51 @@ impl<'a> Resolver<'a> {
             }
         }
         out
+    }
+
+    /// Classify where `dep` is available, ignoring the version constraint.
+    ///
+    /// Returns `(exists_any, exists_for_arch, exists_in_allowed_repo,
+    /// filtered_repo_tags)`. Used to produce accurate errors: a package that
+    /// exists only behind a repository filtered by policy (or for another
+    /// architecture) is distinct from a package whose versions are all too
+    /// old/new.
+    fn availability(
+        &self,
+        dep: &Dependency,
+        policy: RepoPolicy,
+        arch: &str,
+    ) -> (bool, bool, bool, Vec<String>) {
+        let mut exists_any = false;
+        let mut exists_arch = false;
+        let mut exists_allowed = false;
+        let mut filtered: Vec<String> = Vec::new();
+        for alternative in dep.alternatives() {
+            let mut candidates: Vec<Candidate> = Vec::new();
+            if let DepName::Package(name) = &alternative.name {
+                if let Some(list) = self.by_name.get(name) {
+                    candidates.extend(list.iter().copied());
+                }
+            }
+            if let Some(list) = self.by_provide.get(&alternative.name) {
+                candidates.extend(list.iter().copied());
+            }
+            for candidate in candidates {
+                exists_any = true;
+                let pkg = self.package(candidate);
+                if !arch_allowed(&pkg.arch, arch) {
+                    continue;
+                }
+                exists_arch = true;
+                let repo = &self.repos[candidate.0];
+                if repo_allowed(&repo.tag, policy) {
+                    exists_allowed = true;
+                } else if !filtered.contains(&repo.tag) {
+                    filtered.push(repo.tag.clone());
+                }
+            }
+        }
+        (exists_any, exists_arch, exists_allowed, filtered)
     }
 
     /// Best candidate for `dep`, or `None` if none satisfies it.
@@ -226,9 +273,9 @@ impl<'a> Resolver<'a> {
         for _ in 0..MAX_INSTALL_IF_ROUNDS {
             let mut selection = Selection::default();
             let mut steps = 0usize;
-            self.solve(req.policy, &mut selection, &roots, &mut steps)?;
+            self.solve(req.policy, &req.arch, &mut selection, &roots, &mut steps)?;
             let result = self.finish(req, &selection);
-            let extra = self.install_if_extra(&result, &selection, req.policy);
+            let extra = self.install_if_extra(&result, &selection, req.policy, &req.arch);
             if extra.is_empty() {
                 return Ok(result);
             }
@@ -277,6 +324,7 @@ impl<'a> Resolver<'a> {
     fn solve(
         &self,
         policy: RepoPolicy,
+        arch: &str,
         selection: &mut Selection,
         queue: &[Dependency],
         steps: &mut usize,
@@ -299,27 +347,32 @@ impl<'a> Resolver<'a> {
                 ));
             }
             selection.forbidden.push(dep.clone());
-            return self.solve(policy, selection, rest, steps);
+            return self.solve(policy, arch, selection, rest, steps);
         }
 
         if selection.satisfies(dep, self) {
-            return self.solve(policy, selection, rest, steps);
+            return self.solve(policy, arch, selection, rest, steps);
         }
 
-        let candidates = self.ranked_candidates(dep, policy);
+        let candidates = self.ranked_candidates(dep, policy, arch);
 
         if candidates.is_empty() {
-            let name_exists = dep.alternatives().any(|alternative| match &alternative.name {
-                DepName::Package(name) => {
-                    self.by_name.contains_key(name)
-                        || self.by_provide.contains_key(&alternative.name)
-                }
-                _ => self.by_provide.contains_key(&alternative.name),
-            });
-            return Err(if name_exists {
-                ResolveError::VersionMismatch(dep.name.bare().to_string())
+            let (exists_any, exists_arch, exists_allowed, filtered) =
+                self.availability(dep, policy, arch);
+            let bare = dep.name.bare();
+            return Err(if exists_allowed {
+                ResolveError::VersionMismatch(bare.to_string())
+            } else if exists_arch {
+                ResolveError::VersionMismatch(format!(
+                    "{bare} (disponible solo en {} filtrado por política)",
+                    filtered.join(", ")
+                ))
+            } else if exists_any {
+                ResolveError::VersionMismatch(format!(
+                    "{bare} (no disponible para arquitectura {arch})"
+                ))
             } else {
-                ResolveError::Unsatisfiable(dep.name.bare().to_string())
+                ResolveError::Unsatisfiable(bare.to_string())
             });
         }
 
@@ -339,7 +392,7 @@ impl<'a> Resolver<'a> {
             let mut next_queue = Vec::with_capacity(rest.len() + dependencies.len());
             next_queue.extend_from_slice(rest);
             next_queue.extend(dependencies);
-            match self.solve(policy, &mut alternative, &next_queue, steps) {
+            match self.solve(policy, arch, &mut alternative, &next_queue, steps) {
                 Ok(()) => {
                     *selection = alternative;
                     return Ok(());
@@ -466,6 +519,7 @@ impl<'a> Resolver<'a> {
         result: &ResolveResult,
         selection: &Selection,
         policy: RepoPolicy,
+        arch: &str,
     ) -> Vec<Candidate> {
         let mut best: BTreeMap<String, Candidate> = BTreeMap::new();
         for (ri, repo) in self.repos.iter().enumerate() {
@@ -473,7 +527,10 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             for (pi, pkg) in repo.packages.iter().enumerate() {
-                if selection.names.contains(&pkg.name) || pkg.install_if.is_empty() {
+                if selection.names.contains(&pkg.name)
+                    || pkg.install_if.is_empty()
+                    || !arch_allowed(&pkg.arch, arch)
+                {
                     continue;
                 }
                 let all_hold = pkg
@@ -599,6 +656,28 @@ fn repo_allowed(tag: &str, policy: RepoPolicy) -> bool {
             !lower.contains("edge") && !lower.contains("testing")
         }
     }
+}
+
+/// True when a package with `pkg_arch` can be installed for `target`.
+///
+/// `all`/`noarch` packages are architecture-independent (both as candidate
+/// and as request target), and an unspecified architecture accepts anything.
+pub fn arch_allowed(pkg_arch: &str, target: &str) -> bool {
+    let pkg = pkg_arch.trim();
+    let target = target.trim();
+    if pkg.is_empty() || target.is_empty() {
+        return true;
+    }
+    if is_arch_independent(pkg) || is_arch_independent(target) {
+        return true;
+    }
+    pkg.eq_ignore_ascii_case(target)
+}
+
+fn is_arch_independent(arch: &str) -> bool {
+    arch.eq_ignore_ascii_case("all")
+        || arch.eq_ignore_ascii_case("noarch")
+        || arch.eq_ignore_ascii_case("any")
 }
 
 #[cfg(test)]
@@ -900,5 +979,108 @@ mod tests {
         let resolver = Resolver::new(&repos);
         let error = resolver.resolve(&request(&["foo", "ghost"])).unwrap_err();
         assert_eq!(error, ResolveError::Unsatisfiable("ghost".into()));
+    }
+
+    #[test]
+    fn filters_candidates_by_requested_arch() {
+        let mut foreign = pkg("foreign", "1.0-r0", &[], &[], None);
+        foreign.arch = "aarch64".into();
+        let mut noarch = pkg("data", "1.0-r0", &[], &[], None);
+        noarch.arch = "noarch".into();
+        let mut all = pkg("scripts", "1.0-r0", &[], &[], None);
+        all.arch = "all".into();
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                foreign,
+                noarch,
+                all,
+                pkg("app", "1.0-r0", &[], &["data", "scripts"], None),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["app"])).unwrap();
+        let names: Vec<_> = result.packages.iter().map(|p| p.entry.name.as_str()).collect();
+        assert!(names.contains(&"data"));
+        assert!(names.contains(&"scripts"));
+        assert!(names.contains(&"app"));
+
+        let error = resolver.resolve(&request(&["foreign"])).unwrap_err();
+        match error {
+            ResolveError::VersionMismatch(message) => {
+                assert!(message.contains("foreign"));
+                assert!(message.contains("arquitectura x86_64"));
+            }
+            other => panic!("error inesperado: {other:?}"),
+        }
+
+        let mut arm_request = request(&["foreign"]);
+        arm_request.arch = "aarch64".into();
+        let result = resolver.resolve(&arm_request).unwrap();
+        assert_eq!(result.packages[0].entry.name, "foreign");
+    }
+
+    #[test]
+    fn excludes_transitive_dependency_of_wrong_arch() {
+        let mut foreign = pkg("foreign", "1.0-r0", &[], &[], None);
+        foreign.arch = "aarch64".into();
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![foreign, pkg("app", "1.0-r0", &[], &["foreign"], None)],
+        )];
+        let resolver = Resolver::new(&repos);
+        let error = resolver.resolve(&request(&["app"])).unwrap_err();
+        assert!(matches!(error, ResolveError::VersionMismatch(_)));
+    }
+
+    #[test]
+    fn version_mismatch_reports_repo_filtered_by_policy() {
+        let repos = vec![
+            repo("main", 10, vec![pkg("base", "1.0-r0", &[], &[], None)]),
+            repo("edge", 20, vec![pkg("foo", "2.0-r0", &[], &[], None)]),
+        ];
+        let resolver = Resolver::new(&repos);
+        let mut req = request(&["foo"]);
+        req.policy = RepoPolicy::StableOnly;
+        let error = resolver.resolve(&req).unwrap_err();
+        match error {
+            ResolveError::VersionMismatch(message) => {
+                assert!(message.contains("foo"));
+                assert!(message.contains("edge"));
+                assert!(message.contains("filtrado por política"));
+            }
+            other => panic!("error inesperado: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolves_fuzzy_provides_and_checksum_constraint() {
+        let mut old = pkg("busybox", "1.0-r0", &[], &[], None);
+        old.checksum = Checksum::sha1(&[0u8; 20]).unwrap();
+        let mut new = pkg("busybox", "2.0-r0", &[], &[], None);
+        new.checksum = Checksum::sha1(&[1u8; 20]).unwrap();
+        let token = format!("busybox><{}", old.checksum.encode());
+        let repos = vec![repo(
+            "main",
+            10,
+            vec![
+                old,
+                new,
+                pkg("app", "1.0-r0", &[], &["python3~3.12"], None),
+                pkg("python3", "3.12.3-r1", &[], &[], None),
+            ],
+        )];
+        let resolver = Resolver::new(&repos);
+        let result = resolver.resolve(&request(&["app", &token])).unwrap();
+        let names: Vec<_> = result.packages.iter().map(|p| p.entry.name.as_str()).collect();
+        assert!(names.contains(&"python3"));
+        let busybox = result
+            .packages
+            .iter()
+            .find(|package| package.entry.name == "busybox")
+            .expect("busybox seleccionado por checksum");
+        assert_eq!(busybox.entry.version.as_str(), "1.0-r0");
     }
 }
