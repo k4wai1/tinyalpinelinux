@@ -7,14 +7,18 @@
 //! |--------------|----------------------------------------------------------------|
 //! | `update`     | Download and verify `APKINDEX.tar.gz` for every repository.     |
 //! | `index`      | Inspect a local `APKINDEX.tar.gz` (optionally verify).           |
+//! | `info`       | Show metadata and `.sqfs` size for a package.                    |
+//! | `list`       | List installed packages (world + present layers), mode, mount.   |
 //! | `add`        | Resolve requested packages, download, verify and build a layer.  |
-//! | `del`        | Remove packages from `world` (layers are rebuilt offline).       |
+//! | `del`        | Unmount safely, remove layer image and drop from `world`.        |
 //! | `upgrade`    | Re-resolve the whole `world` and rebuild its layer.              |
 //! | `search`     | Fuzzy package search over the cached indexes.                    |
 //! | `mode`       | Assign `onboot`/`ondemand`/`ephemeral`/`offline` to packages.    |
 //! | `onboot`     | List or mark packages available from boot.                       |
 //! | `ondemand`   | Mount a package layer and keep it until explicitly released.     |
 //! | `ephemeral`  | Mount, run and auto-unmount when the last user exits.            |
+//! | `run`        | Mount ephemerally, run `<cmd>`, propagate exit code, unmount.    |
+//! | `glibc`      | Run a binary inside the isolated `glibc-compat` capsule.         |
 //! | `offline`    | `add` restricted to local indexes/packages (no network).         |
 //! | `tui`        | Line-based fuzzy search + mode assignment.                       |
 //!
@@ -32,10 +36,10 @@ mod apk;
 use apk::container::{
     read_index_text, verify_index_signature, ApkContainer, SignatureStatus,
 };
-use apk::index::{parse_apkindex, Dependency, IndexEntry};
+use apk::index::{parse_apkindex, DepName, Dependency, IndexEntry};
 use apk::layer::{build_layer, ensure_disk_staging};
 use apk::modes::{
-    EphemeralPlan, LifecycleMode, ModeTable, MountOps, ProcMounts, SharedSession,
+    EphemeralPlan, FileRefStore, LifecycleMode, ModeTable, MountOps, ProcMounts, SharedSession,
 };
 use apk::resolver::{RepoIndex, RepoPolicy, ResolveRequest, Resolver};
 use apk::search;
@@ -59,6 +63,10 @@ const DEFAULT_KEYS: &str = "/etc/apk/keys";
 const DEFAULT_ARCH: &str = "x86_64";
 const DEFAULT_STATE: &str = "/var/lib/tinyapk";
 const DEFAULT_REFS: &str = "/run/tiny-apk";
+const DEFAULT_EXTENSIONS: &str = "/ext";
+const GLIBC_CAPSULE: &str = "glibc-compat";
+const GLIBC_CAPSULE_IMAGE: &str = "glibc-compat.sqfs";
+const GLIBC_DEFAULT_MOUNT: &str = "/run/tinyapk/glibc/glibc-compat";
 
 fn main() {
     if let Err(message) = run() {
@@ -76,6 +84,8 @@ fn run() -> Result<(), String> {
     match command.as_str() {
         "update" => cmd_update(&rest),
         "index" => cmd_index(&rest),
+        "info" => cmd_info(&rest),
+        "list" => cmd_list(&rest),
         "add" => cmd_add(&rest, false),
         "upgrade" => cmd_add(&rest, true),
         "del" | "delete" | "remove" => cmd_del(&rest),
@@ -84,6 +94,8 @@ fn run() -> Result<(), String> {
         "onboot" => cmd_onboot(&rest),
         "ondemand" => cmd_lifecycle(&rest, LifecycleMode::OnDemand),
         "ephemeral" => cmd_lifecycle(&rest, LifecycleMode::Ephemeral),
+        "run" => cmd_run(&rest),
+        "glibc" => cmd_glibc(&rest),
         "offline" => cmd_offline(&rest),
         "tui" => cmd_tui(&rest),
         "-h" | "--help" | "help" => usage(),
@@ -98,17 +110,22 @@ fn usage() -> Result<(), String> {
          USO:\n\
          \x20 tiny-apk update [--root DIR] [--repo URL]... [--cache DIR] [--keys DIR] [--arch A]\n\
          \x20 tiny-apk index <APKINDEX.tar.gz> [--verify] [--keys DIR] [--json] [--filter NOMBRE]\n\
-         \x20 tiny-apk add [--root DIR] [--repo URL]... [--cache DIR] [--keys DIR] [--arch A]\n\
-         \x20             [--stage DIR] [--image PATH] [--name NOMBRE] [--allow-edge]\n\
-         \x20             [--offline] [PAQUETE]...\n\
+         \x20 tiny-apk info <PAQUETE> [--cache DIR] [--keys DIR] [--root DIR] [--allow-edge] [--allow-unsigned]\n\
+         \x20 tiny-apk list [--root DIR] [--cache DIR] [--state DIR]\n\
+         \x20 tiny-apk add [--mode onboot|ondemand|ephemeral] [--root DIR] [--repo URL]...\n\
+         \x20             [--cache DIR] [--keys DIR] [--arch A] [--stage DIR]\n\
+         \x20             [--image PATH] [--name NOMBRE] [--allow-edge] [--offline]\n\
+         \x20             [PAQUETE]...\n\
          \x20 tiny-apk upgrade [mismas opciones que add; usa world]\n\
-         \x20 tiny-apk del [--root DIR] [--cache DIR] PAQUETE...\n\
+         \x20 tiny-apk del [--root DIR] [--cache DIR] [--state DIR] PAQUETE...\n\
          \x20 tiny-apk search [--cache DIR] [--allow-unsigned] <consulta difusa>\n\
          \x20 tiny-apk mode set <onboot|ondemand|ephemeral|offline> PAQUETE...\n\
          \x20 tiny-apk mode list|remove PAQUETE\n\
          \x20 tiny-apk onboot [PAQUETE...]\n\
          \x20 tiny-apk ondemand PAQUETE [--image SQFS] [--mount DIR] [--state DIR] [--dry-run] [-- CMD...]\n\
          \x20 tiny-apk ephemeral PAQUETE [--image SQFS] [--mount DIR] [--state DIR] [--dry-run] [-- CMD...]\n\
+         \x20 tiny-apk run PAQUETE [--image SQFS] [--mount DIR] [--state DIR] [--dry-run] -- CMD...\n\
+         \x20 tiny-apk glibc [--extensions DIR] [--image SQFS] [--mount DIR] [--dry-run] [--] CMD...\n\
          \x20 tiny-apk offline [opciones de add] PAQUETE...\n\
          \x20 tiny-apk tui [--cache DIR] [--state DIR]\n\
          \n\
@@ -117,6 +134,8 @@ fn usage() -> Result<(), String> {
          \x20 ondemand   se monta al usarlo y permanece montado hasta liberarlo\n\
          \x20 ephemeral  se monta, ejecuta y desmonta al salir del último usuario\n\
          \x20 offline    solo índice/firma locales, sin red (fail-closed)\n\
+         \x20 glibc      cápsula aislada glibc-compat: usa su propio ld-linux y nunca\n\
+         \x20            toca /lib/ld-musl-x86_64.so.1; solo se monta al invocarla\n\
          \n\
          Los paquetes nunca se extraen en /: se despliegan en un staging de disco y\n\
          se empaquetan con 'mksquashfs -comp zstd'."
@@ -196,6 +215,329 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
         println!("-- {} paquetes", entries.len());
     }
     Ok(())
+}
+
+fn cmd_info(args: &[String]) -> Result<(), String> {
+    let opts = Options::parse(args)?;
+    let Some(package) = opts.positionals.first() else {
+        return Err("falta el nombre del paquete".into());
+    };
+    let indexes = load_indexes(&opts)?;
+    let dependency = Dependency::parse(package)
+        .ok_or_else(|| format!("nombre de paquete inválido: {package:?}"))?;
+    let policy = if opts.allow_edge {
+        RepoPolicy::AllowEdge
+    } else {
+        RepoPolicy::StableOnly
+    };
+    let resolver = Resolver::new(&indexes);
+    let (repo_index, package_index) = resolver
+        .best_candidate(&dependency, policy)
+        .ok_or_else(|| format!("paquete no encontrado en los índices cacheados: {package}"))?;
+    let repo = &indexes[repo_index];
+    let entry = &repo.packages[package_index];
+
+    println!("nombre: {}", entry.name);
+    println!("versión: {}", entry.version.as_str());
+    println!("repo: {} ({})", repo.tag, repo.base_url);
+    if !entry.description.is_empty() {
+        println!("descripción: {}", entry.description);
+    }
+    println!("tamaño instalado: {} bytes", entry.installed_size);
+    println!("tamaño .apk: {} bytes", entry.size);
+    let dependencies = format_dependencies(&entry.depends);
+    println!(
+        "dependencias: {}",
+        if dependencies.is_empty() {
+            "ninguna".to_string()
+        } else {
+            dependencies.join(", ")
+        }
+    );
+    let provides: Vec<String> = entry
+        .provides
+        .iter()
+        .map(|provide| match &provide.version {
+            Some(version) => format!("{}={}", format_dep_name(&provide.name), version.as_str()),
+            None => format_dep_name(&provide.name),
+        })
+        .collect();
+    println!(
+        "provides: {}",
+        if provides.is_empty() {
+            "ninguno".to_string()
+        } else {
+            provides.join(", ")
+        }
+    );
+
+    let image = package_images(&opts, &entry.name)
+        .into_iter()
+        .find(|path| path.is_file());
+    match image {
+        Some(path) => {
+            let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            println!("imagen: {} ({} bytes)", path.display(), size);
+        }
+        None => println!("imagen: no construida"),
+    }
+    let table = ModeTable::load(&modes_path(&opts))?;
+    println!("modo: {}", mode_label(table.get(&entry.name)));
+    Ok(())
+}
+
+fn cmd_list(args: &[String]) -> Result<(), String> {
+    let opts = Options::parse(args)?;
+    let world_text = fs::read_to_string(opts.world_path()).unwrap_or_default();
+    let layers = layer_names(&images_dir(&opts));
+    let packages = installed_packages(&world_text, &layers);
+    if packages.is_empty() {
+        println!("no hay paquetes instalados (world vacío y sin capas)");
+        return Ok(());
+    }
+    let table = ModeTable::load(&modes_path(&opts))?;
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    for package in packages {
+        let mounted = if is_image_mounted(&mounts, &package) {
+            "montado"
+        } else {
+            "no-montado"
+        };
+        println!(
+            "{}\t{}\t{}\t{}",
+            package,
+            mode_label(table.get(&package)),
+            mounted,
+            if package_image_exists(&opts, &package) {
+                "sqfs"
+            } else {
+                "-"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn images_dir(opts: &Options) -> PathBuf {
+    opts.cache.join("layers")
+}
+
+fn package_images(opts: &Options, package: &str) -> Vec<PathBuf> {
+    let mut images = vec![images_dir(opts).join(format!("{package}.sqfs"))];
+    if opts.name == package {
+        images.push(opts.image.clone());
+    }
+    images.sort();
+    images.dedup();
+    images
+}
+
+fn package_image_exists(opts: &Options, package: &str) -> bool {
+    package_images(opts, package)
+        .into_iter()
+        .any(|path| path.is_file())
+}
+
+fn layer_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("sqfs") {
+                return None;
+            }
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn installed_packages(world_text: &str, layers: &[String]) -> Vec<String> {
+    let mut packages: BTreeSet<String> = world_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(package_name)
+        .collect();
+    for layer in layers {
+        packages.insert(layer.clone());
+    }
+    packages.into_iter().collect()
+}
+
+fn package_name(token: &str) -> String {
+    token
+        .trim_start_matches('!')
+        .split(|c: char| matches!(c, '=' | '<' | '>' | '~'))
+        .next()
+        .unwrap_or(token)
+        .to_string()
+}
+
+fn format_dep_name(name: &DepName) -> String {
+    match name {
+        DepName::Package(value) => value.clone(),
+        DepName::Soname(value) => format!("so:{value}"),
+        DepName::Command(value) => format!("cmd:{value}"),
+        DepName::PkgConfig(value) => format!("pc:{value}"),
+        DepName::Path(value) => value.clone(),
+    }
+}
+
+fn format_dependencies(dependencies: &[Dependency]) -> Vec<String> {
+    dependencies
+        .iter()
+        .map(|dependency| {
+            let mut text = String::new();
+            if dependency.conflict {
+                text.push('!');
+            }
+            text.push_str(&format_dep_name(&dependency.name));
+            if let Some(op) = dependency.op {
+                text.push_str(&op.to_string());
+                if let Some(checksum) = &dependency.checksum {
+                    text.push_str(checksum);
+                } else if let Some(version) = &dependency.version {
+                    text.push_str(version.as_str());
+                }
+            }
+            for alternative in &dependency.or {
+                text.push(',');
+                if alternative.conflict {
+                    text.push('!');
+                }
+                text.push_str(&format_dep_name(&alternative.name));
+                if let Some(op) = alternative.op {
+                    text.push_str(&op.to_string());
+                    if let Some(version) = &alternative.version {
+                        text.push_str(version.as_str());
+                    }
+                }
+            }
+            text
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountRecord {
+    source: String,
+    mountpoint: String,
+    fstype: String,
+}
+
+fn parse_mounts(text: &str) -> Vec<MountRecord> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let source = fields.next()?;
+            let mountpoint = fields.next()?;
+            let fstype = fields.next()?;
+            Some(MountRecord {
+                source: source.to_string(),
+                mountpoint: mountpoint.to_string(),
+                fstype: fstype.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn trim_sqfs(name: &str) -> &str {
+    name.strip_suffix(".sqfs").unwrap_or(name)
+}
+
+fn mount_matches_package(record: &MountRecord, package: &str) -> bool {
+    if record.fstype != "squashfs" {
+        return false;
+    }
+    let source_name = record
+        .source
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(&record.source);
+    let mount_name = record
+        .mountpoint
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(&record.mountpoint);
+    trim_sqfs(source_name) == package || trim_sqfs(mount_name) == package
+}
+
+fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {
+    let mut points: Vec<String> = parse_mounts(mounts_text)
+        .into_iter()
+        .filter(|record| mount_matches_package(record, package))
+        .map(|record| record.mountpoint)
+        .collect();
+    points.sort();
+    points.dedup();
+    points
+}
+
+fn is_image_mounted(mounts_text: &str, package: &str) -> bool {
+    parse_mounts(mounts_text)
+        .iter()
+        .any(|record| mount_matches_package(record, package))
+}
+
+fn path_under_mount(candidate: &str, mountpoint: &str) -> bool {
+    let mountpoint = mountpoint.trim_end_matches('/');
+    candidate == mountpoint
+        || candidate
+            .strip_prefix(mountpoint)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn proc_uses_mountpoint(proc_root: &Path, mountpoint: &Path) -> bool {
+    let needle = mountpoint.to_string_lossy().to_string();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let Some(pid) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !pid.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let base = entry.path();
+        for link in ["cwd", "exe", "root"] {
+            if let Ok(target) = fs::read_link(base.join(link)) {
+                if path_under_mount(&target.to_string_lossy(), &needle) {
+                    return true;
+                }
+            }
+        }
+        let fd_dir = base.join("fd");
+        if let Ok(fds) = fs::read_dir(fd_dir) {
+            for fd in fds.filter_map(|fd| fd.ok()) {
+                if let Ok(target) = fs::read_link(fd.path()) {
+                    if path_under_mount(&target.to_string_lossy(), &needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Ok(maps) = fs::read_to_string(base.join("maps")) {
+            for line in maps.lines() {
+                if let Some(path) = line.split_whitespace().last() {
+                    if path_under_mount(path, &needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
@@ -312,6 +654,21 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     if !upgrade {
         update_world(&opts.world_path(), &opts.positionals, true)?;
     }
+    if !upgrade || opts.mode.is_some() {
+        let mode = opts.mode.unwrap_or(LifecycleMode::OnBoot);
+        if !opts.positionals.is_empty() {
+            let path = modes_path(&opts);
+            let mut table = ModeTable::load(&path)?;
+            for token in &opts.positionals {
+                table.set(&package_name(token), mode);
+            }
+            table.save(&path)?;
+            println!(
+                "modo {mode} asignado a {} paquete(s)",
+                opts.positionals.len()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -320,16 +677,77 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
     if opts.positionals.is_empty() {
         return Err("indica al menos un paquete a eliminar".into());
     }
+    let mounts_text = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let refs = FileRefStore::new(DEFAULT_REFS);
+    let modes_file = modes_path(&opts);
+    let mut table = ModeTable::load(&modes_file)?;
+    let mut mode_changed = false;
+    let mut unmounted = 0usize;
+    let mut removed_images = 0usize;
+
+    for token in &opts.positionals {
+        let package = package_name(token);
+        validate_package_name(&package)?;
+        let points = mounted_package_points(&mounts_text, &package);
+        // Refuse before unmounting anything when a mount is still in use.
+        for point in &points {
+            let count = refs.count(point).unwrap_or(0);
+            if count > 0 {
+                return Err(format!(
+                    "{package} en uso: {count} referencia(s) activas en {point}; \
+                     espera a que terminen antes de eliminar"
+                ));
+            }
+            if proc_uses_mountpoint(Path::new("/proc"), Path::new(point)) {
+                return Err(format!(
+                    "{package} en uso por procesos activos en {point}; \
+                     ciérralos antes de eliminar"
+                ));
+            }
+        }
+        for point in &points {
+            run_argv(&["umount".to_string(), point.clone()])?;
+            let _ = refs.reset(point);
+            println!("desmontado: {point}");
+            unmounted += 1;
+        }
+        for image in package_images(&opts, &package) {
+            if image.is_file() {
+                fs::remove_file(&image).map_err(|error| {
+                    format!("no se pudo eliminar {}: {error}", image.display())
+                })?;
+                println!("imagen eliminada: {}", image.display());
+                removed_images += 1;
+            }
+        }
+        if table.remove(&package).is_some() {
+            mode_changed = true;
+        }
+    }
+    if mode_changed {
+        table.save(&modes_file)?;
+    }
+
     let removed = update_world(&opts.world_path(), &opts.positionals, false)?;
-    if removed == 0 {
-        println!("no había nada que eliminar del world");
+    if removed == 0 && unmounted == 0 && removed_images == 0 {
+        println!("no había nada que eliminar");
         return Ok(());
     }
     println!(
-        "world actualizado: {} paquete(s) eliminados. Las capas SquashFS son de solo \
-         lectura: reconstruye la capa afectada con 'tiny-apk add'.",
-        removed
+        "eliminado: {removed} entrada(s) de world, {unmounted} montaje(s), \
+         {removed_images} imagen(es)"
     );
+    Ok(())
+}
+
+fn validate_package_name(package: &str) -> Result<(), String> {
+    if package.is_empty()
+        || package.contains('/')
+        || package.contains('\\')
+        || package.chars().any(char::is_control)
+    {
+        return Err(format!("nombre de paquete inválido: {package:?}"));
+    }
     Ok(())
 }
 
@@ -674,6 +1092,304 @@ fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
         plan.package, outcome.exit_code, outcome.remaining_refs, outcome.unmounted
     );
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunArgs {
+    package: String,
+    image: Option<PathBuf>,
+    mount: Option<PathBuf>,
+    state: PathBuf,
+    extensions: Option<PathBuf>,
+    dry_run: bool,
+    command: Vec<String>,
+}
+
+fn parse_run_args(args: &[String], default_state: &Path) -> Result<RunArgs, String> {
+    let mut package: Option<String> = None;
+    let mut image = None;
+    let mut mount = None;
+    let mut state = default_state.to_path_buf();
+    let mut extensions = None;
+    let mut dry_run = false;
+    let mut command = Vec::new();
+    let mut after_separator = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if after_separator {
+            command.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_separator = true,
+            "--image" => {
+                index += 1;
+                image = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--image requiere una ruta".to_string())?,
+                ));
+            }
+            "--mount" => {
+                index += 1;
+                mount = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--mount requiere una ruta".to_string())?,
+                ));
+            }
+            "--state" => {
+                index += 1;
+                state = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--state requiere una ruta".to_string())?,
+                );
+            }
+            "--extensions" => {
+                index += 1;
+                extensions = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--extensions requiere una ruta".to_string())?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            other if other.starts_with("--") => {
+                return Err(format!("opción desconocida: {other}"));
+            }
+            other => {
+                if package.is_some() {
+                    return Err(format!(
+                        "argumento inesperado {other:?} (la orden va tras '--')"
+                    ));
+                }
+                package = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    let package = package.ok_or_else(|| "falta el nombre del paquete".to_string())?;
+    if command.is_empty() {
+        return Err("falta el comando: usa 'tiny-apk run PAQUETE -- CMD...'".into());
+    }
+    Ok(RunArgs {
+        package,
+        image,
+        mount,
+        state,
+        extensions,
+        dry_run,
+        command,
+    })
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let parsed = parse_run_args(args, Path::new(DEFAULT_STATE))?;
+    if parsed.package == GLIBC_CAPSULE {
+        let extensions = parsed
+            .extensions
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_EXTENSIONS));
+        let image = parsed
+            .image
+            .unwrap_or_else(|| extensions.join(GLIBC_CAPSULE_IMAGE));
+        let mountpoint = parsed
+            .mount
+            .unwrap_or_else(|| PathBuf::from(GLIBC_DEFAULT_MOUNT));
+        return run_glibc(image, mountpoint, parsed.dry_run, &parsed.command);
+    }
+    let _ = &parsed.state;
+    let _ = &parsed.extensions;
+    let image = parsed.image.unwrap_or_else(|| {
+        Path::new(DEFAULT_CACHE)
+            .join("layers")
+            .join(format!("{}.sqfs", parsed.package))
+    });
+    let mountpoint = parsed
+        .mount
+        .unwrap_or_else(|| Path::new("/run/tinyapk/ephemeral").join(&parsed.package));
+    let plan = EphemeralPlan {
+        package: parsed.package,
+        mode: LifecycleMode::Ephemeral,
+        image,
+        mountpoint,
+        command: parsed.command,
+    };
+
+    if parsed.dry_run {
+        println!("{}", describe_plan(&plan));
+        println!("$ {}", plan.mount_argv().join(" "));
+        println!("$ {}", plan.run_argv().join(" "));
+        println!("$ {}", plan.umount_argv().join(" "));
+        return Ok(());
+    }
+    if !plan.image.is_file() {
+        return Err(format!(
+            "falta la imagen SquashFS {} (construye la capa con 'tiny-apk add')",
+            plan.image.display()
+        ));
+    }
+
+    let mut ops = SystemMountOps;
+    let probe = ProcMounts;
+    let mut session = SharedSession::new(DEFAULT_REFS);
+    let outcome = session.run(&mut ops, &probe, &plan)?;
+    let code = propagated_exit_code(outcome.exit_code);
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GlibcArgs {
+    image: Option<PathBuf>,
+    mount: Option<PathBuf>,
+    extensions: Option<PathBuf>,
+    dry_run: bool,
+    command: Vec<String>,
+}
+
+fn parse_glibc_args(args: &[String]) -> Result<GlibcArgs, String> {
+    let mut image = None;
+    let mut mount = None;
+    let mut extensions = None;
+    let mut dry_run = false;
+    let mut command = Vec::new();
+    let mut after_separator = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if after_separator {
+            command.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_separator = true,
+            "--image" => {
+                index += 1;
+                image = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--image requiere una ruta".to_string())?,
+                ));
+            }
+            "--mount" => {
+                index += 1;
+                mount = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--mount requiere una ruta".to_string())?,
+                ));
+            }
+            "--extensions" => {
+                index += 1;
+                extensions = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--extensions requiere una ruta".to_string())?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            other if other.starts_with("--") => {
+                return Err(format!("opción desconocida: {other}"));
+            }
+            other => {
+                // Without `--`, the first non-option starts the command; the
+                // remaining arguments belong to it verbatim.
+                command.push(other.to_string());
+                command.extend(args[index + 1..].iter().cloned());
+                index = args.len();
+                continue;
+            }
+        }
+        index += 1;
+    }
+    if command.is_empty() {
+        return Err("falta el comando: usa 'tiny-apk glibc [--] CMD...'".into());
+    }
+    Ok(GlibcArgs {
+        image,
+        mount,
+        extensions,
+        dry_run,
+        command,
+    })
+}
+
+/// Build the argv that runs `command` against the capsule's own loader.
+///
+/// `mount_root` is the directory where `glibc-compat.sqfs` is mounted, so the
+/// loader and its libraries are always taken from inside the capsule. The
+/// system musl loader (`/lib/ld-musl-x86_64.so.1`) is never referenced.
+fn glibc_exec_argv(mount_root: &Path, command: &[String]) -> Vec<String> {
+    let libdir = mount_root.join("opt/glibc/lib");
+    let usrlib = mount_root.join("opt/glibc/usr/lib");
+    let loader = libdir.join("ld-linux-x86-64.so.2");
+    let mut argv = vec![
+        loader.display().to_string(),
+        "--library-path".to_string(),
+        format!("{}:{}", libdir.display(), usrlib.display()),
+    ];
+    argv.extend(command.iter().cloned());
+    argv
+}
+
+fn cmd_glibc(args: &[String]) -> Result<(), String> {
+    let parsed = parse_glibc_args(args)?;
+    let extensions = parsed
+        .extensions
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_EXTENSIONS));
+    let image = parsed
+        .image
+        .unwrap_or_else(|| extensions.join(GLIBC_CAPSULE_IMAGE));
+    let mountpoint = parsed
+        .mount
+        .unwrap_or_else(|| PathBuf::from(GLIBC_DEFAULT_MOUNT));
+    run_glibc(image, mountpoint, parsed.dry_run, &parsed.command)
+}
+
+fn run_glibc(
+    image: PathBuf,
+    mountpoint: PathBuf,
+    dry_run: bool,
+    command: &[String],
+) -> Result<(), String> {
+    let plan = EphemeralPlan {
+        package: GLIBC_CAPSULE.to_string(),
+        mode: LifecycleMode::Ephemeral,
+        image,
+        mountpoint: mountpoint.clone(),
+        command: glibc_exec_argv(&mountpoint, command),
+    };
+
+    if dry_run {
+        println!("{}", describe_plan(&plan));
+        println!("$ {}", plan.mount_argv().join(" "));
+        println!("$ {}", plan.run_argv().join(" "));
+        println!("$ {}", plan.umount_argv().join(" "));
+        return Ok(());
+    }
+    if !plan.image.is_file() {
+        return Err(format!(
+            "falta la cápsula glibc {}; se monta solo al invocar 'tiny-apk glibc'",
+            plan.image.display()
+        ));
+    }
+
+    let mut ops = SystemMountOps;
+    let probe = ProcMounts;
+    let mut session = SharedSession::new(DEFAULT_REFS);
+    let outcome = session.run(&mut ops, &probe, &plan)?;
+    let code = propagated_exit_code(outcome.exit_code);
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn propagated_exit_code(exit_code: i32) -> i32 {
+    match exit_code {
+        0 => 0,
+        code @ 1..=255 => code,
+        _ => 1,
+    }
 }
 
 const MODE_CHOICES: [Option<LifecycleMode>; 5] = [
@@ -1226,6 +1942,7 @@ struct Options {
     allow_edge: bool,
     require_signature: bool,
     offline: bool,
+    mode: Option<LifecycleMode>,
 }
 
 impl Options {
@@ -1248,6 +1965,7 @@ impl Options {
             allow_edge: false,
             require_signature: true,
             offline: false,
+            mode: None,
         };
         let mut image_set = false;
         let mut iter = args.iter();
@@ -1278,6 +1996,20 @@ impl Options {
                 "--allow-edge" => options.allow_edge = true,
                 "--allow-unsigned" => options.require_signature = false,
                 "--offline" => options.offline = true,
+                "--mode" => {
+                    let value = next(&mut iter, arg)?;
+                    let mode = LifecycleMode::parse(&value).ok_or_else(|| {
+                        format!(
+                            "modo inválido {value:?} (usa onboot|ondemand|ephemeral)"
+                        )
+                    })?;
+                    if !mode.is_mount_mode() {
+                        return Err(
+                            "--mode solo acepta onboot|ondemand|ephemeral".to_string()
+                        );
+                    }
+                    options.mode = Some(mode);
+                }
                 "-h" | "--help" => {
                     usage()?;
                     std::process::exit(0);
@@ -1464,5 +2196,183 @@ mod tests {
         let text = fs::read_to_string(Path::new(&path)).unwrap();
         assert_eq!(text, "jq\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn add_mode_flag_parses_and_defaults_to_onboot() {
+        let defaults = Options::parse(&args(&["firefox"])).unwrap();
+        assert_eq!(defaults.mode, None);
+        let ondemand =
+            Options::parse(&args(&["--mode", "ondemand", "docker"])).unwrap();
+        assert_eq!(ondemand.mode, Some(LifecycleMode::OnDemand));
+        assert_eq!(ondemand.positionals, vec!["docker"]);
+        let ephemeral =
+            Options::parse(&args(&["--mode", "ephemeral", "firefox"])).unwrap();
+        assert_eq!(ephemeral.mode, Some(LifecycleMode::Ephemeral));
+        // offline is a resolution policy, not a mount mode.
+        assert!(Options::parse(&args(&["--mode", "offline", "x"])).is_err());
+        assert!(Options::parse(&args(&["--mode", "bogus", "x"])).is_err());
+        assert!(Options::parse(&args(&["--mode"])).is_err());
+    }
+
+    #[test]
+    fn run_args_require_separator_and_command() {
+        let parsed = parse_run_args(
+            &args(&[
+                "firefox",
+                "--image",
+                "/layers/firefox.sqfs",
+                "--mount",
+                "/run/m/firefox",
+                "--state",
+                "/tmp/state",
+                "--extensions",
+                "/caps",
+                "--dry-run",
+                "--",
+                "/usr/bin/firefox",
+                "--safe-mode",
+            ]),
+            Path::new("/var/lib/tinyapk"),
+        )
+        .unwrap();
+        assert_eq!(parsed.package, "firefox");
+        assert_eq!(parsed.image, Some(PathBuf::from("/layers/firefox.sqfs")));
+        assert_eq!(parsed.mount, Some(PathBuf::from("/run/m/firefox")));
+        assert_eq!(parsed.state, PathBuf::from("/tmp/state"));
+        assert_eq!(parsed.extensions, Some(PathBuf::from("/caps")));
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.command, vec!["/usr/bin/firefox", "--safe-mode"]);
+
+        // A command is mandatory and must follow `--`.
+        assert!(parse_run_args(&args(&["firefox"]), Path::new("/x")).is_err());
+        assert!(parse_run_args(&args(&["firefox", "--"]), Path::new("/x")).is_err());
+        assert!(parse_run_args(
+            &args(&["firefox", "/usr/bin/firefox"]),
+            Path::new("/x")
+        )
+        .is_err());
+        assert!(parse_run_args(
+            &args(&["firefox", "extra", "--", "/bin/true"]),
+            Path::new("/x")
+        )
+        .is_err());
+        assert!(parse_run_args(&[], Path::new("/x")).is_err());
+    }
+
+    #[test]
+    fn glibc_args_parse_with_optional_separator() {
+        let parsed = parse_glibc_args(&args(&[
+            "--extensions",
+            "/caps",
+            "--dry-run",
+            "--",
+            "/usr/bin/probe",
+            "--flag",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.extensions, Some(PathBuf::from("/caps")));
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.command, vec!["/usr/bin/probe", "--flag"]);
+
+        let implicit = parse_glibc_args(&args(&["/usr/bin/probe", "--flag"])).unwrap();
+        assert_eq!(implicit.command, vec!["/usr/bin/probe", "--flag"]);
+        assert!(parse_glibc_args(&args(&["--dry-run"])).is_err());
+    }
+
+    #[test]
+    fn glibc_exec_uses_capsule_loader_not_musl() {
+        let root = Path::new("/run/tinyapk/glibc/glibc-compat");
+        let argv = glibc_exec_argv(root, &args(&["/usr/bin/probe", "--flag"]));
+        assert_eq!(
+            argv[0],
+            "/run/tinyapk/glibc/glibc-compat/opt/glibc/lib/ld-linux-x86-64.so.2"
+        );
+        assert_eq!(argv[1], "--library-path");
+        assert_eq!(
+            argv[2],
+            "/run/tinyapk/glibc/glibc-compat/opt/glibc/lib:\
+             /run/tinyapk/glibc/glibc-compat/opt/glibc/usr/lib"
+        );
+        assert_eq!(&argv[3..], &["/usr/bin/probe", "--flag"]);
+        assert!(!argv.iter().any(|arg| arg.contains("ld-musl")));
+
+        let rooted = glibc_exec_argv(Path::new("/"), &args(&["/bin/probe"]));
+        assert_eq!(rooted[0], "/opt/glibc/lib/ld-linux-x86-64.so.2");
+        assert_eq!(rooted[2], "/opt/glibc/lib:/opt/glibc/usr/lib");
+    }
+
+    #[test]
+    fn exit_codes_propagate_through_the_helper() {
+        assert_eq!(propagated_exit_code(0), 0);
+        assert_eq!(propagated_exit_code(7), 7);
+        assert_eq!(propagated_exit_code(255), 255);
+        assert_eq!(propagated_exit_code(-1), 1);
+        assert_eq!(propagated_exit_code(300), 1);
+    }
+
+    #[test]
+    fn proc_mounts_detects_squashfs_package_mounts() {
+        let text = "/dev/loop0 /run/tinyapk/ephemeral/firefox squashfs ro 0 0\n\
+                    /dev/loop1 /ext/glibc-compat.sqfs squashfs ro 0 0\n\
+                    tmpfs /run tmpfs rw 0 0\n";
+        assert!(is_image_mounted(text, "firefox"));
+        assert!(is_image_mounted(text, "glibc-compat"));
+        assert!(!is_image_mounted(text, "run"));
+        assert_eq!(
+            mounted_package_points(text, "firefox"),
+            vec!["/run/tinyapk/ephemeral/firefox"]
+        );
+        assert_eq!(
+            mounted_package_points(text, "glibc-compat"),
+            vec!["/ext/glibc-compat.sqfs"]
+        );
+        assert!(mounted_package_points(text, "missing").is_empty());
+    }
+
+    #[test]
+    fn mount_path_prefix_is_component_aware() {
+        assert!(path_under_mount("/mnt/a", "/mnt/a"));
+        assert!(path_under_mount("/mnt/a/b", "/mnt/a"));
+        assert!(!path_under_mount("/mnt/ab", "/mnt/a"));
+        assert!(!path_under_mount("/mnt", "/mnt/a"));
+    }
+
+    #[test]
+    fn installed_list_merges_world_and_present_layers() {
+        let world = "busybox\nfirefox>=1\n!conflict\n# comment\n";
+        let layers = vec!["docker".to_string(), "firefox".to_string()];
+        assert_eq!(
+            installed_packages(world, &layers),
+            vec!["busybox", "conflict", "docker", "firefox"]
+        );
+        assert_eq!(package_name("musl>=1.2-r0"), "musl");
+        assert_eq!(package_name("!systemd"), "systemd");
+    }
+
+    #[test]
+    fn dependency_formatting_keeps_namespaces_and_constraints() {
+        let deps = vec![
+            Dependency::parse("musl>=1.2").unwrap(),
+            Dependency::parse("!systemd").unwrap(),
+            Dependency::parse("so:libz.so.1").unwrap(),
+            Dependency::parse("foo,bar").unwrap(),
+        ];
+        assert_eq!(
+            format_dependencies(&deps),
+            vec!["musl>=1.2", "!systemd", "so:libz.so.1", "foo,bar"]
+        );
+    }
+
+    #[test]
+    fn package_names_reject_paths_before_deletion() {
+        assert!(validate_package_name("firefox").is_ok());
+        assert!(validate_package_name("../etc").is_err());
+        assert!(validate_package_name("a/b").is_err());
+        assert!(validate_package_name("").is_err());
     }
 }
