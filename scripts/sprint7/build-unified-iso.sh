@@ -194,7 +194,7 @@ mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
 # keep the standard layout instead of a bare directory.
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
-    ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -1)
+    ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
     if [ -n "$ver_dir" ]; then
         mkdir -p "$W/all-modules/lib/modules"
         cp -a "$MODULES_DIR/$ver_dir" "$W/all-modules/lib/modules/$ver_dir"

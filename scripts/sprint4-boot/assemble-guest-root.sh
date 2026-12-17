@@ -145,7 +145,7 @@ chmod 755 "$GR/etc/tinyalpine/rc.init" "$GR/usr/bin/tinyalpine-session"
 # because modprobe/insmod cannot read zstd-compressed modules.
 MODULES_SRC=${TINYALPINE_MODULES_DIR:-}
 if [ -n "$MODULES_SRC" ] && [ -d "$MODULES_SRC" ]; then
-    ver_dir=$(find "$MODULES_SRC" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -1)
+    ver_dir=$(find "$MODULES_SRC" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
     if [ -n "$ver_dir" ]; then
         dest_root="$GR/lib/modules/$ver_dir"
         mkdir -p "$dest_root"
