@@ -9,9 +9,9 @@
 //! | `index`      | Inspect a local `APKINDEX.tar.gz` (optionally verify).           |
 //! | `info`       | Show metadata and `.sqfs` size for a package.                    |
 //! | `list`       | List installed packages (world + present layers), mode, mount.   |
-//! | `add`        | Resolve requested packages, download, verify and build a layer.  |
+//! | `add`        | Resolve packages and build one `<pkg>-<version>.sqfs` per package. |
 //! | `del`        | Unmount safely, remove layer image and drop from `world`.        |
-//! | `upgrade`    | Re-resolve the whole `world` and rebuild its layer.              |
+//! | `upgrade`    | Re-resolve the whole `world` and rebuild its layers.             |
 //! | `search`     | Fuzzy package search over the cached indexes.                    |
 //! | `mode`       | Assign `onboot`/`ondemand`/`ephemeral`/`offline` to packages.    |
 //! | `onboot`     | List or mark packages available from boot.                       |
@@ -43,7 +43,7 @@ use apk::modes::{
 };
 use apk::resolver::{RepoIndex, RepoPolicy, ResolveRequest, Resolver};
 use apk::search;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -114,10 +114,9 @@ fn usage() -> Result<(), String> {
          \x20 tiny-apk list [--root DIR] [--cache DIR] [--state DIR]\n\
          \x20 tiny-apk add [--mode onboot|ondemand|ephemeral] [--root DIR] [--repo URL]...\n\
          \x20             [--cache DIR] [--keys DIR] [--arch A] [--stage DIR]\n\
-         \x20             [--image PATH] [--name NOMBRE] [--allow-edge] [--offline]\n\
-         \x20             [PAQUETE]...\n\
+         \x20             [--allow-edge] [--offline] [PAQUETE]...\n\
          \x20 tiny-apk upgrade [mismas opciones que add; usa world]\n\
-         \x20 tiny-apk del [--root DIR] [--cache DIR] [--state DIR] PAQUETE...\n\
+         \x20 tiny-apk del [--force] [--root DIR] [--cache DIR] [--state DIR] PAQUETE...\n\
          \x20 tiny-apk search [--cache DIR] [--allow-unsigned] <consulta difusa>\n\
          \x20 tiny-apk mode set <onboot|ondemand|ephemeral|offline> PAQUETE...\n\
          \x20 tiny-apk mode list|remove PAQUETE\n\
@@ -138,7 +137,10 @@ fn usage() -> Result<(), String> {
          \x20            toca /lib/ld-musl-x86_64.so.1; solo se monta al invocarla\n\
          \n\
          Los paquetes nunca se extraen en /: se despliegan en un staging de disco y\n\
-         se empaquetan con 'mksquashfs -comp zstd'."
+         cada paquete se empaqueta en <cache>/layers/<pkg>-<ver>.sqfs con\n\
+         'mksquashfs -comp zstd'. 'info', 'list', 'run', 'ondemand', 'ephemeral'\n\
+         y 'del' resuelven esa misma imagen (o la indicada con --image).\n\
+         'del' rechaza paquetes en uso o con dependientes instalados salvo --force."
     );
     Ok(())
 }
@@ -225,6 +227,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     let indexes = load_indexes(&opts)?;
     let dependency = Dependency::parse(package)
         .ok_or_else(|| format!("nombre de paquete inválido: {package:?}"))?;
+    validate_package_name(&package_name(package))?;
     let policy = if opts.allow_edge {
         RepoPolicy::AllowEdge
     } else {
@@ -271,10 +274,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         }
     );
 
-    let image = package_images(&opts, &entry.name)
-        .into_iter()
-        .find(|path| path.is_file());
-    match image {
+    match info_image(&opts, &entry.name, entry.version.as_str()) {
         Some(path) => {
             let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             println!("imagen: {} ({} bytes)", path.display(), size);
@@ -297,39 +297,202 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
     }
     let table = ModeTable::load(&modes_path(&opts))?;
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    for package in packages {
-        let mounted = if is_image_mounted(&mounts, &package) {
-            "montado"
-        } else {
-            "no-montado"
-        };
-        println!(
-            "{}\t{}\t{}\t{}",
-            package,
-            mode_label(table.get(&package)),
-            mounted,
-            if package_image_exists(&opts, &package) {
-                "sqfs"
-            } else {
-                "-"
-            }
-        );
+    for row in list_entries(&opts, &world_text, &mounts, &table, &layers) {
+        println!("{row}");
     }
     Ok(())
+}
+
+fn list_entries(
+    opts: &Options,
+    world_text: &str,
+    mounts_text: &str,
+    table: &ModeTable,
+    layers: &[String],
+) -> Vec<String> {
+    installed_packages(world_text, layers)
+        .into_iter()
+        .map(|package| {
+            let mounted = if is_image_mounted(mounts_text, &package) {
+                "montado"
+            } else {
+                "no-montado"
+            };
+            format!(
+                "{}\t{}\t{}\t{}",
+                package,
+                mode_label(table.get(&package)),
+                mounted,
+                if package_image_exists(opts, &package) {
+                    "sqfs"
+                } else {
+                    "-"
+                }
+            )
+        })
+        .collect()
 }
 
 fn images_dir(opts: &Options) -> PathBuf {
     opts.cache.join("layers")
 }
 
-fn package_images(opts: &Options, package: &str) -> Vec<PathBuf> {
-    let mut images = vec![images_dir(opts).join(format!("{package}.sqfs"))];
-    if opts.name == package {
-        images.push(opts.image.clone());
+const IMAGE_MANIFEST: &str = "manifest.tsv";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageRecord {
+    package: String,
+    version: String,
+    file: String,
+}
+
+fn validate_version_token(version: &str) -> Result<(), String> {
+    if version.is_empty()
+        || version.len() > 128
+        || version.contains("..")
+        || version.starts_with('.')
+        || version
+            .chars()
+            .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '~' | '-')))
+    {
+        return Err(format!("versión de paquete inválida: {version:?}"));
+    }
+    Ok(())
+}
+
+fn image_file_name(package: &str, version: &str) -> Result<String, String> {
+    validate_package_name(package)?;
+    validate_version_token(version)?;
+    Ok(format!("{package}-{version}.sqfs"))
+}
+
+fn image_stem_matches_package(stem: &str, package: &str) -> bool {
+    stem == package
+        || stem
+            .strip_prefix(package)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|version| {
+                version
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+            })
+}
+
+fn manifest_path(dir: &Path) -> PathBuf {
+    dir.join(IMAGE_MANIFEST)
+}
+
+fn read_image_manifest(dir: &Path) -> Vec<ImageRecord> {
+    let Ok(text) = fs::read_to_string(manifest_path(dir)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let mut fields = line.split('\t');
+            let package = fields.next()?.to_string();
+            let version = fields.next()?.to_string();
+            let file = fields.next()?.to_string();
+            if validate_package_name(&package).is_err()
+                || validate_version_token(&version).is_err()
+                || file.is_empty()
+                || file.contains('/')
+                || file.contains('\\')
+                || file == "."
+                || file == ".."
+            {
+                return None;
+            }
+            Some(ImageRecord {
+                package,
+                version,
+                file,
+            })
+        })
+        .collect()
+}
+
+fn write_image_manifest(dir: &Path, records: &[ImageRecord]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(io_error)?;
+    let mut sorted = records.to_vec();
+    sorted.sort_by(|left, right| {
+        left.package
+            .cmp(&right.package)
+            .then_with(|| left.version.cmp(&right.version))
+    });
+    let mut text = String::new();
+    for record in sorted {
+        text.push_str(&format!(
+            "{}\t{}\t{}\n",
+            record.package, record.version, record.file
+        ));
+    }
+    let path = manifest_path(dir);
+    let temp = dir.join(format!("{IMAGE_MANIFEST}.tmp"));
+    fs::write(&temp, text).map_err(io_error)?;
+    fs::rename(&temp, &path).map_err(io_error)
+}
+
+/// Publish a built package image in the manifest so `info`, `list`, `run`,
+/// `ondemand`, `ephemeral` and `del` all resolve the same `<pkg>-<ver>.sqfs`.
+fn publish_package_image(dir: &Path, package: &str, version: &str) -> Result<PathBuf, String> {
+    let file = image_file_name(package, version)?;
+    let mut records = read_image_manifest(dir);
+    records.retain(|record| record.package != package);
+    records.push(ImageRecord {
+        package: package.to_string(),
+        version: version.to_string(),
+        file: file.clone(),
+    });
+    write_image_manifest(dir, &records)?;
+    Ok(dir.join(file))
+}
+
+fn remove_package_image_records(dir: &Path, package: &str) -> Result<(), String> {
+    if !manifest_path(dir).is_file() {
+        return Ok(());
+    }
+    let mut records = read_image_manifest(dir);
+    let before = records.len();
+    records.retain(|record| record.package != package);
+    if records.len() != before {
+        write_image_manifest(dir, &records)?;
+    }
+    Ok(())
+}
+
+fn package_images_in(dir: &Path, package: &str) -> Vec<PathBuf> {
+    let mut images: Vec<PathBuf> = read_image_manifest(dir)
+        .into_iter()
+        .filter(|record| record.package == package)
+        .map(|record| dir.join(&record.file))
+        .collect();
+    images.push(dir.join(format!("{package}.sqfs")));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("sqfs") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if image_stem_matches_package(stem, package) && !images.contains(&path) {
+                images.push(path);
+            }
+        }
     }
     images.sort();
     images.dedup();
     images
+}
+
+fn package_images(opts: &Options, package: &str) -> Vec<PathBuf> {
+    package_images_in(&images_dir(opts), package)
 }
 
 fn package_image_exists(opts: &Options, package: &str) -> bool {
@@ -338,25 +501,56 @@ fn package_image_exists(opts: &Options, package: &str) -> bool {
         .any(|path| path.is_file())
 }
 
+fn info_image(opts: &Options, package: &str, version: &str) -> Option<PathBuf> {
+    let canonical = image_file_name(package, version)
+        .ok()
+        .map(|file| images_dir(opts).join(file));
+    canonical
+        .into_iter()
+        .filter(|path| path.is_file())
+        .chain(package_images(opts, package).into_iter())
+        .find(|path| path.is_file())
+}
+
+fn default_package_image(cache: &Path, package: &str) -> PathBuf {
+    let dir = cache.join("layers");
+    package_images_in(&dir, package)
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| dir.join(format!("{package}.sqfs")))
+}
+
 fn layer_names(dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
+    let manifest = read_image_manifest(dir);
+    let manifest_files: BTreeSet<String> = manifest
+        .iter()
+        .map(|record| record.file.clone())
+        .collect();
+    let mut names: BTreeSet<String> = manifest
+        .into_iter()
+        .filter(|record| dir.join(&record.file).is_file())
+        .map(|record| record.package)
+        .collect();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.filter_map(|entry| entry.ok()) {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("sqfs") {
-                return None;
+                continue;
             }
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_string)
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+            let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if manifest_files.contains(file) {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                if validate_package_name(stem).is_ok() {
+                    names.insert(stem.to_string());
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 fn installed_packages(world_text: &str, layers: &[String]) -> Vec<String> {
@@ -469,7 +663,10 @@ fn mount_matches_package(record: &MountRecord, package: &str) -> bool {
         .rsplit('/')
         .next()
         .unwrap_or(&record.mountpoint);
-    trim_sqfs(source_name) == package || trim_sqfs(mount_name) == package
+    let source_stem = trim_sqfs(source_name);
+    let mount_stem = trim_sqfs(mount_name);
+    image_stem_matches_package(source_stem, package)
+        || image_stem_matches_package(mount_stem, package)
 }
 
 fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {
@@ -548,22 +745,22 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     }
     ensure_disk_staging(&opts.stage).map_err(|e| e.to_string())?;
     fs::create_dir_all(&opts.stage).map_err(io_error)?;
+    let layers_dir = images_dir(&opts);
+    fs::create_dir_all(&layers_dir).map_err(io_error)?;
 
     let repo_indexes = load_indexes(&opts)?;
 
     let world_text = fs::read_to_string(opts.world_path()).unwrap_or_default();
-    let mut requested: Vec<Dependency> = Vec::new();
-    requested.extend(
-        world_text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .filter_map(Dependency::parse),
-    );
+    let mut requested: Vec<Dependency> = parse_world_entries(&world_text)?
+        .into_iter()
+        .map(|(_, _, dependency)| dependency)
+        .collect();
     for token in &opts.positionals {
-        if let Some(dep) = Dependency::parse(token) {
-            requested.push(dep);
-        }
+        let token = token.trim();
+        let dependency = Dependency::parse(token)
+            .ok_or_else(|| format!("paquete inválido: {token:?}"))?;
+        validate_package_name(&package_name(token))?;
+        requested.push(dependency);
     }
     if requested.is_empty() {
         return Err("no hay paquetes que instalar (world vacío y sin argumentos)".into());
@@ -582,14 +779,14 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     let resolved = resolver.resolve(&request).map_err(|e| e.to_string())?;
     println!("resueltos {} paquetes", resolved.packages.len());
 
-    let mut containers = Vec::new();
+    let mut verified = Vec::with_capacity(resolved.packages.len());
     for package in &resolved.packages {
+        let name = package.entry.name.clone();
+        let version = package.entry.version.as_str().to_string();
+        validate_package_name(&name)?;
+        validate_version_token(&version)?;
         let tag = &package.repo_tag;
-        let file_name = format!(
-            "{}-{}.apk",
-            package.entry.name,
-            package.entry.version.as_str()
-        );
+        let file_name = format!("{name}-{version}.apk");
         let dest = opts.cache.join(tag).join(&file_name);
         if !dest.is_file() {
             if opts.offline {
@@ -605,53 +802,60 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
             SignatureStatus::Verified => {}
             SignatureStatus::Missing => {
                 if opts.require_signature {
-                    return Err(format!("{} no está firmado", package.entry.name));
+                    return Err(format!("{name} no está firmado"));
                 }
             }
             SignatureStatus::KeyMissing(key) => {
-                return Err(format!("falta la clave {key} para {}", package.entry.name));
+                return Err(format!("falta la clave {key} para {name}"));
             }
         }
         if container.control_checksum != package.entry.checksum {
             return Err(format!(
-                "checksum del control no coincide con el índice para {}",
-                package.entry.name
+                "checksum del control no coincide con el índice para {name}"
             ));
         }
         if container.datahash_matches == Some(false) {
-            return Err(format!(
-                "datahash no coincide para {}",
-                package.entry.name
-            ));
+            return Err(format!("datahash no coincide para {name}"));
         }
-        containers.push(container);
+        verified.push((name, version, container));
     }
 
-    let report = build_layer(
-        &containers,
-        &opts.stage,
-        &opts.image,
-        &opts.name,
-        opts.priority,
-    )
-    .map_err(|e| e.to_string())?;
-    println!(
-        "capa '{}': {} paquetes, {} ficheros, {} bytes, imagen {} ({} bytes)",
-        opts.name,
-        report.stage.packages,
-        report.stage.files,
-        report.stage.bytes,
-        report.image.display(),
-        report.image_size
-    );
-    if !report.stage.skipped_special.is_empty() {
+    for (name, version, container) in verified {
+        let file = image_file_name(&name, &version)?;
+        let image = layers_dir.join(&file);
+        let package_stage = opts.stage.join(format!("{name}-{version}"));
+        let _ = fs::remove_dir_all(&package_stage);
+        let report = build_layer(
+            std::slice::from_ref(&container),
+            &package_stage,
+            &image,
+            &format!("{name}-{version}"),
+            opts.priority,
+        )
+        .map_err(|e| e.to_string())?;
+        publish_package_image(&layers_dir, &name, &version)?;
+        for stale in package_images(&opts, &name) {
+            if stale != image && stale.is_file() {
+                let _ = fs::remove_file(&stale);
+            }
+        }
         println!(
-            "avisos: {} nodos especiales omitidos",
-            report.stage.skipped_special.len()
+            "imagen '{name}-{version}': paquete {}, {} ficheros, {} bytes, imagen {} ({} bytes)",
+            report.stage.packages,
+            report.stage.files,
+            report.stage.bytes,
+            report.image.display(),
+            report.image_size
         );
+        if !report.stage.skipped_special.is_empty() {
+            println!(
+                "avisos: {} nodos especiales omitidos para {name}",
+                report.stage.skipped_special.len()
+            );
+        }
     }
 
-    if !upgrade {
+    if !upgrade || !opts.positionals.is_empty() {
         update_world(&opts.world_path(), &opts.positionals, true)?;
     }
     if !upgrade || opts.mode.is_some() {
@@ -677,41 +881,65 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
     if opts.positionals.is_empty() {
         return Err("indica al menos un paquete a eliminar".into());
     }
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for token in &opts.positionals {
+        let package = package_name(token);
+        validate_package_name(&package)?;
+        if seen.insert(package.clone()) {
+            targets.push(package);
+        }
+    }
+
+    let world_text = fs::read_to_string(opts.world_path()).unwrap_or_default();
+    parse_world_entries(&world_text)?;
+    if !opts.force {
+        let indexes = load_indexes(&opts).unwrap_or_default();
+        let layers = layer_names(&images_dir(&opts));
+        let installed = installed_packages(&world_text, &layers);
+        let dependents = reverse_dependents(&targets, &installed, &indexes);
+        if let Some((dependent, target)) = dependents.first() {
+            return Err(format!(
+                "no se puede eliminar {target}: {dependent} depende de {target} \
+                 (usa --force para forzar)"
+            ));
+        }
+    }
+
     let mounts_text = fs::read_to_string("/proc/mounts").unwrap_or_default();
     let refs = FileRefStore::new(DEFAULT_REFS);
     let modes_file = modes_path(&opts);
     let mut table = ModeTable::load(&modes_file)?;
+    let layers_dir = images_dir(&opts);
     let mut mode_changed = false;
     let mut unmounted = 0usize;
     let mut removed_images = 0usize;
 
-    for token in &opts.positionals {
-        let package = package_name(token);
-        validate_package_name(&package)?;
-        let points = mounted_package_points(&mounts_text, &package);
-        // Refuse before unmounting anything when a mount is still in use.
+    for package in &targets {
+        let points = mounted_package_points(&mounts_text, package);
         for point in &points {
-            let count = refs.count(point).unwrap_or(0);
-            if count > 0 {
-                return Err(format!(
-                    "{package} en uso: {count} referencia(s) activas en {point}; \
-                     espera a que terminen antes de eliminar"
-                ));
-            }
-            if proc_uses_mountpoint(Path::new("/proc"), Path::new(point)) {
-                return Err(format!(
-                    "{package} en uso por procesos activos en {point}; \
-                     ciérralos antes de eliminar"
-                ));
-            }
-        }
-        for point in &points {
-            run_argv(&["umount".to_string(), point.clone()])?;
-            let _ = refs.reset(point);
+            // Check references/processes and unmount under the same flock used
+            // by `run`, then reset the counter to zero atomically.
+            unmount_under_lock(
+                &refs,
+                package,
+                point,
+                || {
+                    if proc_uses_mountpoint(Path::new("/proc"), Path::new(point)) {
+                        Err(format!(
+                            "{package} en uso por procesos activos en {point}; \
+                             ciérralos antes de eliminar"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || run_argv(&["umount".to_string(), point.clone()]),
+            )?;
             println!("desmontado: {point}");
             unmounted += 1;
         }
-        for image in package_images(&opts, &package) {
+        for image in package_images(&opts, package) {
             if image.is_file() {
                 fs::remove_file(&image).map_err(|error| {
                     format!("no se pudo eliminar {}: {error}", image.display())
@@ -720,7 +948,8 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
                 removed_images += 1;
             }
         }
-        if table.remove(&package).is_some() {
+        remove_package_image_records(&layers_dir, package)?;
+        if table.remove(package).is_some() {
             mode_changed = true;
         }
     }
@@ -728,7 +957,7 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
         table.save(&modes_file)?;
     }
 
-    let removed = update_world(&opts.world_path(), &opts.positionals, false)?;
+    let removed = update_world(&opts.world_path(), &targets, false)?;
     if removed == 0 && unmounted == 0 && removed_images == 0 {
         println!("no había nada que eliminar");
         return Ok(());
@@ -740,11 +969,118 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn unmount_under_lock(
+    refs: &FileRefStore,
+    package: &str,
+    mountpoint: &str,
+    check_uses: impl FnOnce() -> Result<(), String>,
+    unmount: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    refs.with_lock(mountpoint, |count| {
+        if count > 0 {
+            return Err(format!(
+                "{package} en uso: {count} referencia(s) activas en {mountpoint}; \
+                 espera a que terminen antes de eliminar"
+            ));
+        }
+        check_uses()?;
+        unmount()?;
+        Ok((0, ()))
+    })
+}
+
+fn parse_world_entries(text: &str) -> Result<Vec<(usize, String, Dependency)>, String> {
+    let mut entries = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let dependency = Dependency::parse(line)
+            .ok_or_else(|| format!("world inválida en línea {}: {line:?}", index + 1))?;
+        valid_world_name(&dependency.name.bare())
+            .map_err(|error| format!("world inválida en línea {}: {line:?} ({error})", index + 1))?;
+        entries.push((index + 1, line.to_string(), dependency));
+    }
+    Ok(entries)
+}
+
+/// A world/package token must be a plausible package name: non-empty and only
+/// `[A-Za-z0-9._+:@-]`. `not a dep` parses as a name with spaces, which no
+/// real APKINDEX entry can match, so it is rejected.
+fn valid_world_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':' | '@'))
+    {
+        return Err(format!("nombre de paquete {name:?}"));
+    }
+    Ok(())
+}
+
+fn reverse_dependents(
+    targets: &[String],
+    installed: &[String],
+    indexes: &[RepoIndex],
+) -> Vec<(String, String)> {
+    let resolver = Resolver::new(indexes);
+    let mut provided_by: BTreeMap<String, String> = BTreeMap::new();
+    for target in targets {
+        provided_by.insert(target.clone(), target.clone());
+        let Some(dependency) = Dependency::parse(target) else {
+            continue;
+        };
+        let Some((repo_index, package_index)) =
+            resolver.best_candidate(&dependency, RepoPolicy::AllowEdge)
+        else {
+            continue;
+        };
+        for provide in &indexes[repo_index].packages[package_index].provides {
+            if let DepName::Package(name) = &provide.name {
+                provided_by.insert(name.clone(), target.clone());
+            }
+        }
+    }
+    let mut dependents = Vec::new();
+    for package in installed {
+        if targets.iter().any(|target| target == package) {
+            continue;
+        }
+        let Some(dependency) = Dependency::parse(package) else {
+            continue;
+        };
+        let Some((repo_index, package_index)) =
+            resolver.best_candidate(&dependency, RepoPolicy::AllowEdge)
+        else {
+            continue;
+        };
+        let entry = &indexes[repo_index].packages[package_index];
+        for dependency in &entry.depends {
+            if dependency.conflict {
+                continue;
+            }
+            if let DepName::Package(name) = &dependency.name {
+                if let Some(target) = provided_by.get(name) {
+                    dependents.push((entry.name.clone(), target.clone()));
+                }
+            }
+        }
+    }
+    dependents.sort();
+    dependents.dedup();
+    dependents
+}
+
 fn validate_package_name(package: &str) -> Result<(), String> {
     if package.is_empty()
-        || package.contains('/')
-        || package.contains('\\')
-        || package.chars().any(char::is_control)
+        || package.len() > 64
+        || package == "."
+        || package == ".."
+        || package.contains("..")
+        || package
+            .chars()
+            .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-')))
     {
         return Err(format!("nombre de paquete inválido: {package:?}"));
     }
@@ -989,10 +1325,94 @@ fn parse_lifecycle_args(args: &[String], default_state: &Path) -> Result<Lifecyc
     })
 }
 
+fn ensure_mountpoint(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        return Err("punto de montaje vacío".into());
+    }
+    let mut current = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(".")
+    };
+    let mut missing: Vec<PathBuf> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir => {
+                return Err(format!(
+                    "punto de montaje inválido (contiene '..'): {}",
+                    path.display()
+                ));
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "punto de montaje con symlink rechazado: {}",
+                                current.display()
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(format!(
+                                "punto de montaje no es un directorio: {}",
+                                current.display()
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing.push(current.clone());
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "no se pudo inspeccionar {}: {error}",
+                            current.display()
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "punto de montaje inválido: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    for directory in missing {
+        match fs::DirBuilder::new().mode(0o755).create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&directory)
+                    .map_err(|err| format!("{}: {err}", directory.display()))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "punto de montaje inválido: {}",
+                        directory.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "no se pudo crear el punto de montaje {}: {error}",
+                    directory.display()
+                ));
+            }
+        }
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+    }
+    Ok(())
+}
+
 struct SystemMountOps;
 
 impl MountOps for SystemMountOps {
     fn mount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
+        ensure_mountpoint(&plan.mountpoint)?;
         run_argv(&plan.mount_argv())
     }
 
@@ -1041,11 +1461,10 @@ fn describe_plan(plan: &EphemeralPlan) -> String {
 
 fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
     let parsed = parse_lifecycle_args(args, Path::new(DEFAULT_STATE))?;
-    let image = parsed.image.unwrap_or_else(|| {
-        Path::new(DEFAULT_CACHE)
-            .join("layers")
-            .join(format!("{}.sqfs", parsed.package))
-    });
+    validate_package_name(&parsed.package)?;
+    let image = parsed
+        .image
+        .unwrap_or_else(|| default_package_image(Path::new(DEFAULT_CACHE), &parsed.package));
     let mountpoint = parsed.mount.unwrap_or_else(|| {
         Path::new("/run/tinyapk")
             .join(mode.as_str())
@@ -1184,6 +1603,7 @@ fn parse_run_args(args: &[String], default_state: &Path) -> Result<RunArgs, Stri
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let parsed = parse_run_args(args, Path::new(DEFAULT_STATE))?;
+    validate_package_name(&parsed.package)?;
     if parsed.package == GLIBC_CAPSULE {
         let extensions = parsed
             .extensions
@@ -1198,11 +1618,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     let _ = &parsed.state;
     let _ = &parsed.extensions;
-    let image = parsed.image.unwrap_or_else(|| {
-        Path::new(DEFAULT_CACHE)
-            .join("layers")
-            .join(format!("{}.sqfs", parsed.package))
-    });
+    let image = parsed
+        .image
+        .unwrap_or_else(|| default_package_image(Path::new(DEFAULT_CACHE), &parsed.package));
     let mountpoint = parsed
         .mount
         .unwrap_or_else(|| Path::new("/run/tinyapk/ephemeral").join(&parsed.package));
@@ -1741,32 +2159,54 @@ fn update_world(path: &Path, packages: &[String], add: bool) -> Result<usize, St
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io_error)?;
     }
-    let mut lines: BTreeSet<String> = fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
+    let original = fs::read_to_string(path).unwrap_or_default();
+    let mut comments: Vec<String> = Vec::new();
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    for (index, raw) in original.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            comments.push(raw.to_string());
+            continue;
+        }
+        let Some(dependency) = Dependency::parse(line) else {
+            return Err(format!("world inválida en línea {}: {line:?}", index + 1));
+        };
+        valid_world_name(&dependency.name.bare())
+            .map_err(|error| format!("world inválida en línea {}: {line:?} ({error})", index + 1))?;
+        entries.insert(package_name(line), line.to_string());
+    }
     let mut changed = 0;
     for token in packages {
-        let name = token
-            .trim_start_matches('!')
-            .split(|c: char| matches!(c, '=' | '<' | '>' | '~'))
-            .next()
-            .unwrap_or(token)
-            .to_string();
-        let touched = if add {
-            lines.insert(name)
-        } else {
-            lines.remove(&name)
+        let trimmed = token.trim();
+        let Some(dependency) = Dependency::parse(trimmed) else {
+            return Err(format!("paquete inválido: {trimmed:?}"));
         };
-        if touched {
+        if let Err(error) = valid_world_name(&dependency.name.bare()) {
+            return Err(format!("paquete inválido: {trimmed:?} ({error})"));
+        }
+        let name = package_name(trimmed);
+        if add {
+            match entries.get(&name) {
+                Some(existing) if existing == trimmed || trimmed == name => {}
+                Some(_) | None => {
+                    entries.insert(name, trimmed.to_string());
+                    changed += 1;
+                }
+            }
+        } else if entries.remove(&name).is_some() {
             changed += 1;
         }
     }
-    let mut text = lines.into_iter().collect::<Vec<_>>().join("\n");
-    if !text.is_empty() {
+    let mut text = String::new();
+    for comment in comments {
+        text.push_str(&comment);
+        text.push('\n');
+    }
+    for line in entries.values() {
+        text.push_str(line);
         text.push('\n');
     }
     fs::write(path, text).map_err(io_error)?;
@@ -1930,8 +2370,6 @@ struct Options {
     keys: PathBuf,
     state: PathBuf,
     stage: PathBuf,
-    image: PathBuf,
-    name: String,
     priority: u16,
     arch: String,
     repos: Vec<String>,
@@ -1942,6 +2380,7 @@ struct Options {
     allow_edge: bool,
     require_signature: bool,
     offline: bool,
+    force: bool,
     mode: Option<LifecycleMode>,
 }
 
@@ -1953,8 +2392,6 @@ impl Options {
             keys: PathBuf::from(DEFAULT_KEYS),
             state: PathBuf::from(DEFAULT_STATE),
             stage: PathBuf::from(DEFAULT_CACHE).join("staging"),
-            image: PathBuf::from(DEFAULT_CACHE).join("layers/default.sqfs"),
-            name: "default".into(),
             priority: 100,
             arch: DEFAULT_ARCH.into(),
             repos: Vec::new(),
@@ -1965,9 +2402,9 @@ impl Options {
             allow_edge: false,
             require_signature: true,
             offline: false,
+            force: false,
             mode: None,
         };
-        let mut image_set = false;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -1978,11 +2415,6 @@ impl Options {
                 "--stage" => {
                     options.stage = PathBuf::from(next(&mut iter, arg)?);
                 }
-                "--image" => {
-                    options.image = PathBuf::from(next(&mut iter, arg)?);
-                    image_set = true;
-                }
-                "--name" => options.name = next(&mut iter, arg)?,
                 "--priority" => {
                     options.priority = next(&mut iter, arg)?
                         .parse()
@@ -1996,6 +2428,7 @@ impl Options {
                 "--allow-edge" => options.allow_edge = true,
                 "--allow-unsigned" => options.require_signature = false,
                 "--offline" => options.offline = true,
+                "--force" => options.force = true,
                 "--mode" => {
                     let value = next(&mut iter, arg)?;
                     let mode = LifecycleMode::parse(&value).ok_or_else(|| {
@@ -2022,12 +2455,6 @@ impl Options {
         }
         if options.repos.is_empty() {
             options.repos = read_repositories(&options.root);
-        }
-        if !image_set {
-            options.image = options
-                .cache
-                .join("layers")
-                .join(format!("{}.sqfs", options.name));
         }
         Ok(options)
     }
@@ -2202,6 +2629,20 @@ mod tests {
         items.iter().map(|item| (*item).to_string()).collect()
     }
 
+    fn pkgs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "tiny-apk-{label}-{}-{serial}",
+            std::process::id()
+        ))
+    }
+
     #[test]
     fn add_mode_flag_parses_and_defaults_to_onboot() {
         let defaults = Options::parse(&args(&["firefox"])).unwrap();
@@ -2371,8 +2812,251 @@ mod tests {
     #[test]
     fn package_names_reject_paths_before_deletion() {
         assert!(validate_package_name("firefox").is_ok());
+        assert!(validate_package_name("glibc-compat").is_ok());
+        assert!(validate_package_name("libstdc++").is_ok());
+        assert!(validate_package_name("foo_bar-1.2").is_ok());
+        assert!(validate_package_name(&"a".repeat(64)).is_ok());
         assert!(validate_package_name("../etc").is_err());
         assert!(validate_package_name("a/b").is_err());
         assert!(validate_package_name("").is_err());
+        assert!(validate_package_name(&"a".repeat(65)).is_err());
+        assert!(validate_package_name("..").is_err());
+        assert!(validate_package_name(".").is_err());
+        assert!(validate_package_name("a..b").is_err());
+        assert!(validate_package_name("a b").is_err());
+        assert!(validate_package_name("a:b").is_err());
+        assert!(validate_package_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn add_publishes_per_package_image_recognized_by_info_and_list() {
+        let root = unique_test_dir("images");
+        let cache = root.join("cache");
+        let state = root.join("state");
+        let layers = cache.join("layers");
+        let cache_text = cache.to_string_lossy().to_string();
+        let state_text = state.to_string_lossy().to_string();
+        let root_text = root.to_string_lossy().to_string();
+        let opts = Options::parse(&args(&[
+            "--cache",
+            &cache_text,
+            "--state",
+            &state_text,
+            "--root",
+            &root_text,
+        ]))
+        .unwrap();
+
+        // Equivalent bookkeeping to a per-package `add` build (no mount, no
+        // mksquashfs): publish `<pkg>-<ver>.sqfs` and create the image file.
+        let image = publish_package_image(&layers, "firefox", "120.0-r0").unwrap();
+        assert_eq!(image, layers.join("firefox-120.0-r0.sqfs"));
+        fs::write(&image, b"sqfs").unwrap();
+
+        assert_eq!(layer_names(&layers), vec!["firefox"]);
+        assert!(package_image_exists(&opts, "firefox"));
+        assert!(package_images(&opts, "firefox").contains(&image));
+        assert_eq!(
+            info_image(&opts, "firefox", "120.0-r0"),
+            Some(image.clone())
+        );
+        assert!(image_stem_matches_package("firefox-120.0-r0", "firefox"));
+        assert!(!image_stem_matches_package("firefox-120.0-r0", "fire"));
+        assert!(!image_stem_matches_package("firefox-120.0-r0", "firefox-120.0"));
+        assert!(mount_matches_package(
+            &MountRecord {
+                source: "/cache/layers/firefox-120.0-r0.sqfs".into(),
+                mountpoint: "/run/tinyapk/ephemeral/firefox".into(),
+                fstype: "squashfs".into(),
+            },
+            "firefox"
+        ));
+        assert!(is_image_mounted(
+            "/dev/loop0 /run/tinyapk/ephemeral/firefox squashfs ro 0 0\n",
+            "firefox"
+        ));
+
+        let table = ModeTable::default();
+        let rows = list_entries(
+            &opts,
+            "firefox\n",
+            "/dev/loop0 /run/tinyapk/ephemeral/firefox squashfs ro 0 0\n",
+            &table,
+            &layer_names(&layers),
+        );
+        assert_eq!(rows, vec!["firefox\tninguno\tmontado\tsqfs"]);
+        let rows = list_entries(&opts, "busybox\n", "", &table, &[]);
+        assert_eq!(rows, vec!["busybox\tninguno\tno-montado\t-"]);
+
+        // Upgrade keeps one manifest entry and resolves the new image.
+        let _ = fs::remove_file(&image);
+        let upgraded = publish_package_image(&layers, "firefox", "121.0-r0").unwrap();
+        fs::write(&upgraded, b"sqfs2").unwrap();
+        assert_eq!(layer_names(&layers), vec!["firefox"]);
+        assert!(package_images(&opts, "firefox").contains(&upgraded));
+        assert_eq!(read_image_manifest(&layers).len(), 1);
+        remove_package_image_records(&layers, "firefox").unwrap();
+        assert!(read_image_manifest(&layers).is_empty());
+        assert!(package_image_exists(&opts, "firefox"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mountpoints_are_created_0755_and_reject_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = unique_test_dir("mountpoint");
+        let nested = root.join("a/b/c");
+        ensure_mountpoint(&nested).unwrap();
+        let meta = fs::symlink_metadata(&nested).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        ensure_mountpoint(&nested).unwrap();
+
+        let link = root.join("link");
+        symlink(&root.join("a"), &link).unwrap();
+        let error = ensure_mountpoint(&link.join("evil")).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        let leaf = root.join("leaf");
+        symlink(&nested, &leaf).unwrap();
+        assert!(ensure_mountpoint(&leaf).is_err());
+
+        let file = root.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(ensure_mountpoint(&file.join("sub")).is_err());
+        assert!(ensure_mountpoint(Path::new("")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn del_unmount_uses_shared_flock_and_refcount() {
+        let root = unique_test_dir("flock");
+        let refs = FileRefStore::new(root.join("refs"));
+        let key = "/run/tinyapk/ondemand/docker";
+        assert_eq!(refs.acquire(key).unwrap(), 1);
+        let mut unmounted = false;
+        let error = unmount_under_lock(
+            &refs,
+            "docker",
+            key,
+            || Ok(()),
+            || {
+                unmounted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("en uso"), "{error}");
+        assert!(!unmounted);
+        assert_eq!(refs.count(key).unwrap(), 1);
+
+        refs.reset(key).unwrap();
+        let error = unmount_under_lock(
+            &refs,
+            "docker",
+            key,
+            || Err("proceso activo".into()),
+            || {
+                unmounted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("proceso activo"), "{error}");
+        assert!(!unmounted);
+
+        unmount_under_lock(
+            &refs,
+            "docker",
+            key,
+            || {
+                assert!(!refs.try_lock_exclusive(key).unwrap());
+                Ok(())
+            },
+            || {
+                assert!(!refs.try_lock_exclusive(key).unwrap());
+                unmounted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(unmounted);
+        assert_eq!(refs.count(key).unwrap(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_is_strict_and_preserves_constraints() {
+        let text = "busybox>=1.36\n# pin\nfirefox~120.0\n";
+        let entries = parse_world_entries(text).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].1, "busybox>=1.36");
+        assert!(parse_world_entries("busybox>=1.36\nnot a dep\n")
+            .unwrap_err()
+            .contains("línea 2"));
+
+        let root = unique_test_dir("world");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("world");
+        fs::write(&path, text).unwrap();
+        assert_eq!(update_world(&path, &pkgs(&["busybox"]), true).unwrap(), 0);
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("busybox>=1.36"));
+        assert!(stored.contains("firefox~120.0"));
+        assert!(stored.contains("# pin"));
+        assert_eq!(
+            update_world(&path, &pkgs(&["jq>=1.7"]), true).unwrap(),
+            1
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("jq>=1.7"));
+        assert_eq!(
+            update_world(&path, &pkgs(&["busybox"]), false).unwrap(),
+            1
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains("busybox"));
+        assert!(update_world(&path, &pkgs(&["bad token"]), true).is_err());
+
+        fs::write(&path, "ok\nbroken token\n").unwrap();
+        let error = update_world(&path, &pkgs(&["ok"]), false).unwrap_err();
+        assert!(error.contains("línea 2"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_index_entry(name: &str, depends: &str) -> IndexEntry {
+        let checksum = apk::index::Checksum::sha1(&[0u8; 20])
+            .unwrap()
+            .encode();
+        let mut record = format!(
+            "C:{checksum}\nP:{name}\nV:1.0-r0\nA:x86_64\nS:10\nI:10\nT:t\nU:u\n\
+             L:MIT\no:o\nm:m\nt:0\nc:c\n"
+        );
+        if !depends.is_empty() {
+            record.push_str(&format!("D:{depends}\n"));
+        }
+        parse_apkindex(&record).into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn del_rejects_reverse_dependencies_unless_forced() {
+        let indexes = vec![RepoIndex {
+            tag: "main".into(),
+            base_url: "file:///repo".into(),
+            priority: 10,
+            packages: vec![
+                test_index_entry("root", "lib>=1.0"),
+                test_index_entry("lib", ""),
+                test_index_entry("other", "so:libz.so.1"),
+                test_index_entry("provider", "!lib"),
+            ],
+        }];
+        let installed = pkgs(&["root", "lib", "other", "provider"]);
+        let deps = reverse_dependents(&pkgs(&["lib"]), &installed, &indexes);
+        assert_eq!(
+            deps,
+            vec![("root".to_string(), "lib".to_string())]
+        );
+        assert!(reverse_dependents(&pkgs(&["root"]), &installed, &indexes).is_empty());
+        assert!(Options::parse(&args(&["--force", "del", "lib"]))
+            .unwrap()
+            .force);
     }
 }
