@@ -1110,15 +1110,17 @@ mod tests {
         assert_eq!(safe_join(dest, "/etc/passwd"), None);
 
         assert!(is_protected_path("sbin/modprobe"));
+        assert!(is_protected_path("/sbin/modprobe"));
         assert!(is_protected_path("./usr/lib/kmod/modprobe"));
         assert!(is_protected_path("etc/tinyalpine/module-exclusions.conf"));
         assert!(is_protected_path("etc/modprobe.d/tinyalpine-blacklist.conf"));
         assert!(!is_protected_path("usr/bin/modprobe"));
 
-        assert!(symlink_escapes("usr/bin/evil", "/etc/passwd"));
+        assert!(!symlink_escapes("usr/bin/evil", "/etc/passwd"));
         assert!(symlink_escapes("usr/bin/evil", "../../../etc/passwd"));
         assert!(!symlink_escapes("usr/bin/evil", "hello"));
         assert!(!symlink_escapes("usr/bin/evil", "../lib/hello"));
+        assert!(!symlink_escapes("etc/ssl1.1/cert.pem", "/etc/ssl/cert.pem"));
 
         assert_eq!(
             resolve_link_path("usr/bin/x", "../../sbin/modprobe").as_deref(),
@@ -1310,8 +1312,11 @@ tmpfs /run tmpfs rw 0 0
 
         for (label, entry) in [
             ("dotdot", ("../escape.txt", b"bad".as_slice(), 0o644, b'0', "")),
-            ("abs-symlink", ("usr/bin/evil", b"".as_slice(), 0o777, b'2', "/etc/passwd")),
             ("protected", ("sbin/modprobe", b"bad".as_slice(), 0o755, b'0', "")),
+            (
+                "abs-protected-symlink",
+                ("usr/bin/evil", b"".as_slice(), 0o777, b'2', "/sbin/modprobe"),
+            ),
             (
                 "rel-protected-symlink",
                 (
@@ -1330,13 +1335,29 @@ tmpfs /run tmpfs rw 0 0
             assert!(result.is_err(), "la entrada {label} debe rechazarse");
             assert!(!dest.join("sbin/modprobe").exists());
             assert!(!dir.join("escape.txt").exists());
-            if label == "abs-symlink" {
+            if label == "abs-protected-symlink" {
                 assert!(!dest.join("usr/bin/evil").exists());
             }
             if label == "rel-protected-symlink" {
                 assert!(!dest.join("usr/bin/probe").exists());
             }
         }
+
+        // Absolute symlinks are not escapes: the staging tree is mounted at
+        // `/`, so ca-certificates' etc/ssl1.1/cert.pem -> /etc/ssl/cert.pem is
+        // kept as written.
+        let apk_path = dir.join("abs-symlink.apk");
+        let pkg = synthetic_apk(
+            &apk_path,
+            &[("etc/ssl1.1/cert.pem", b"".as_slice(), 0o777, b'2', "/etc/ssl/cert.pem")],
+        );
+        let dest = dir.join("out-abs-symlink");
+        let report = pkg.extract_data_to_staging(&dest).unwrap();
+        assert_eq!(report.symlinks, 1);
+        assert_eq!(
+            fs::read_link(dest.join("etc/ssl1.1/cert.pem")).unwrap(),
+            PathBuf::from("/etc/ssl/cert.pem")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

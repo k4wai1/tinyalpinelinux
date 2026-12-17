@@ -1523,7 +1523,11 @@ pub const PROTECTED_PATHS: &[&str] = &[
 ];
 
 /// True when `raw` refers to one of TinyAlpine's protected modprobe paths.
+///
+/// The staging tree is mounted at `/`, so an absolute target (`/sbin/modprobe`)
+/// is the same path as its relative form and is normalized the same way.
 pub fn is_protected_path(raw: &str) -> bool {
+    let raw = raw.strip_prefix('/').unwrap_or(raw);
     match normalize_relative(raw) {
         Some(path) => PROTECTED_PATHS.iter().any(|protected| *protected == path),
         None => false,
@@ -1563,8 +1567,18 @@ pub fn resolve_link_path(entry_path: &str, linkname: &str) -> Option<String> {
 }
 
 /// True when a symlink entry at `entry_path` pointing to `linkname` would
-/// escape the staging root (absolute target or `..` climbing above the root).
+/// escape the staging root: a relative target that climbs above the root with
+/// `..`.
+///
+/// Absolute targets are **not** escapes: the staging tree is mounted at `/`
+/// when the image is used (a package link like `etc/ssl1.1/cert.pem ->
+/// /etc/ssl/cert.pem` resolves inside the merged root), so they are kept as
+/// written. `is_protected_symlink` still rejects absolute targets that point
+/// at TinyAlpine's protected paths.
 pub fn symlink_escapes(entry_path: &str, linkname: &str) -> bool {
+    if linkname.starts_with('/') {
+        return false;
+    }
     resolve_link_path(entry_path, linkname).is_none()
 }
 
