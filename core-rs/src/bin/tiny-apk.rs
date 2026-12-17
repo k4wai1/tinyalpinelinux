@@ -753,8 +753,46 @@ fn mount_matches_package(record: &MountRecord, package: &str) -> bool {
         || image_stem_matches_package(mount_stem, package)
 }
 
-fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {
-    let mut points: Vec<String> = parse_mounts(mounts_text)
+/// Mountpoint holding `image` as a loop-backed lowerdir, if any. Reads the
+/// kernel's `/sys/block/loop*/loop/backing_file` and `/proc/mounts`, so a
+/// shared dependency image is never deleted while another package uses it.
+fn loop_backing_mount(image: &Path) -> Option<String> {
+    let target = fs::canonicalize(image).unwrap_or_else(|_| image.to_path_buf());
+    let entries = fs::read_dir("/sys/block").ok()?;
+    let mut loops: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("loop") {
+            continue;
+        }
+        let Ok(backing) = fs::read_to_string(format!("/sys/block/{name}/loop/backing_file"))
+        else {
+            continue;
+        };
+        if Path::new(backing.trim()) == target {
+            loops.push(name);
+        }
+    }
+    if loops.is_empty() {
+        return None;
+    }
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    for record in parse_mounts(&mounts) {
+        let source = record
+            .source
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&record.source)
+            .to_string();
+        if loops.iter().any(|name| name == &source) {
+            return Some(record.mountpoint);
+        }
+    }
+    loops.first().map(|name| format!("/dev/{name}"))
+}
+
+fn mounted_package_points(mounts_text: &str, package: &str) -> Vec<String> {    let mut points: Vec<String> = parse_mounts(mounts_text)
         .into_iter()
         .filter(|record| mount_matches_package(record, package))
         .map(|record| record.mountpoint)
@@ -1064,6 +1102,15 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
         }
         for image in package_images(&opts, package) {
             if image.is_file() {
+                // An image can be loop-mounted as a lowerdir by another
+                // package's overlay view; never delete it underneath that.
+                if let Some(holder) = loop_backing_mount(&image) {
+                    return Err(format!(
+                        "no se puede eliminar {}: está montada como lowerdir en {holder}; \
+                         desmóntala antes de eliminar el paquete",
+                        image.display()
+                    ));
+                }
                 fs::remove_file(&image).map_err(|error| {
                     format!("no se pudo eliminar {}: {error}", image.display())
                 })?;

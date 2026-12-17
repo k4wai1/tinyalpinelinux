@@ -454,6 +454,27 @@ fn volatile_magic(magic: u64) -> bool {
 
 const OVERLAYFS_MAGIC: u64 = 0x794c_7630;
 
+/// Unescape the octal escapes (`\040`, `\011`, `\012`, `\134`) used by
+/// `/proc/mounts` for spaces, tabs, newlines and backslashes.
+fn unescape_mount_field(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let bytes = field.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len() {
+            let octal = &field[index + 1..index + 4];
+            if let Ok(code) = u8::from_str_radix(octal, 8) {
+                out.push(code as char);
+                index += 4;
+                continue;
+            }
+        }
+        out.push(bytes[index] as char);
+        index += 1;
+    }
+    out
+}
+
 /// Find the mount line in `mounts_text` that contains `target` and return its
 /// `upperdir=` option when it is an OverlayFS mount (deepest mountpoint wins).
 fn overlay_upper_from_mounts(mounts_text: &str, target: &Path) -> Option<PathBuf> {
@@ -465,7 +486,7 @@ fn overlay_upper_from_mounts(mounts_text: &str, target: &Path) -> Option<PathBuf
         else {
             continue;
         };
-        let mountpoint = PathBuf::from(mountpoint);
+        let mountpoint = PathBuf::from(unescape_mount_field(mountpoint));
         if fstype != "overlay" || !target.starts_with(&mountpoint) {
             continue;
         }
@@ -477,7 +498,7 @@ fn overlay_upper_from_mounts(mounts_text: &str, target: &Path) -> Option<PathBuf
         };
         let depth = mountpoint.components().count();
         if best.as_ref().map(|(d, _)| depth > *d).unwrap_or(true) {
-            best = Some((depth, PathBuf::from(upper)));
+            best = Some((depth, PathBuf::from(unescape_mount_field(upper))));
         }
     }
     best.map(|(_, upper)| upper)
@@ -486,12 +507,22 @@ fn overlay_upper_from_mounts(mounts_text: &str, target: &Path) -> Option<PathBuf
 /// The OverlayFS upperdir holding `path`, if it lives on an overlay mount. On
 /// a live/ISO boot `/` is an overlay whose upperdir lives on tmpfs, so
 /// `statfs` on the staging path only reports "overlay" and the volatile check
-/// would be bypassed without this lookup.
+/// would be bypassed without this lookup. Nested overlays (an upperdir that is
+/// itself on an overlay) are followed, up to a small depth limit.
 fn overlay_upper_dir(path: &Path) -> Option<PathBuf> {
-    let target = existing_ancestor(path)?;
-    let target = fs::canonicalize(&target).unwrap_or(target);
     let mounts = fs::read_to_string("/proc/mounts").ok()?;
-    overlay_upper_from_mounts(&mounts, &target)
+    let mut target = existing_ancestor(path)?;
+    target = fs::canonicalize(&target).unwrap_or(target);
+    let mut upper = None;
+    for _ in 0..8 {
+        let next = overlay_upper_from_mounts(&mounts, &target)?;
+        target = fs::canonicalize(&next).unwrap_or_else(|_| next.clone());
+        upper = Some(next);
+        if filesystem_magic(&target).ok() != Some(OVERLAYFS_MAGIC) {
+            break;
+        }
+    }
+    upper
 }
 
 fn volatile_staging_error(text: &str, detail: &str) -> LayerError {
@@ -1137,6 +1168,19 @@ tmpfs /run tmpfs rw 0 0
         assert_eq!(
             overlay_upper_from_mounts(&nested, Path::new("/var/cache/apk")),
             Some(PathBuf::from("/data/upper"))
+        );
+    }
+
+    #[test]
+    fn mount_fields_are_unescaped() {
+        assert_eq!(unescape_mount_field("/mnt/with\\040space"), "/mnt/with space");
+        assert_eq!(unescape_mount_field("plain/path"), "plain/path");
+        assert_eq!(unescape_mount_field("back\\134slash"), "back\\slash");
+        let mounts =
+            "rootfs /mnt/with\\040space overlay rw,upperdir=/run/up\\040per,workdir=/w 0 0\n";
+        assert_eq!(
+            overlay_upper_from_mounts(mounts, Path::new("/mnt/with space/pkg")),
+            Some(PathBuf::from("/run/up per"))
         );
     }
 
