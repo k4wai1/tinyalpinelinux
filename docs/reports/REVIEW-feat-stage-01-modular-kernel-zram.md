@@ -462,3 +462,73 @@ y tanto el commit como el informe afirman lo contrario. Al ser la corrección
 central de B4 inexistente en el artefacto y el informe no veraz, el veredicto
 es **BLOCKED** hasta mover el bloque tras el ensamblado del guest root y
 corregir el informe.
+
+## Re-revisión 9a3dea2
+
+| Campo | Valor |
+|---|---|
+| Rama | `feat/stage-01-modular-kernel-zram` |
+| Commit auditado | `9a3dea2` (cambios `8665b4a..9a3dea2`, fix en `78cf761`) |
+| Revisor | hy4 (solo lectura; sin QEMU ni builds) |
+| Fecha | 2026-12-17 |
+| Veredicto | **APPROVED-WITH-NITS** |
+
+### B4 — CERRADO
+
+- `78cf761` mueve el split de firmware a justo después de
+  `assemble-guest-root.sh` y antes de `mksquashfs "$W/guest-root"` en
+  `scripts/sprint7/build-unified-iso.sh:226-246` (rama estándar del build/CI).
+  El `rm -rf "$W/guest-root/lib/firmware"` sí se ejecuta antes de crear
+  `root.sqfs`, y se elimina el `TINYALPINE_MODULES_DIR` ya innecesario para
+  `assemble-guest-root.sh` (no se usa en ese script).
+- Verificado de forma independiente sobre el artefacto del CI `iso-ci3`
+  (`/home/usb/tmp/stage01/iso-ci3/tinyalpine-tinyalpine.iso`, manifest con
+  `firmware.sqfs` 15 159 296 B, `all-modules.sqfs` 6 258 688 B, `root.sqfs`
+  110 489 600 B):
+  - `unsquashfs -ll ext/root.sqfs`: **0 entradas** en `lib/firmware` y **0**
+    en `lib/modules/<ver>` (solo `lib/modules-load.d` y
+    `usr/lib/modules-load.d`).
+  - `firmware.sqfs` contiene `lib/firmware/...` (p. ej. `intel/sof/...`).
+  - `all-modules.sqfs` contiene `lib/modules/6.18.67-tinyalpine/` con
+    `build`, `kernel`, etc.
+  - `root.sqfs`: `sbin/modprobe -> modprobe-ta`, `modprobe-ta` 1589 B,
+    `sbin/modprobe.kmod -> ../bin/kmod`.
+- `serial.log` de `qemu3` confirma `firmware from .../01-firmware/lib/firmware`,
+  overlay con `00-all-modules`/`01-firmware` como lowerdirs, `zram0 zstd`,
+  `LSDMOD_ABSENT: snd/bluetooth/drm/bridge`, `LSDMOD_ETHERNET_OK`,
+  `EXCLUSION_BLOCKED`, `SMOKE_DONE`. Coherente con `9a3dea2` en
+  `REPORT-STAGE-01-KERNEL-ZRAM.md` (sin afirmaciones falsas ya sobre
+  `firmware.sqfs`).
+
+### NIT de modprobe — CERRADO
+
+`scripts/sprint4-boot/assemble-guest-root.sh:157-168` solo crea
+`/sbin/modprobe -> modprobe-ta` si el `mv` a `modprobe.kmod` tuvo éxito y
+`modprobe.kmod` es ejecutable; si falla avisa y conserva kmod. Ya no puede
+quedar el wrapper sin backend kmod.
+
+### NITs abiertos (no bloqueantes)
+
+- **Nuevo (menor):** con `--root-dir DIR` o `--root FILE`
+  (`build-unified-iso.sh:208-214`) no se hace el split de firmware ni se
+  genera `firmware.sqfs`; el usuario que use esas ramas debe aportar su
+  `--root` sin firmware o añadir el `--ext` a mano. No afecta al build de CI.
+- **N4, N5, N6, N8, N9, N10:** siguen abiertos como deuda menor, tal cual la
+  re-revisión anterior (deuda documentada; ninguno rompe arranque, GPL, musl
+  ni RAM).
+
+### Validación de esta re-revisión
+
+- `git show 78cf761` / `9a3dea2`, lectura de los scripts afectados y de
+  `modprobe-ta`.
+- Extracción y listado solo lectura de `iso-ci3` (`xorriso` + `unsquashfs -ll`)
+  y lectura de `qemu3/serial.log`. Sin QEMU ni builds.
+
+### Veredicto
+
+**APPROVED-WITH-NITS.** B4 queda cerrado en el camino real de build y en el
+artefacto del CI; no hay issues de GPL, musl, arranque/panic ni RAM grave. Los
+NITs restantes (N4–N6, N8–N10 y el caso `--root-dir`/`--root`) son deuda menor
+y no bloquean el merge.
+
+Review-Status: APPROVED-WITH-NITS
