@@ -447,7 +447,34 @@ fn env_path(name: &str, default: impl Into<PathBuf>) -> PathBuf {
 fn cmd_detect(cli: &Cli) -> Result<()> {
     let pci_root = env_path("TINY_NET_PCI", default_pci_root());
     let usb_root = env_path("TINY_NET_USB", default_usb_root());
-    let devices = scan_devices(&pci_root, &usb_root);
+    let mut devices = scan_devices(&pci_root, &usb_root);
+    // Virtual/soft devices (mac80211_hwsim, virtio, tun...) never appear on
+    // PCI/USB: merge the real /sys/class/net interfaces so they are detected.
+    for iface in detect_interfaces(&net_sysfs()) {
+        if devices
+            .iter()
+            .any(|device| device.iface.as_deref() == Some(iface.name.as_str()))
+        {
+            continue;
+        }
+        let base = net_sysfs().join(&iface.name);
+        let driver = fs::read_link(base.join("device/driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        devices.push(Device {
+            kind: match iface.kind {
+                InterfaceKind::Wifi => NetKind::Wifi,
+                _ => NetKind::Ethernet,
+            },
+            iface: Some(iface.name),
+            modalias: fs::read_to_string(base.join("modalias"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            driver,
+        });
+    }
+    devices.sort_by(|a, b| a.iface.cmp(&b.iface).then_with(|| a.modalias.cmp(&b.modalias)));
     print!("{}", render_device_table(&devices));
 
     let wifi: Vec<&Device> = devices
