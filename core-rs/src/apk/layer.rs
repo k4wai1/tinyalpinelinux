@@ -34,9 +34,11 @@
 //!
 //! [`ensure_disk_staging`] rejects volatile filesystems using `statfs(2)`
 //! (`TMPFS_MAGIC`/`RAMFS_MAGIC`), in addition to the lexical `/tmp`, `/run`,
-//! `/dev/shm`, `/proc`, `/sys` guard. `TINYAPK_ALLOW_VOLATILE_STAGING=1`
-//! (exact value `"1"`) overrides both checks for build hosts that know the
-//! path is backed by disk.
+//! `/dev/shm`, `/proc`, `/sys` guard. When the staging path sits on OverlayFS
+//! (the live/ISO boot case) the `upperdir=` of the mount is checked too, so a
+//! tmpfs upper is rejected. `TINYAPK_ALLOW_VOLATILE_STAGING=1` (exact value
+//! `"1"`) overrides both checks for build hosts that know the path is backed
+//! by disk; `--stage DIR` / `TINYAPK_STAGE_DIR` select a disk-backed path.
 //!
 //! At activation time each image is mounted `loop,ro` and composed with
 //! OverlayFS:
@@ -450,12 +452,63 @@ fn volatile_magic(magic: u64) -> bool {
     magic == TMPFS_MAGIC || magic == RAMFS_MAGIC
 }
 
+const OVERLAYFS_MAGIC: u64 = 0x794c_7630;
+
+/// Find the mount line in `mounts_text` that contains `target` and return its
+/// `upperdir=` option when it is an OverlayFS mount (deepest mountpoint wins).
+fn overlay_upper_from_mounts(mounts_text: &str, target: &Path) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for line in mounts_text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(_source), Some(mountpoint), Some(fstype), Some(options)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let mountpoint = PathBuf::from(mountpoint);
+        if fstype != "overlay" || !target.starts_with(&mountpoint) {
+            continue;
+        }
+        let Some(upper) = options
+            .split(',')
+            .find_map(|option| option.strip_prefix("upperdir="))
+        else {
+            continue;
+        };
+        let depth = mountpoint.components().count();
+        if best.as_ref().map(|(d, _)| depth > *d).unwrap_or(true) {
+            best = Some((depth, PathBuf::from(upper)));
+        }
+    }
+    best.map(|(_, upper)| upper)
+}
+
+/// The OverlayFS upperdir holding `path`, if it lives on an overlay mount. On
+/// a live/ISO boot `/` is an overlay whose upperdir lives on tmpfs, so
+/// `statfs` on the staging path only reports "overlay" and the volatile check
+/// would be bypassed without this lookup.
+fn overlay_upper_dir(path: &Path) -> Option<PathBuf> {
+    let target = existing_ancestor(path)?;
+    let target = fs::canonicalize(&target).unwrap_or(target);
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    overlay_upper_from_mounts(&mounts, &target)
+}
+
+fn volatile_staging_error(text: &str, detail: &str) -> LayerError {
+    LayerError::VolatileStaging(format!(
+        "{text} ({detail}); usa --stage DIR o TINYAPK_STAGE_DIR=<disco> \
+         (p. ej. un ext4 montado) o TINYAPK_ALLOW_VOLATILE_STAGING=1 para forzar"
+    ))
+}
+
 /// Refuse volatile staging directories.
 ///
-/// TinyAlpine policy forbids decompressing packages into RAM. Both the lexical
-/// guard and a real `statfs(2)` check on the path (or its nearest existing
-/// ancestor) reject tmpfs/ramfs. A build host may explicitly override this
-/// with `TINYAPK_ALLOW_VOLATILE_STAGING=1` (exactly `"1"`).
+/// TinyAlpine policy forbids decompressing packages into RAM. The lexical
+/// guard, a real `statfs(2)` check on the path (or its nearest existing
+/// ancestor) and the OverlayFS upperdir lookup reject tmpfs/ramfs, including
+/// the live/ISO case where the staging path lives on an overlay backed by a
+/// tmpfs upperdir. A build host may explicitly override this with
+/// `TINYAPK_ALLOW_VOLATILE_STAGING=1` (exactly `"1"`).
 pub fn ensure_disk_staging(path: &Path) -> Result<()> {
     if staging_override_enabled() {
         return Ok(());
@@ -464,15 +517,30 @@ pub fn ensure_disk_staging(path: &Path) -> Result<()> {
     let text: &str = owned.as_ref();
     for forbidden in ["/tmp", "/run", "/dev/shm", "/proc", "/sys"] {
         if text == forbidden || text.starts_with(&format!("{forbidden}/")) {
-            return Err(LayerError::VolatileStaging(text.to_string()));
+            return Err(volatile_staging_error(text, "ruta volátil"));
         }
     }
     if existing_ancestor(path).is_some() {
         let magic = filesystem_magic(path)?;
         if volatile_magic(magic) {
-            return Err(LayerError::VolatileStaging(format!(
-                "{text} (fs magic 0x{magic:08x})"
-            )));
+            return Err(volatile_staging_error(
+                text,
+                &format!("fs magic 0x{magic:08x}"),
+            ));
+        }
+        if magic == OVERLAYFS_MAGIC {
+            if let Some(upper) = overlay_upper_dir(path) {
+                let upper_magic = filesystem_magic(&upper)?;
+                if volatile_magic(upper_magic) {
+                    return Err(volatile_staging_error(
+                        text,
+                        &format!(
+                            "overlay con upperdir {} en RAM (fs magic 0x{upper_magic:08x})",
+                            upper.display()
+                        ),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1046,6 +1114,39 @@ mod tests {
         assert!(volatile_magic(0x0102_1994));
         assert!(volatile_magic(0x8584_58f6));
         assert!(!volatile_magic(0xef53));
+    }
+
+    #[test]
+    fn overlay_upper_dir_is_parsed_from_mounts() {
+        let mounts = "\
+/dev/sr0 /media iso9660 ro 0 0
+rootfs / overlay rw,lowerdir=/media/root.sqfs,upperdir=/run/upper,workdir=/run/work 0 0
+tmpfs /run tmpfs rw 0 0
+";
+        assert_eq!(
+            overlay_upper_from_mounts(mounts, Path::new("/var/cache/apk")),
+            Some(PathBuf::from("/run/upper"))
+        );
+        // Without an overlay mount there is no upperdir.
+        let plain = "/dev/sr0 /media iso9660 ro 0 0\ntmpfs /run tmpfs rw 0 0\n";
+        assert_eq!(overlay_upper_from_mounts(plain, Path::new("/media")), None);
+        // The deepest overlay mountpoint wins.
+        let nested = format!(
+            "{mounts}data /var overlay rw,upperdir=/data/upper,workdir=/data/work 0 0\n"
+        );
+        assert_eq!(
+            overlay_upper_from_mounts(&nested, Path::new("/var/cache/apk")),
+            Some(PathBuf::from("/data/upper"))
+        );
+    }
+
+    #[test]
+    fn volatile_staging_error_names_the_flags() {
+        let message = volatile_staging_error("/var/cache/apk/tinyapk/staging", "tmpfs")
+            .to_string();
+        assert!(message.contains("--stage"), "{message}");
+        assert!(message.contains("TINYAPK_STAGE_DIR"), "{message}");
+        assert!(message.contains("TINYAPK_ALLOW_VOLATILE_STAGING=1"), "{message}");
     }
 
     #[test]
