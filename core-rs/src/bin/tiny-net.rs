@@ -464,7 +464,8 @@ fn cmd_detect(cli: &Cli) -> Result<()> {
         devices.push(Device {
             kind: match iface.kind {
                 InterfaceKind::Wifi => NetKind::Wifi,
-                _ => NetKind::Ethernet,
+                InterfaceKind::Ethernet => NetKind::Ethernet,
+                InterfaceKind::Other => continue,
             },
             iface: Some(iface.name),
             modalias: fs::read_to_string(base.join("modalias"))

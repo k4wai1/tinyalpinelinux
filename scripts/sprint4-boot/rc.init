@@ -189,15 +189,16 @@ start_runsvdir
 # SSH access: install root's authorized_keys from the read-only host share
 # (9p) when present. The key never goes on the kernel command line.
 provision_ssh_keys() {
-    [ -r /proc/cmdline ] || return 0
-    grep -q 'hostshare' /proc/cmdline 2>/dev/null || return 0
     mkdir -p /run/hostshare
-    mount -t 9p -o trans=virtio,version=9p2000.L hostshare /run/hostshare 2>/dev/null || return 0
-    [ -f /run/hostshare/ssh/authorized_keys ] || return 0
-    mkdir -p /root/.ssh
-    chmod 700 /root/.ssh
-    install -m 600 /run/hostshare/ssh/authorized_keys /root/.ssh/authorized_keys
-    echo "SSH_AUTHORIZED_KEYS_INSTALLED: $(wc -l </root/.ssh/authorized_keys) key(s)"
+    mount -t 9p -o trans=virtio,version=9p2000.L,ro hostshare /run/hostshare 2>/dev/null || return 0
+    if [ -f /run/hostshare/ssh/authorized_keys ]; then
+        mkdir -p /root/.ssh
+        chmod 700 /root/.ssh
+        install -m 600 /run/hostshare/ssh/authorized_keys /root/.ssh/authorized_keys
+        echo "SSH_AUTHORIZED_KEYS_INSTALLED: $(wc -l </root/.ssh/authorized_keys) key(s)"
+    else
+        echo "SSH_AUTHORIZED_KEYS_MISSING"
+    fi
 }
 
 # Bring the network up and then start SSH (server profile). Wired interfaces
