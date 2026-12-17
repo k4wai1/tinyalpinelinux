@@ -246,9 +246,19 @@ if [ -n "$ROOT_SRC_DIR" ]; then
         echo "firmware.sqfs: no firmware in the root tree; skipped"
     fi
     mkdir -p "$W/out"
-    if [ "$ROOT_SRC_DIR" = "$W/guest-root" ] || [ -n "$ROOT_DIR" ]; then
+    if [ "$ROOT_SRC_DIR" = "$W/guest-root" ]; then
         mksquashfs "$ROOT_SRC_DIR" "$ROOT" -comp zstd -all-root -no-xattrs \
             -processors 1 -noappend >/dev/null
+    elif [ -n "$ROOT_DIR" ]; then
+        # The user's tree is not modified: exclude lib/firmware from root.sqfs
+        # (it lives in firmware.sqfs) instead of deleting it.
+        if [ -f "$W/out/firmware.sqfs" ]; then
+            mksquashfs "$ROOT_DIR" "$ROOT" -comp zstd -all-root -no-xattrs \
+                -processors 1 -noappend -e lib/firmware >/dev/null
+        else
+            mksquashfs "$ROOT_DIR" "$ROOT" -comp zstd -all-root -no-xattrs \
+                -processors 1 -noappend >/dev/null
+        fi
     fi
 fi
 [ -f "$ROOT" ] || { echo "root image not found: $ROOT" >&2; exit 1; }

@@ -99,7 +99,8 @@ else
     REQUIRED_BINS="/usr/bin/foot /usr/bin/htop /usr/bin/btop /usr/sbin/iw \
            /sbin/wpa_supplicant /usr/bin/mksquashfs /usr/sbin/runsvdir \
            /usr/sbin/sv /usr/bin/curl /sbin/ip /usr/sbin/update-ca-certificates \
-           /usr/bin/aplay /usr/bin/amixer /usr/sbin/alsactl /usr/sbin/dropbear"
+           /usr/bin/aplay /usr/bin/amixer /usr/sbin/alsactl /usr/sbin/dropbear \
+           /usr/bin/dropbearkey"
 fi
 for bin in $REQUIRED_BINS; do
     if [ ! -x "$GR$bin" ]; then
@@ -184,19 +185,25 @@ else
     cp /bin/busybox "$GR/bin/busybox"
 fi
 chmod 755 "$GR/bin/busybox"
-# modprobe-ta is the on-demand loader that honours the exclusions. Install it
-# as /sbin/modprobe; kmod (the real implementation) stays reachable through a
-# correctly named symlink because kmod chooses its subcommand from argv[0]
-# (`modprobe.kmod` would be an unknown command). The kernel modules are
-# zstd-compressed and kmod is built with +ZSTD, so no decompression is needed.
+# modprobe: every public path must go through modprobe-ta so the exclusion
+# rules cannot be bypassed. The real kmod binary lives in a private path
+# (/usr/lib/kmod-impl/modprobe) that only the wrapper calls; kmod picks its
+# subcommand from argv[0], hence the exact name.
+#   /sbin/modprobe      -> modprobe-ta   (PATH lookup)
+#   /usr/lib/kmod/modprobe -> modprobe-ta (legacy path used by older images)
+#   /bin/modprobe       -> modprobe-ta   (BusyBox applet link replaced)
+# Kernel modules are zstd-compressed and kmod is built with +ZSTD.
 if [ -x "$GR/sbin/modprobe-ta" ]; then
-    mkdir -p "$GR/usr/lib/kmod"
-    ln -sfn /bin/kmod "$GR/usr/lib/kmod/modprobe"
-    ln -sfn /bin/kmod "$GR/usr/lib/kmod/modinfo"
+    mkdir -p "$GR/usr/lib/kmod-impl" "$GR/usr/lib/kmod"
+    ln -sfn /bin/kmod "$GR/usr/lib/kmod-impl/modprobe"
+    ln -sfn /bin/kmod "$GR/usr/lib/kmod-impl/modinfo"
     if [ -e "$GR/sbin/modprobe" ] && [ ! -L "$GR/sbin/modprobe" ]; then
         mv "$GR/sbin/modprobe" "$GR/sbin/modprobe.upstream" 2>/dev/null || true
     fi
     ln -sfn modprobe-ta "$GR/sbin/modprobe"
+    ln -sfn ../../sbin/modprobe-ta "$GR/usr/lib/kmod/modprobe"
+    [ -e "$GR/bin/modprobe" ] && rm -f "$GR/bin/modprobe"
+    ln -sfn ../sbin/modprobe-ta "$GR/bin/modprobe"
 fi
 # Create applets as *relative* symlinks. `busybox --install -s "$GR/bin"`
 # would bake the host path into the link target, which does not exist inside

@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # modprobe-ta - on-demand module loader that honours the TinyAlpine
-# exclusions before delegating to the real modprobe.
+# exclusions before delegating to the real (kmod) modprobe.
+#
+# Installed at every public modprobe path (/sbin/modprobe, /bin/modprobe and
+# /usr/lib/kmod/modprobe), so an excluded module cannot be loaded through a
+# different invocation path.
 #
 # Usage: modprobe-ta [-options] MODULE ...
 # A plain entry matches the module exactly; an entry ending in `*` matches
 # every module with that prefix. Excluded modules are refused with exit 1.
 
 EXCLUSIONS="/etc/modprobe.d/tinyalpine-blacklist.conf /etc/tinyalpine/module-exclusions.conf"
+KMOD=/usr/lib/kmod-impl/modprobe
 
 # Print the matching exclusion entry for a module name, if any.
 excluded_entry() {
@@ -28,21 +33,26 @@ excluded_entry() {
     done
 }
 
+deny() {
+    echo "modprobe-ta: $1 está excluido por '$2' (module-exclusions.conf)" >&2
+    exit 1
+}
+
 for arg in "$@"; do
     case "$arg" in
         -*) continue ;;
         *)
             hit=$(excluded_entry "$arg")
-            if [ -n "$hit" ]; then
-                echo "modprobe-ta: $arg está excluido por '$hit' (module-exclusions.conf)" >&2
-                exit 1
+            [ -n "$hit" ] && deny "$arg" "$hit"
+            # Aliases (e.g. br_netfilter -> bridge) resolve to the real module:
+            # check the resolved name too so exclusions cannot be bypassed.
+            if [ -x "$KMOD" ]; then
+                for resolved in $("$KMOD" -R "$arg" 2>/dev/null); do
+                    hit=$(excluded_entry "$resolved")
+                    [ -n "$hit" ] && deny "$resolved" "$hit"
+                done
             fi ;;
     esac
 done
-# Delegate to kmod through a correctly named symlink: kmod picks the
-# subcommand from argv[0], so `modprobe.kmod` would be rejected as an unknown
-# command while `/usr/lib/kmod/modprobe` works (zstd .ko.zst included).
-if [ -x /usr/lib/kmod/modprobe ]; then
-    exec /usr/lib/kmod/modprobe "$@"
-fi
+[ -x "$KMOD" ] && exec "$KMOD" "$@"
 exec /bin/busybox modprobe "$@"

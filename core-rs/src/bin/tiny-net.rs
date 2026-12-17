@@ -268,6 +268,8 @@ fn disconnect_argv(interface: &str) -> Vec<String> {
 }
 
 fn connect_argv(interface: &str, config: &Path) -> Vec<Vec<String>> {
+    // DHCP is NOT part of this plan: it only runs after the association
+    // completes (cmd_connect), otherwise udhcpc waits on a link with no AP.
     vec![
         ip_up_argv(interface),
         vec![
@@ -286,7 +288,6 @@ fn connect_argv(interface: &str, config: &Path) -> Vec<Vec<String>> {
             "-c".into(),
             config.display().to_string(),
         ],
-        dhcp_argv(interface),
     ]
 }
 
@@ -654,11 +655,15 @@ fn cmd_connect(cli: &Cli, ssid: &str, psk: Option<&str>) -> Result<()> {
     for argv in connect_argv(&interface, &config) {
         run_checked(&argv, cli.dry_run)?;
     }
-    if !cli.dry_run && !wait_for_association(&interface, ASSOC_TIMEOUT) {
-        eprintln!(
-            "tiny-net: aviso: {interface} no completó la asociación en {}s",
-            ASSOC_TIMEOUT.as_secs()
-        );
+    if !cli.dry_run {
+        if !wait_for_association(&interface, ASSOC_TIMEOUT) {
+            eprintln!(
+                "tiny-net: {interface} no completó la asociación en {}s (¿AP fuera de rango o PSK incorrecta?)",
+                ASSOC_TIMEOUT.as_secs()
+            );
+            return Err(NetError::new("sin asociación Wi-Fi; no se ejecuta DHCP"));
+        }
+        run_checked(&dhcp_argv(&interface), false)?;
     }
     Ok(())
 }
@@ -1614,11 +1619,12 @@ BSS bb
 
         let config = PathBuf::from("/run/tiny-net/wlan0.conf");
         let commands = connect_argv("wlan0", &config);
-        assert_eq!(commands.len(), 4);
+        // DHCP is not part of the plan: it runs only after association.
+        assert_eq!(commands.len(), 3);
         assert_eq!(commands[0][0], "ip");
         assert_eq!(commands[1][0], "iw");
         assert_eq!(commands[2][0], "wpa_supplicant");
-        assert_eq!(commands[3][0], "udhcpc");
+        assert!(!commands.iter().any(|argv| argv[0] == "udhcpc"));
     }
 
     #[test]
