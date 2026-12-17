@@ -37,11 +37,11 @@ use apk::container::{
     read_index_text, verify_index_signature, ApkContainer, SignatureStatus,
 };
 use apk::index::{parse_apkindex, DepName, Dependency, IndexEntry};
-use apk::layer::{build_layer, ensure_disk_staging};
+use apk::layer::{build_layer, cleanup_stale_staging, ensure_disk_staging, LayerBuildReport};
 use apk::modes::{
     EphemeralPlan, FileRefStore, LifecycleMode, ModeTable, MountOps, ProcMounts, SharedSession,
 };
-use apk::resolver::{RepoIndex, RepoPolicy, ResolveRequest, Resolver};
+use apk::resolver::{satisfies, RepoIndex, RepoPolicy, ResolveRequest, Resolver};
 use apk::search;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -140,7 +140,16 @@ fn usage() -> Result<(), String> {
          cada paquete se empaqueta en <cache>/layers/<pkg>-<ver>.sqfs con\n\
          'mksquashfs -comp zstd'. 'info', 'list', 'run', 'ondemand', 'ephemeral'\n\
          y 'del' resuelven esa misma imagen (o la indicada con --image).\n\
-         'del' rechaza paquetes en uso o con dependientes instalados salvo --force."
+         Al montar un paquete por su imagen, las imágenes de sus dependencias\n\
+         resueltas se montan como lowerdirs de un OverlayFS de solo lectura; si\n\
+         no hay índices cacheados el montaje usa solo la imagen indicada.\n\
+         'del' rechaza paquetes montados o en uso por procesos activos. Sin\n\
+         --force también rechaza paquetes con dependientes instalados; --force\n\
+         omite únicamente esa comprobación de dependientes, nunca desmonta un\n\
+         paquete en uso.\n\
+         Refs de ondemand: cada ejecución adquiere y libera su propia referencia\n\
+         al terminar; el montaje permanece hasta que 'del' lo desmonta cuando el\n\
+         contador compartido (/run/tiny-apk) llega a cero."
     );
     Ok(())
 }
@@ -235,7 +244,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     };
     let resolver = Resolver::new(&indexes);
     let (repo_index, package_index) = resolver
-        .best_candidate(&dependency, policy)
+        .best_candidate(&dependency, policy, &opts.arch)
         .ok_or_else(|| format!("paquete no encontrado en los índices cacheados: {package}"))?;
     let repo = &indexes[repo_index];
     let entry = &repo.packages[package_index];
@@ -367,16 +376,23 @@ fn image_file_name(package: &str, version: &str) -> Result<String, String> {
 }
 
 fn image_stem_matches_package(stem: &str, package: &str) -> bool {
-    stem == package
-        || stem
-            .strip_prefix(package)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|version| {
-                version
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_digit)
-            })
+    if stem == package {
+        return true;
+    }
+    // `<pkg>-<version>` is ambiguous when the package name itself ends in a
+    // version-looking component (`foo-2-1.0-r0`). Prefer the longest base
+    // name, i.e. split at the right-most `-` that starts a valid version
+    // token, so `foo` never claims the image of `foo-2`.
+    let mut base = None;
+    for (index, _) in stem.match_indices('-') {
+        let version = &stem[index + 1..];
+        if version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && validate_version_token(version).is_ok()
+        {
+            base = Some(&stem[..index]);
+        }
+    }
+    base == Some(package)
 }
 
 fn manifest_path(dir: &Path) -> PathBuf {
@@ -512,6 +528,64 @@ fn info_image(opts: &Options, package: &str, version: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Images for the transitive dependencies of `package`, best effort.
+///
+/// Uses the cached indexes next to `primary` (or [`DEFAULT_CACHE`]) and the
+/// same resolver as `add`, so `so:`/`cmd:`/`pc:` providers are included. When
+/// indexes are missing (or resolution fails) it returns an empty list and the
+/// caller mounts only `primary`, which keeps the lifecycle commands usable
+/// offline with an aggregated `--image`.
+fn dependency_images_for(package: &str, primary: &Path) -> Vec<PathBuf> {
+    let base_name = package_name(package);
+    if base_name == GLIBC_CAPSULE {
+        return Vec::new();
+    }
+    let cache = primary
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE));
+    let args = vec![
+        "--cache".to_string(),
+        cache.display().to_string(),
+        "--allow-unsigned".to_string(),
+    ];
+    let Ok(opts) = Options::parse(&args) else {
+        return Vec::new();
+    };
+    let Ok(indexes) = load_indexes(&opts) else {
+        return Vec::new();
+    };
+    let Some(dependency) = Dependency::parse(package) else {
+        return Vec::new();
+    };
+    let request = ResolveRequest {
+        world: vec![dependency],
+        arch: opts.arch.clone(),
+        policy: RepoPolicy::AllowEdge,
+    };
+    let resolver = Resolver::new(&indexes);
+    let Ok(resolved) = resolver.resolve(&request) else {
+        return Vec::new();
+    };
+    let mut images: Vec<PathBuf> = resolved
+        .packages
+        .iter()
+        .filter(|resolved| resolved.entry.name != base_name)
+        .filter_map(|resolved| {
+            info_image(
+                &opts,
+                &resolved.entry.name,
+                resolved.entry.version.as_str(),
+            )
+        })
+        .filter(|path| path.is_file() && path != primary)
+        .collect();
+    images.sort();
+    images.dedup();
+    images
+}
+
 fn default_package_image(cache: &Path, package: &str) -> PathBuf {
     let dir = cache.join("layers");
     package_images_in(&dir, package)
@@ -558,7 +632,11 @@ fn installed_packages(world_text: &str, layers: &[String]) -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(package_name)
+        .filter_map(|line| {
+            let dependency = Dependency::parse(line)?;
+            // `!pkg` is a conflict pin, not an installed package.
+            (!dependency.conflict).then(|| dependency.name.bare().to_string())
+        })
         .collect();
     for layer in layers {
         packages.insert(layer.clone());
@@ -745,6 +823,7 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     }
     ensure_disk_staging(&opts.stage).map_err(|e| e.to_string())?;
     fs::create_dir_all(&opts.stage).map_err(io_error)?;
+    let _ = cleanup_stale_staging(&opts.stage);
     let layers_dir = images_dir(&opts);
     fs::create_dir_all(&layers_dir).map_err(io_error)?;
 
@@ -820,19 +899,42 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
         verified.push((name, version, container));
     }
 
-    for (name, version, container) in verified {
-        let file = image_file_name(&name, &version)?;
-        let image = layers_dir.join(&file);
-        let package_stage = opts.stage.join(format!("{name}-{version}"));
-        let _ = fs::remove_dir_all(&package_stage);
-        let report = build_layer(
-            std::slice::from_ref(&container),
-            &package_stage,
-            &image,
-            &format!("{name}-{version}"),
-            opts.priority,
-        )
-        .map_err(|e| e.to_string())?;
+    // Build every image first. New files are removed if any build fails, so
+    // an interrupted `add` does not leave half-installed images behind; the
+    // manifest, world and modes are only updated after all builds succeed.
+    let mut built: Vec<(String, String, PathBuf, bool, LayerBuildReport)> = Vec::new();
+    let build_result: Result<(), String> = (|| {
+        for (name, version, container) in verified {
+            let file = image_file_name(&name, &version)?;
+            let image = layers_dir.join(&file);
+            let pre_existing = image.is_file();
+            let package_stage = opts.stage.join(format!("{name}-{version}"));
+            let _ = fs::remove_dir_all(&package_stage);
+            let result = build_layer(
+                std::slice::from_ref(&container),
+                &package_stage,
+                &image,
+                &format!("{name}-{version}"),
+                opts.priority,
+            );
+            let _ = fs::remove_dir_all(&package_stage);
+            let report = result.map_err(|e| e.to_string())?;
+            built.push((name, version, image, pre_existing, report));
+        }
+        Ok(())
+    })();
+    if let Err(error) = build_result {
+        for (_, _, image, pre_existing, _) in built.iter().rev() {
+            if !pre_existing {
+                let _ = fs::remove_file(image);
+            }
+        }
+        return Err(format!(
+            "{error} (se deshicieron las imágenes nuevas de esta invocación)"
+        ));
+    }
+
+    for (name, version, image, _, report) in built {
         publish_package_image(&layers_dir, &name, &version)?;
         for stale in package_images(&opts, &name) {
             if stale != image && stale.is_file() {
@@ -894,14 +996,23 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
     let world_text = fs::read_to_string(opts.world_path()).unwrap_or_default();
     parse_world_entries(&world_text)?;
     if !opts.force {
-        let indexes = load_indexes(&opts).unwrap_or_default();
+        let indexes = match load_indexes(&opts) {
+            Ok(indexes) => indexes,
+            Err(error) => {
+                return Err(format!(
+                    "{error}; no se pueden comprobar dependientes inversos \
+                     (usa --force para omitir esa comprobación)"
+                ));
+            }
+        };
         let layers = layer_names(&images_dir(&opts));
         let installed = installed_packages(&world_text, &layers);
-        let dependents = reverse_dependents(&targets, &installed, &indexes);
+        let dependents = reverse_dependents(&targets, &installed, &indexes, &opts.arch);
         if let Some((dependent, target)) = dependents.first() {
             return Err(format!(
                 "no se puede eliminar {target}: {dependent} depende de {target} \
-                 (usa --force para forzar)"
+                 (usa --force para omitir la comprobación de dependientes; \
+                 --force no desmonta paquetes en uso)"
             ));
         }
     }
@@ -1019,51 +1130,72 @@ fn valid_world_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Find installed packages that would lose a dependency if `targets` are
+/// removed.
+///
+/// Matching reuses [`satisfies`], so `so:`/`cmd:`/`pc:`/path namespaces,
+/// virtual `provides`, version constraints and OR alternatives are handled by
+/// exactly the same code as the solver. A dependency only counts when **no
+/// remaining installed package** still satisfies it, so removing one of two
+/// alternative providers is allowed.
 fn reverse_dependents(
     targets: &[String],
     installed: &[String],
     indexes: &[RepoIndex],
+    arch: &str,
 ) -> Vec<(String, String)> {
     let resolver = Resolver::new(indexes);
-    let mut provided_by: BTreeMap<String, String> = BTreeMap::new();
-    for target in targets {
-        provided_by.insert(target.clone(), target.clone());
-        let Some(dependency) = Dependency::parse(target) else {
-            continue;
-        };
-        let Some((repo_index, package_index)) =
-            resolver.best_candidate(&dependency, RepoPolicy::AllowEdge)
-        else {
-            continue;
-        };
-        for provide in &indexes[repo_index].packages[package_index].provides {
-            if let DepName::Package(name) = &provide.name {
-                provided_by.insert(name.clone(), target.clone());
-            }
+    let entry_for = |name: &str| -> Option<(String, IndexEntry)> {
+        let dependency = Dependency::parse(name)?;
+        let (repo_index, package_index) =
+            resolver.best_candidate(&dependency, RepoPolicy::AllowEdge, arch)?;
+        Some((name.to_string(), indexes[repo_index].packages[package_index].clone()))
+    };
+
+    let mut installed_entries: BTreeMap<String, IndexEntry> = BTreeMap::new();
+    for name in installed {
+        if let Some((name, entry)) = entry_for(name) {
+            installed_entries.insert(name, entry);
         }
     }
+
+    let mut removed: Vec<(String, IndexEntry)> = Vec::new();
+    for target in targets {
+        if let Some((name, entry)) = entry_for(target) {
+            removed.push((name, entry));
+        }
+    }
+
     let mut dependents = Vec::new();
-    for package in installed {
-        if targets.iter().any(|target| target == package) {
+    for (name, entry) in &installed_entries {
+        if targets.iter().any(|target| target == name) {
             continue;
         }
-        let Some(dependency) = Dependency::parse(package) else {
-            continue;
-        };
-        let Some((repo_index, package_index)) =
-            resolver.best_candidate(&dependency, RepoPolicy::AllowEdge)
-        else {
-            continue;
-        };
-        let entry = &indexes[repo_index].packages[package_index];
         for dependency in &entry.depends {
             if dependency.conflict {
                 continue;
             }
-            if let DepName::Package(name) = &dependency.name {
-                if let Some(target) = provided_by.get(name) {
-                    dependents.push((entry.name.clone(), target.clone()));
-                }
+            let hit = removed
+                .iter()
+                .find(|(_, removed_entry)| satisfies(dependency, removed_entry))
+                .map(|(target, _)| target.clone())
+                .or_else(|| {
+                    dependency.alternatives().find_map(|alternative| {
+                        let bare = alternative.name.bare();
+                        targets.iter().find(|target| target.as_str() == bare).cloned()
+                    })
+                });
+            let Some(target) = hit else {
+                continue;
+            };
+            let still_satisfied = installed_entries
+                .iter()
+                .filter(|(other, _)| {
+                    *other != name && !targets.iter().any(|target| target == *other)
+                })
+                .any(|(_, candidate)| satisfies(dependency, candidate));
+            if !still_satisfied {
+                dependents.push((entry.name.clone(), target));
             }
         }
     }
@@ -1412,12 +1544,23 @@ struct SystemMountOps;
 
 impl MountOps for SystemMountOps {
     fn mount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
+        for (image, mountpoint) in plan.lower_mounts() {
+            ensure_mountpoint(&mountpoint)?;
+            run_argv(&EphemeralPlan::lower_mount_argv(&image, &mountpoint))?;
+        }
         ensure_mountpoint(&plan.mountpoint)?;
         run_argv(&plan.mount_argv())
     }
 
     fn unmount(&mut self, plan: &EphemeralPlan) -> Result<(), String> {
-        run_argv(&plan.umount_argv())
+        run_argv(&plan.umount_argv())?;
+        for argv in plan.lower_umount_argv() {
+            let _ = run_argv(&argv);
+            if let Some(mountpoint) = argv.last() {
+                let _ = fs::remove_dir(mountpoint);
+            }
+        }
+        Ok(())
     }
 
     fn run(&mut self, plan: &EphemeralPlan) -> Result<i32, String> {
@@ -1450,13 +1593,29 @@ fn run_argv(argv: &[String]) -> Result<(), String> {
 
 fn describe_plan(plan: &EphemeralPlan) -> String {
     format!(
-        "mode={} package={} image={} mount={} cmd={:?}",
+        "mode={} package={} image={} lowerdirs={} mount={} cmd={:?}",
         plan.mode,
         plan.package,
         plan.image.display(),
+        plan.lower_images.len(),
         plan.mountpoint.display(),
         plan.command
     )
+}
+
+fn print_plan_commands(plan: &EphemeralPlan) {
+    for (image, mountpoint) in plan.lower_mounts() {
+        println!(
+            "$ {}",
+            EphemeralPlan::lower_mount_argv(&image, &mountpoint).join(" ")
+        );
+    }
+    println!("$ {}", plan.mount_argv().join(" "));
+    println!("$ {}", plan.run_argv().join(" "));
+    println!("$ {}", plan.umount_argv().join(" "));
+    for argv in plan.lower_umount_argv() {
+        println!("$ {}", argv.join(" "));
+    }
 }
 
 fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
@@ -1470,19 +1629,19 @@ fn cmd_lifecycle(args: &[String], mode: LifecycleMode) -> Result<(), String> {
             .join(mode.as_str())
             .join(&parsed.package)
     });
+    let lower_images = dependency_images_for(&parsed.package, &image);
     let plan = EphemeralPlan {
         package: parsed.package.clone(),
         mode,
         image,
         mountpoint,
         command: parsed.command,
+        lower_images,
     };
 
     if parsed.dry_run {
         println!("{}", describe_plan(&plan));
-        println!("$ {}", plan.mount_argv().join(" "));
-        println!("$ {}", plan.run_argv().join(" "));
-        println!("$ {}", plan.umount_argv().join(" "));
+        print_plan_commands(&plan);
         return Ok(());
     }
     if !plan.image.is_file() {
@@ -1624,19 +1783,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mountpoint = parsed
         .mount
         .unwrap_or_else(|| Path::new("/run/tinyapk/ephemeral").join(&parsed.package));
+    let lower_images = dependency_images_for(&parsed.package, &image);
     let plan = EphemeralPlan {
         package: parsed.package,
         mode: LifecycleMode::Ephemeral,
         image,
         mountpoint,
         command: parsed.command,
+        lower_images,
     };
 
     if parsed.dry_run {
         println!("{}", describe_plan(&plan));
-        println!("$ {}", plan.mount_argv().join(" "));
-        println!("$ {}", plan.run_argv().join(" "));
-        println!("$ {}", plan.umount_argv().join(" "));
+        print_plan_commands(&plan);
         return Ok(());
     }
     if !plan.image.is_file() {
@@ -1775,13 +1934,12 @@ fn run_glibc(
         image,
         mountpoint: mountpoint.clone(),
         command: glibc_exec_argv(&mountpoint, command),
+        lower_images: Vec::new(),
     };
 
     if dry_run {
         println!("{}", describe_plan(&plan));
-        println!("$ {}", plan.mount_argv().join(" "));
-        println!("$ {}", plan.run_argv().join(" "));
-        println!("$ {}", plan.umount_argv().join(" "));
+        print_plan_commands(&plan);
         return Ok(());
     }
     if !plan.image.is_file() {
@@ -2188,9 +2346,15 @@ fn update_world(path: &Path, packages: &[String], add: bool) -> Result<usize, St
             return Err(format!("paquete inválido: {trimmed:?} ({error})"));
         }
         let name = package_name(trimmed);
+        let new_conflict = trimmed.starts_with('!');
         if add {
             match entries.get(&name) {
-                Some(existing) if existing == trimmed || trimmed == name => {}
+                Some(existing) if existing == trimmed => {}
+                // Keep an existing version pin when adding the bare name, but
+                // let `pkg` and `!pkg` replace each other: they are opposite
+                // constraints, not the same world entry.
+                Some(existing)
+                    if trimmed == name && existing.starts_with('!') == new_conflict => {}
                 Some(_) | None => {
                     entries.insert(name, trimmed.to_string());
                     changed += 1;
@@ -2789,7 +2953,7 @@ mod tests {
         let layers = vec!["docker".to_string(), "firefox".to_string()];
         assert_eq!(
             installed_packages(world, &layers),
-            vec!["busybox", "conflict", "docker", "firefox"]
+            vec!["busybox", "docker", "firefox"]
         );
         assert_eq!(package_name("musl>=1.2-r0"), "musl");
         assert_eq!(package_name("!systemd"), "systemd");
@@ -2863,6 +3027,12 @@ mod tests {
         assert!(image_stem_matches_package("firefox-120.0-r0", "firefox"));
         assert!(!image_stem_matches_package("firefox-120.0-r0", "fire"));
         assert!(!image_stem_matches_package("firefox-120.0-r0", "firefox-120.0"));
+        // Prefix collision: `foo-2-1.0-r0` belongs to package `foo-2`, not
+        // `foo`, even though the suffix after `foo-` starts with a digit.
+        assert!(!image_stem_matches_package("foo-2-1.0-r0", "foo"));
+        assert!(image_stem_matches_package("foo-2-1.0-r0", "foo-2"));
+        assert!(image_stem_matches_package("foo-1.0-r0", "foo"));
+        assert!(image_stem_matches_package("foo", "foo"));
         assert!(mount_matches_package(
             &MountRecord {
                 source: "/cache/layers/firefox-120.0-r0.sqfs".into(),
@@ -2993,6 +3163,13 @@ mod tests {
         assert!(parse_world_entries("busybox>=1.36\nnot a dep\n")
             .unwrap_err()
             .contains("línea 2"));
+        let special = parse_world_entries("!systemd\npkg@edge\nso:libz.so.1\n").unwrap();
+        assert_eq!(special.len(), 3);
+        assert!(special[0].2.conflict);
+        assert_eq!(special[0].2.name.bare(), "systemd");
+        assert_eq!(special[1].2.name.bare(), "pkg@edge");
+        assert!(!special[1].2.conflict);
+        assert_eq!(special[2].2.name.bare(), "libz.so.1");
 
         let root = unique_test_dir("world");
         fs::create_dir_all(&root).unwrap();
@@ -3015,6 +3192,20 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains("busybox"));
         assert!(update_world(&path, &pkgs(&["bad token"]), true).is_err());
 
+        // `!pkg` is a conflict pin and `pkg@tag` a valid tagged world entry.
+        assert_eq!(update_world(&path, &pkgs(&["!systemd"]), true).unwrap(), 1);
+        assert!(fs::read_to_string(&path).unwrap().contains("!systemd"));
+        assert_eq!(update_world(&path, &pkgs(&["pkg@edge"]), true).unwrap(), 1);
+        assert!(fs::read_to_string(&path).unwrap().contains("pkg@edge"));
+        // Opposite constraints replace each other instead of being ignored as
+        // if ``pkg`` were just an unpinned alias of ``!pkg``.
+        assert_eq!(update_world(&path, &pkgs(&["systemd"]), true).unwrap(), 1);
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("systemd"));
+        assert!(!stored.contains("!systemd"));
+        assert_eq!(update_world(&path, &pkgs(&["pkg@edge"]), false).unwrap(), 1);
+        assert!(!fs::read_to_string(&path).unwrap().contains("pkg@edge"));
+
         fs::write(&path, "ok\nbroken token\n").unwrap();
         let error = update_world(&path, &pkgs(&["ok"]), false).unwrap_err();
         assert!(error.contains("línea 2"), "{error}");
@@ -3035,6 +3226,19 @@ mod tests {
         parse_apkindex(&record).into_iter().next().unwrap()
     }
 
+    fn test_index_entry_with_provides(
+        name: &str,
+        depends: &str,
+        provides: &[&str],
+    ) -> IndexEntry {
+        let mut entry = test_index_entry(name, depends);
+        entry.provides = provides
+            .iter()
+            .filter_map(|token| apk::index::Provides::parse(token))
+            .collect();
+        entry
+    }
+
     #[test]
     fn del_rejects_reverse_dependencies_unless_forced() {
         let indexes = vec![RepoIndex {
@@ -3044,17 +3248,50 @@ mod tests {
             packages: vec![
                 test_index_entry("root", "lib>=1.0"),
                 test_index_entry("lib", ""),
+                test_index_entry_with_provides("libz", "", &["so:libz.so.1=1.4"]),
                 test_index_entry("other", "so:libz.so.1"),
+                test_index_entry_with_provides("tool", "", &["cmd:tool=1"]),
+                test_index_entry("cmdtool", "cmd:tool"),
+                test_index_entry_with_provides("libpc", "", &["pc:foo=1"]),
+                test_index_entry("pcdep", "pc:foo"),
+                test_index_entry("alt1", ""),
+                test_index_entry("alt2", ""),
+                test_index_entry("orapp", "alt1,alt2"),
                 test_index_entry("provider", "!lib"),
             ],
         }];
-        let installed = pkgs(&["root", "lib", "other", "provider"]);
-        let deps = reverse_dependents(&pkgs(&["lib"]), &installed, &indexes);
+        let installed = pkgs(&[
+            "root", "lib", "libz", "other", "tool", "cmdtool", "libpc", "pcdep", "alt1",
+            "orapp", "provider",
+        ]);
         assert_eq!(
-            deps,
+            reverse_dependents(&pkgs(&["lib"]), &installed, &indexes, "x86_64"),
             vec![("root".to_string(), "lib".to_string())]
         );
-        assert!(reverse_dependents(&pkgs(&["root"]), &installed, &indexes).is_empty());
+        // `so:`, `cmd:` and `pc:` dependents resolve through provides.
+        assert_eq!(
+            reverse_dependents(&pkgs(&["libz"]), &installed, &indexes, "x86_64"),
+            vec![("other".to_string(), "libz".to_string())]
+        );
+        assert_eq!(
+            reverse_dependents(&pkgs(&["tool"]), &installed, &indexes, "x86_64"),
+            vec![("cmdtool".to_string(), "tool".to_string())]
+        );
+        assert_eq!(
+            reverse_dependents(&pkgs(&["libpc"]), &installed, &indexes, "x86_64"),
+            vec![("pcdep".to_string(), "libpc".to_string())]
+        );
+        // OR alternatives: removing alt1 blocks `orapp` when alt2 is absent.
+        assert_eq!(
+            reverse_dependents(&pkgs(&["alt1"]), &installed, &indexes, "x86_64"),
+            vec![("orapp".to_string(), "alt1".to_string())]
+        );
+        // With alt2 installed as well, removing alt1 leaves the OR satisfied.
+        let mut with_alt2 = installed.clone();
+        with_alt2.push("alt2".to_string());
+        assert!(reverse_dependents(&pkgs(&["alt1"]), &with_alt2, &indexes, "x86_64").is_empty());
+        // Conflicts (`!lib`) are not dependents.
+        assert!(reverse_dependents(&pkgs(&["root"]), &installed, &indexes, "x86_64").is_empty());
         assert!(Options::parse(&args(&["--force", "del", "lib"]))
             .unwrap()
             .force);

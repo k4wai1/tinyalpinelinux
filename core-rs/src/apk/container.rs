@@ -27,12 +27,14 @@
 //!
 //! # Memory policy
 //!
-//! Member splitting currently reads the package into memory because gzip
-//! member boundaries require running the DEFLATE decoder. The (potentially
-//! large) data tar is **never** materialised in RAM: it is decompressed
-//! straight to a temporary file on disk and then streamed into the staging
-//! tree. A future streaming splitter can drop the initial `fs::read` without
-//! changing this API.
+//! [`ApkContainer::open`] splits a package straight from its file on disk in
+//! streaming mode: gzip members are located by decoding DEFLATE chunk by
+//! chunk, signature/control metadata are decompressed in memory under
+//! [`MAX_METADATA_BYTES`], and the (potentially large) data member is **never**
+//! read into RAM here — its compressed range and SHA-256 are computed by
+//! reading the file in chunks. Extraction likewise decompresses the data
+//! member to a temporary file on disk and streams entries into the staging
+//! tree, so package size does not translate into RAM usage.
 
 use crate::apk::index::{Checksum, Dependency, Provides};
 use crate::apk::version::AlpineVersion;
