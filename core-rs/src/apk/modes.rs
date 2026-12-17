@@ -19,6 +19,26 @@
 //!
 //! The reference counter is keyed by mount point and is intentionally a plain
 //! data structure so that it can be unit-tested without root or loop devices.
+//!
+//! # Releasing `ondemand` references
+//!
+//! Every [`SharedSession::run`] acquires its own reference (`0 -> 1` mounts)
+//! and releases it after the command exits. For `ondemand` (not
+//! auto-unmounting) the release drops the count but leaves the SquashFS mount
+//! in place, so a later run reuses it. The shared counter lives under
+//! `/run/tiny-apk`; `del` uses [`FileRefStore::with_lock`] to unmount only when
+//! the count reaches zero and rejects the package as "en uso" while any
+//! reference remains. Stale counters whose mountpoint disappeared are reset on
+//! the next acquire, and stale mounts with a zero counter are reused until the
+//! next explicit release/unmount.
+//!
+//! # Dependency images
+//!
+//! [`EphemeralPlan::lower_images`] optionally composes dependency SquashFS
+//! images below the package image with a read-only OverlayFS
+//! (`lowerdir=<package>:<dep0>:…`, first entry wins), so libraries provided by
+//! dependencies resolve in the same mounted tree. Empty means a single
+//! SquashFS mount, as before.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -278,25 +298,97 @@ pub struct EphemeralPlan {
     pub mountpoint: PathBuf,
     /// Command to run inside the mounted tree.
     pub command: Vec<String>,
+    /// Dependency images composed below `image` in a read-only OverlayFS.
+    ///
+    /// Empty means the legacy single-SquashFS mount. When non-empty, every
+    /// image is mounted on its own loop device and the merged view is built
+    /// with `lowerdir=<package>:<dep0>:<dep1>…` (first entry wins), so the
+    /// package's own files shadow its dependencies and dynamic libraries from
+    /// those dependencies are visible in the same tree.
+    pub lower_images: Vec<PathBuf>,
 }
 
 impl EphemeralPlan {
-    /// `mount -t squashfs -o loop,ro <image> <mountpoint>`.
-    pub fn mount_argv(&self) -> Vec<String> {
+    /// True when dependency images must be composed with OverlayFS.
+    pub fn uses_overlay(&self) -> bool {
+        !self.lower_images.is_empty()
+    }
+
+    fn lower_base(&self) -> PathBuf {
+        let name = self
+            .mountpoint
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "package".into());
+        self.mountpoint.with_file_name(format!("{name}.lower"))
+    }
+
+    /// `(image, mountpoint)` pairs for every loop mount, package first.
+    pub fn lower_mounts(&self) -> Vec<(PathBuf, PathBuf)> {
+        if !self.uses_overlay() {
+            return Vec::new();
+        }
+        let base = self.lower_base();
+        let mut mounts = vec![(self.image.clone(), base.clone())];
+        for (index, image) in self.lower_images.iter().enumerate() {
+            mounts.push((
+                image.clone(),
+                PathBuf::from(format!("{}-{index}", base.display())),
+            ));
+        }
+        mounts
+    }
+
+    /// Mount command for one loop-mounted SquashFS image.
+    pub fn lower_mount_argv(image: &Path, mountpoint: &Path) -> Vec<String> {
         vec![
             "mount".into(),
             "-t".into(),
             "squashfs".into(),
             "-o".into(),
             "loop,ro".into(),
-            self.image.display().to_string(),
-            self.mountpoint.display().to_string(),
+            image.display().to_string(),
+            mountpoint.display().to_string(),
         ]
+    }
+
+    /// Mount command for the package image: a single SquashFS mount, or a
+    /// read-only OverlayFS over the package and its dependencies.
+    pub fn mount_argv(&self) -> Vec<String> {
+        if self.uses_overlay() {
+            let lowers: Vec<String> = self
+                .lower_mounts()
+                .iter()
+                .map(|(_, mountpoint)| mountpoint.display().to_string())
+                .collect();
+            return vec![
+                "mount".into(),
+                "-t".into(),
+                "overlay".into(),
+                "overlay".into(),
+                "-o".into(),
+                format!("lowerdir={}", lowers.join(":")),
+                self.mountpoint.display().to_string(),
+            ];
+        }
+        Self::lower_mount_argv(&self.image, &self.mountpoint)
     }
 
     /// `umount <mountpoint>`.
     pub fn umount_argv(&self) -> Vec<String> {
         vec!["umount".into(), self.mountpoint.display().to_string()]
+    }
+
+    /// Unmount commands for the loop mounts backing an overlay, in reverse
+    /// order (dependencies last mounted first).
+    pub fn lower_umount_argv(&self) -> Vec<Vec<String>> {
+        self.lower_mounts()
+            .into_iter()
+            .rev()
+            .map(|(_, mountpoint)| {
+                vec!["umount".into(), mountpoint.display().to_string()]
+            })
+            .collect()
     }
 
     /// Command run while the package is mounted.
@@ -785,6 +877,7 @@ mod tests {
             image: PathBuf::from(format!("/layers/{package}.sqfs")),
             mountpoint: PathBuf::from(format!("/run/tinyapk/{package}")),
             command: vec!["/bin/true".into()],
+            lower_images: Vec::new(),
         }
     }
 
@@ -931,6 +1024,38 @@ mod tests {
         assert!(mount.iter().any(|arg| arg == "loop,ro"));
         assert_eq!(plan.umount_argv(), vec!["umount", "/run/tinyapk/zlib"]);
         assert_eq!(plan.run_argv(), vec!["/bin/true"]);
+    }
+
+    #[test]
+    fn dependency_images_are_composed_in_lowerdir_order() {
+        let mut plan = plan("app", LifecycleMode::Ephemeral);
+        plan.lower_images = vec![
+            PathBuf::from("/layers/libfoo.sqfs"),
+            PathBuf::from("/layers/musl.sqfs"),
+        ];
+        assert!(plan.uses_overlay());
+        let mounts = plan.lower_mounts();
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[0].0, PathBuf::from("/layers/app.sqfs"));
+        assert_eq!(mounts[1].0, PathBuf::from("/layers/libfoo.sqfs"));
+        assert_eq!(mounts[2].0, PathBuf::from("/layers/musl.sqfs"));
+        let mount = plan.mount_argv();
+        assert_eq!(mount[0], "mount");
+        assert_eq!(mount[3], "overlay");
+        let options = &mount[5];
+        let lowers = options.strip_prefix("lowerdir=").unwrap();
+        let ordered: Vec<&str> = lowers.split(':').collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "/run/tinyapk/app.lower",
+                "/run/tinyapk/app.lower-0",
+                "/run/tinyapk/app.lower-1"
+            ]
+        );
+        let unmounts = plan.lower_umount_argv();
+        assert_eq!(unmounts[0], vec!["umount", "/run/tinyapk/app.lower-1"]);
+        assert_eq!(unmounts[2], vec!["umount", "/run/tinyapk/app.lower"]);
     }
 
     use std::cell::Cell;

@@ -257,12 +257,24 @@ impl<'a> Resolver<'a> {
         (exists_any, exists_arch, exists_allowed, filtered)
     }
 
-    /// Best candidate for `dep`, or `None` if none satisfies it.
-    pub fn best_candidate(&self, dep: &Dependency, policy: RepoPolicy) -> Option<Candidate> {
+    /// Best candidate for `dep` for `arch`, or `None` if none satisfies it.
+    ///
+    /// Filtering mirrors [`Resolver::ranked_candidates`]: repository policy,
+    /// architecture compatibility (`all`/`noarch`/`any` match every target)
+    /// and the dependency itself (including OR alternatives and provides).
+    pub fn best_candidate(
+        &self,
+        dep: &Dependency,
+        policy: RepoPolicy,
+        arch: &str,
+    ) -> Option<Candidate> {
         self.candidates(dep)
             .into_iter()
             .filter(|&candidate| {
-                self.repo_allowed(candidate, policy) && matches_any(dep, self.package(candidate))
+                let pkg = self.package(candidate);
+                self.repo_allowed(candidate, policy)
+                    && arch_allowed(&pkg.arch, arch)
+                    && matches_any(dep, pkg)
             })
             .max_by(|&left, &right| self.candidate_order(left, right))
     }
@@ -1019,6 +1031,46 @@ mod tests {
         arm_request.arch = "aarch64".into();
         let result = resolver.resolve(&arm_request).unwrap();
         assert_eq!(result.packages[0].entry.name, "foreign");
+    }
+
+    #[test]
+    fn best_candidate_honours_arch_and_noarch() {
+        let mut foreign = pkg("tool", "9.0-r0", &[], &[], None);
+        foreign.arch = "aarch64".into();
+        let mut native = pkg("tool", "1.0-r0", &[], &[], None);
+        native.arch = "x86_64".into();
+        let mut data = pkg("data", "1.0-r0", &[], &[], None);
+        data.arch = "noarch".into();
+        let mut scripts = pkg("scripts", "1.0-r0", &[], &[], None);
+        scripts.arch = "all".into();
+        let repos = vec![repo("main", 10, vec![foreign, native, data, scripts])];
+        let resolver = Resolver::new(&repos);
+        let tool = Dependency::parse("tool").unwrap();
+        let (repo, index) = resolver
+            .best_candidate(&tool, RepoPolicy::AllowEdge, "x86_64")
+            .unwrap();
+        assert_eq!(resolver.package((repo, index)).version.as_str(), "1.0-r0");
+        let (repo, index) = resolver
+            .best_candidate(&tool, RepoPolicy::AllowEdge, "aarch64")
+            .unwrap();
+        assert_eq!(resolver.package((repo, index)).version.as_str(), "9.0-r0");
+        assert!(resolver
+            .best_candidate(
+                &Dependency::parse("data").unwrap(),
+                RepoPolicy::AllowEdge,
+                "riscv64"
+            )
+            .is_some());
+        assert!(resolver
+            .best_candidate(
+                &Dependency::parse("scripts").unwrap(),
+                RepoPolicy::AllowEdge,
+                "riscv64"
+            )
+            .is_some());
+        assert!(resolver
+            .best_candidate(&tool, RepoPolicy::AllowEdge, "riscv64")
+            .is_none());
     }
 
     #[test]

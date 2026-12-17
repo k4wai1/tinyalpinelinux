@@ -20,14 +20,15 @@
 //! # Maintainer scripts (opt-in)
 //!
 //! Alpine `.post-install` and `.trigger` scripts are **not** executed by
-//! default. Only when `--run-scripts` is requested by the caller or
-//! `TINYAPK_RUN_SCRIPTS=1` is set in the environment are they run inside a
-//! `chroot(2)` of the package staging tree with `cwd=/`, a cleared environment
-//! and a 120 s timeout. They run as **root** (the caller must already be root
-//! with `CAP_SYS_CHROOT`) and the staging tree must provide `/bin/sh`. The
-//! child starts a new session/process group (`setsid`), sets
-//! `PR_SET_NO_NEW_PRIVS`, clears supplementary groups and is killed as a whole
-//! process group on timeout.
+//! default. Only when the caller passes `run_scripts = true` in
+//! [`PackageBuildOptions`] or `TINYAPK_RUN_SCRIPTS=1` is set in the
+//! environment are they run inside a `chroot(2)` of the package staging tree
+//! with `cwd=/`, a cleared environment and a 120 s timeout. There is no
+//! `--run-scripts` CLI flag: opt in through `TINYAPK_RUN_SCRIPTS=1`. They run as
+//! **root** (the caller must already be root with `CAP_SYS_CHROOT`) and the
+//! staging tree must provide `/bin/sh`. The child starts a new session/process
+//! group (`setsid`), sets `PR_SET_NO_NEW_PRIVS`, clears supplementary groups
+//! and is killed as a whole process group on timeout.
 //!
 //! # Staging filesystem check
 //!
@@ -131,7 +132,8 @@ pub struct LayerSpec {
 }
 
 impl LayerSpec {
-    /// Arguments for `mksquashfs` (zstd, deterministic, root-owned).
+    /// Arguments for `mksquashfs` (zstd, root-owned; no fixed timestamps or
+    /// other reproducibility flags are passed).
     pub fn mksquashfs_argv(&self, staging_dir: &Path) -> Vec<String> {
         vec![
             "mksquashfs".into(),
@@ -476,6 +478,49 @@ pub fn ensure_disk_staging(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove staging directories left behind by crashed or interrupted runs.
+///
+/// Temporary assembly directories are named `.tinyapk-<label>-<pid>-<n>`, so
+/// a directory whose PID no longer exists can be removed safely. Empty
+/// per-package directories left by older `add` invocations are removed too;
+/// non-empty package directories are kept. Active directories (current PID)
+/// are never touched.
+pub fn cleanup_stale_staging(root: &Path) -> Result<usize> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let current = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = if let Some(rest) = name.strip_prefix(".tinyapk-") {
+            // `<label>-<pid>-<counter>`; label may itself contain dashes.
+            let mut fields = rest.rsplitn(3, '-');
+            let _counter = fields.next();
+            let pid = fields.next().and_then(|pid| pid.parse::<u32>().ok());
+            pid.is_some_and(|pid| pid != current && !Path::new(&format!("/proc/{pid}")).exists())
+        } else {
+            fs::read_dir(&path)
+                .map(|mut dir| dir.next().is_none())
+                .unwrap_or(false)
+        };
+        if stale {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Removes its temporary assembly directory on drop (also on error paths).
 struct TempStaging {
     path: PathBuf,
@@ -585,6 +630,7 @@ pub fn build_package_layer_with(
     let root = effective_staging_dir(staging_root);
     ensure_disk_staging(&root)?;
     fs::create_dir_all(&root)?;
+    let _ = cleanup_stale_staging(&root);
 
     let pkgname = package.control.pkginfo.pkgname.clone();
     let mut temp = TempStaging::create(&root, &pkgname)?;
@@ -695,6 +741,7 @@ pub fn build_layer_with_options(
     let root = effective_staging_dir(staging);
     ensure_disk_staging(&root)?;
     fs::create_dir_all(&root)?;
+    let _ = cleanup_stale_staging(&root);
 
     let mut temp = TempStaging::create(&root, name)?;
     let mut stage = StageReport::default();
@@ -876,6 +923,18 @@ mod tests {
     };
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use std::sync::Mutex;
+
+    /// Serializes tests that mutate `TINYAPK_ALLOW_VOLATILE_STAGING`.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_volatile_staging<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("TINYAPK_ALLOW_VOLATILE_STAGING", "1");
+        let result = f();
+        std::env::remove_var("TINYAPK_ALLOW_VOLATILE_STAGING");
+        result
+    }
 
     fn layer(name: &str, priority: u16) -> LayerSpec {
         LayerSpec {
@@ -926,6 +985,8 @@ mod tests {
 
     #[test]
     fn rejects_tmpfs_staging() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("TINYAPK_ALLOW_VOLATILE_STAGING");
         assert!(ensure_disk_staging(Path::new("/tmp/opencode/stage")).is_err());
         assert!(ensure_disk_staging(Path::new("/run/stage")).is_err());
         assert!(ensure_disk_staging(Path::new("/var/lib/tinyapk/staging")).is_ok());
@@ -989,6 +1050,8 @@ mod tests {
 
     #[test]
     fn rejects_real_tmpfs_staging_dir() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("TINYAPK_ALLOW_VOLATILE_STAGING");
         let mut tested = false;
         for base in ["/dev/shm", "/run"] {
             let path = Path::new(base);
@@ -1150,20 +1213,33 @@ mod tests {
             run_scripts: false,
             script_timeout: Duration::from_secs(5),
         };
-        let report = build_package_layer_with(&pkg, &staging, &image, &options).unwrap();
-        assert_eq!(report.package, "testpkg");
-        assert_eq!(report.stage.files, 1);
-        assert!(image.is_file());
-        assert!(report.image_size > 0);
-        let leftovers: Vec<_> = fs::read_dir(&staging)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name())
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "el staging temporal debe borrarse: {leftovers:?}"
-        );
+        with_volatile_staging(|| {
+            let report = build_package_layer_with(&pkg, &staging, &image, &options).unwrap();
+            assert_eq!(report.package, "testpkg");
+            assert_eq!(report.stage.files, 1);
+            assert!(image.is_file());
+            assert!(report.image_size > 0);
+            assert!(staging.is_dir(), "el staging real debe existir");
+            let leftovers: Vec<_> = fs::read_dir(&staging)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "el staging temporal debe borrarse: {leftovers:?}"
+            );
+            let temporaries: Vec<_> = fs::read_dir(&staging)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".tinyapk-"))
+                .collect();
+            assert!(
+                temporaries.is_empty(),
+                "no debe quedar el directorio temporal real: {temporaries:?}"
+            );
+        });
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1183,20 +1259,48 @@ mod tests {
             run_scripts: false,
             script_timeout: Duration::from_secs(5),
         };
-        let result = build_package_layer_with(&pkg, &staging, &image, &options);
-        assert!(
-            result.is_err(),
-            "crear la imagen bajo un fichero debe fallar de verdad"
-        );
-        let leftovers: Vec<_> = fs::read_dir(&staging)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name())
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no deben quedar directorios temporales: {leftovers:?}"
-        );
+        with_volatile_staging(|| {
+            let result = build_package_layer_with(&pkg, &staging, &image, &options);
+            assert!(
+                result.is_err(),
+                "crear la imagen bajo un fichero debe fallar de verdad"
+            );
+            assert!(staging.is_dir());
+            let leftovers: Vec<_> = fs::read_dir(&staging)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "no deben quedar directorios temporales: {leftovers:?}"
+            );
+        });
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_stale_staging_removes_dead_pid_and_empty_dirs() {
+        let dir = unique_test_dir("stale");
+        let root = dir.join("staging");
+        fs::create_dir_all(&root).unwrap();
+        let dead = root.join(".tinyapk-testpkg-999999-7");
+        fs::create_dir_all(dead.join("usr/bin")).unwrap();
+        fs::write(dead.join("usr/bin/x"), b"x").unwrap();
+        let active = root.join(format!(".tinyapk-active-{}-0", std::process::id()));
+        fs::create_dir_all(&active).unwrap();
+        let empty_old = root.join("leftover-1.0-r0");
+        fs::create_dir_all(&empty_old).unwrap();
+        let populated = root.join("keep-1.0-r0");
+        fs::create_dir_all(&populated).unwrap();
+        fs::write(populated.join("file"), b"x").unwrap();
+
+        let removed = cleanup_stale_staging(&root).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!dead.exists());
+        assert!(!empty_old.exists());
+        assert!(active.is_dir());
+        assert!(populated.is_dir());
         let _ = fs::remove_dir_all(dir);
     }
 
