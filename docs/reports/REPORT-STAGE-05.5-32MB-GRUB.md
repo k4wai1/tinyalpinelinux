@@ -27,7 +27,7 @@ Escalera sobre la ISO de Etapa 5 (`07ea0438...`, run anterior):
 | 44M | NO arranca | sin salida serie |
 | 48M | NO arranca | `Kernel panic - not syncing: System is deadlocked on memory` al montar `root.sqfs` |
 | 52M | NO (sin SSH) | rc.init arranca pero el OOM mata `rc.init`/`ip` |
-| 56M | SÍ (marginal) | `DHCP_OK`, `SSHD_STARTED`; tras optimizar, SSH alcanzable con ~1.4 MB disponibles |
+| 56M | SÍ (marginal) | `DHCP_OK`, `SSHD_STARTED`; `MemAvailable 0 kB` en el run de partida; tras optimizar, SSH alcanzable con ~1.4 MB disponibles |
 | 64M | SÍ (estable) | SSH y consola completas |
 
 Conclusión de partida: **32 MB no es viable con el kernel completo de CI**;
@@ -84,6 +84,7 @@ ISO final local `fdfa114ed624c68743209440a85728f91a96262fa446dde56f9c9cf8b4ed393
 | `-m` | Resultado | Datos del invitado |
 |---:|---|---|
 | 32M | NO | sin salida serie |
+| 40M | NO | sin salida serie (comprobado también en el run final) |
 | 48M | NO | `Kernel panic - not syncing: System is deadlocked on memory` |
 | 56M | SÍ (marginal) | `MemTotal 30388 kB`, `MemAvailable 1416 kB`, `Slab 8760 kB`, `SUnreclaim 7936 kB`, `PageTables 876 kB`, swap 30 MB con 3.4 MB usados |
 | 64M | SÍ (estable) | `MemTotal 38580 kB`, `MemAvailable 6636 kB`, `Slab 9040 kB`, `SUnreclaim 7944 kB`, `PageTables 928 kB`, swap 38 MB con 24 kB usados |
@@ -93,31 +94,34 @@ ISO final local `fdfa114ed624c68743209440a85728f91a96262fa446dde56f9c9cf8b4ed393
 **64 MB** (56 MB arranca pero con menos de 2 MB disponibles, frágil). 32 MB
 reales no son alcanzables sin un kernel más pequeño (sección 6).
 
-### Top de `/proc/slabinfo` (64 MB, arranque con red y SSH)
+### Top de `/proc/slabinfo` (64 MB, arranque con red y SSH, ISO final)
 
 ```
 kernfs_node_cache  13740  13740    136   30  1
-zs_handle-zram0     2560   2560      8  512  1
-lsm_inode_cache     2375   2409     56   73  1
 vmap_area           1904   1904     72   56  1
 kmalloc-8           1536   1536      8  512  1
 kmalloc-16          1536   1536     16  256  1
+dentry               727   1260    192   21  1
 kmalloc-64          1152   1152     64   64  1
-kmalloc-32           946   1024     32  128  1
-dentry               641    945    192   21  1
-radix_tree_node      646    686    584   14  2
+kmalloc-32           949   1024     32  128  1
+lsm_inode_cache      811   1022     56   73  1
 kmalloc-96           672    672     96   42  1
-kmalloc-512          568    568    512    8  1
+kmalloc-512          560    560    512    8  1
+zs_handle-zram0      512    512      8  512  1
 kmalloc-cg-8         512    512      8  512  1
-kmalloc-4k           472    472   4096    8  8
-kmalloc-256          448    448    256   16  1
+radix_tree_node      462    462    584   14  2
+kmalloc-256          432    432    256   16  1
+kmalloc-4k           408    408   4096    8  8
 ```
 
-El mayor consumidor es `kernfs_node_cache` (~1.8 MB, nodos de sysfs para los
-dispositivos PCI/USB que descubre el kernel) seguido de `SUnreclaim`
-(~7.9 MB) de estructuras del kernel (`vmap_area`, dentries, inodos). El
-`Slab` total (~9 MB) es el suelo que impone el kernel completo, no las
-extensiones (que son loop+SquashFS de sólo lectura).
+A 56 MB el top es el mismo salvo más presión de swap
+(`zs_handle-zram0 1024`, `lsm_inode_cache 811/876`, `dentry 503/630`) y
+`MemAvailable 1416 kB`. El mayor consumidor es `kernfs_node_cache`
+(~1.8 MB, nodos de sysfs para los dispositivos PCI/USB que descubre el
+kernel) seguido de `SUnreclaim` (~7.9 MB) de estructuras del kernel
+(`vmap_area`, dentries, inodos). El `Slab` total (~9 MB) es el suelo que
+impone el kernel completo, no las extensiones (que son loop+SquashFS de
+sólo lectura).
 
 ## 4. Hardware de red del portátil de referencia (sólo lectura)
 
@@ -211,7 +215,8 @@ contraseñas en ningún fichero.
 
 Pruebas del host:
 - `cargo test --target x86_64-unknown-linux-gnu --bin init` → 20 passed
-  (incluye el nuevo caso de zram a 64 MB = RAM completa y el de specs de
+  (14 en el módulo de tests de `init.rs` más 6 del `coldplug` incluido;
+  cubre el nuevo caso de zram a 64 MB = RAM completa y el de specs de
   persistencia vacías/traversal).
 - `bash -n`/`sh -n` limpios en `init.rs`-scripts tocados, `rc.init`,
   `assemble-guest-root.sh`, `build-unified-iso.sh`, `boot-ladder-*.sh`,

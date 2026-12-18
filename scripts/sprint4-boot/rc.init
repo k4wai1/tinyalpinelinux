@@ -634,7 +634,7 @@ if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
         *)
             # Server stays minimal, but tinyalpine.wifi=1 opts into the same
             # autodetection (driver + firmware + optional wpa_supplicant).
-            if grep -q 'tinyalpine\.wifi=1' /proc/cmdline; then
+            if grep -qE 'tinyalpine\.wifi=(1|yes)($| )' /proc/cmdline; then
                 wifi_setup
             else
                 echo "WIFI_DISABLED: mode=$boot_mode"

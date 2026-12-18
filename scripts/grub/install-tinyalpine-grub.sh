@@ -31,11 +31,18 @@ TINY_DIR=/boot/tinyalpine
 
 echo "== backup to $BACKUP"
 mkdir -p "$BACKUP"
+# Back up only the *pristine* originals: if a previous run already saved them,
+# keep those (a second run must not overwrite them with our own output).
 for f in /etc/default/grub /etc/grub.d/40_custom /boot/grub/grub.cfg; do
     [ -f "$f" ] || continue
-    cp -a "$f" "$BACKUP/$(echo "$f" | tr '/' '_')"
+    dst="$BACKUP/$(echo "$f" | tr '/' '_')"
+    if [ -e "$dst" ]; then
+        echo "   keep existing backup $dst"
+    else
+        cp -a "$f" "$dst"
+    fi
 done
-if [ -d "$TINY_DIR" ]; then
+if [ -d "$TINY_DIR" ] && [ ! -e "$BACKUP/boot_tinyalpine" ]; then
     cp -a "$TINY_DIR" "$BACKUP/boot_tinyalpine"
 fi
 ls -la "$BACKUP"
@@ -57,29 +64,37 @@ sha256sum "$TINY_DIR/bzImage" "$TINY_DIR/initrd.img"
 
 echo "== update TinyAlpine entries in /etc/grub.d/40_custom"
 CUSTOM=/etc/grub.d/40_custom
-sed -e "s|@BOOT_UUID@|$BOOT_UUID|g" "$TEMPLATE" > /tmp/tinyalpine-grub-entries.$$
-# Drop previous TinyAlpine menuentry blocks (from "menuentry \"TinyAlpine" up to
-# the matching closing brace) and keep everything else byte-identical.
-python3 - "$CUSTOM" /tmp/tinyalpine-grub-entries.$$ <<'PY'
-import re, sys
+TMP_ENTRIES=$(mktemp /tmp/tinyalpine-grub-entries.XXXXXX)
+trap 'rm -f "$TMP_ENTRIES"' EXIT
+sed -e "s|@BOOT_UUID@|$BOOT_UUID|g" "$TEMPLATE" > "$TMP_ENTRIES"
+# The TinyAlpine block lives between the BEGIN/END markers. A rerun replaces it
+# in place, so template comments never accumulate and other entries stay
+# byte-identical.
+python3 - "$CUSTOM" "$TMP_ENTRIES" <<'PY'
+import sys
 path, entries = sys.argv[1], sys.argv[2]
-text = open(path, encoding='utf-8').read()
-out = []
-skip = False
-for line in text.splitlines(keepends=True):
-    if line.lstrip().startswith('menuentry "TinyAlpine'):
-        skip = True
-    if skip:
-        if line.strip() == '}':
-            skip = False
+begin, end = '# BEGIN tinyalpine (managed by install-tinyalpine-grub.sh)', '# END tinyalpine'
+block = begin + '\n' + open(entries, encoding='utf-8').read().rstrip('\n') + '\n' + end + '\n'
+lines = open(path, encoding='utf-8').read().splitlines(keepends=True)
+out, i, replaced = [], 0, False
+while i < len(lines):
+    if lines[i].strip() == begin:
+        while i < len(lines) and lines[i].strip() != end:
+            i += 1
+        i += 1  # skip the END line
+        if not replaced:
+            out.append(block)
+            replaced = True
         continue
-    out.append(line)
-new = ''.join(out).rstrip('\n') + '\n\n' + open(entries, encoding='utf-8').read()
-open(path, 'w', encoding='utf-8').write(new)
+    out.append(lines[i])
+    i += 1
+if not replaced:
+    if out and not out[-1].endswith('\n'):
+        out[-1] += '\n'
+    out.append('\n' + block)
+open(path, 'w', encoding='utf-8').write(''.join(out))
 PY
-rm -f /tmp/tinyalpine-grub-entries.$$
 chmod +x "$CUSTOM"
-chmod 644 /etc/default/grub
 
 echo "== enable menu display"
 if grep -q '^GRUB_TIMEOUT_STYLE=' /etc/default/grub; then

@@ -43,17 +43,23 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "qemu missing" >&2; exit
 mkdir -p "$OUT"
 QEMU_PID=""
 stop_qemu() {
+    # Only the QEMU started by this script, never another host instance.
     if [ -n "$QEMU_PID" ]; then
-        kill "$QEMU_PID" 2>/dev/null || true
+        kill -TERM "$QEMU_PID" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        kill -KILL "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
         QEMU_PID=""
     fi
-    pkill -TERM -f '^qemu-system-x86_64' 2>/dev/null || true
 }
 trap stop_qemu EXIT INT TERM
 
-# Build a 256 MiB raw disk: MBR + one ext4 partition starting at 1 MiB,
-# with the ISO copied into $ISO_IN_DISK. UUID is read back from the image.
+# Build a 161 MiB raw disk (1 MiB MBR gap + 160 MiB ext4 partition): MBR +
+# one ext4 partition starting at 1 MiB, with the ISO copied into $ISO_IN_DISK.
+# UUID is read back from the image.
 build_disk() {
     rm -f "$DISK" "$OUT/part.img"
     truncate -s 160M "$OUT/part.img"

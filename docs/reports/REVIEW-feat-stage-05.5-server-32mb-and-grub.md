@@ -1,0 +1,113 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# REVIEW — feat/stage-05.5-server-32mb-and-grub
+
+- Base: `13ef398c` — HEAD: `4a21988` (`feat(stage5.5): measure 32 MB floor, tune small-RAM boot, add Wi-Fi/Grub prep`).
+- Reviewer role: independent review (read-only; no code changes).
+- **Verdict: APPROVED-WITH-NITS**
+- **BLOCKERS: none.**
+
+## Evidence / requirement check (summary)
+
+Verified against `/home/usb/tmp/stage055/evidence/`:
+
+- Final ladder RAM figures in `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:83-90`
+  match `ladder-final2/m56-guest.txt`, `m64-guest.txt`, `m256-guest.txt`
+  (56M `MemTotal 30388`, `MemAvailable 1416`, `Slab 8760`; 64M `38580/6636/9040`;
+  256M `232808`, free used `27944`, `Slab 9132`). 32M has an empty serial log;
+  48M panics with `System is deadlocked on memory`; 56M reaches SSH but is
+  genuinely marginal (<1.5 MB available); 64M is stable. "56M marginal, 64M
+  stable" is supported.
+- `zram = full RAM` is visible in the final guest logs (`31117312 B` at 56M,
+  `39505920 B` at 64M), and `tune_memory_pressure()` runs after `setup_zram()`
+  and before coldplug/overlay (`core-rs/src/bin/init.rs:1176-1215`).
+- Loopback evidence (`loopboot/result.txt`, `disk.uuid`) matches the report
+  (`iso_uuid=a124ecd4-...`, `/dev/loop0` on `/host/boot/tinyalpine/tinyalpine.iso`,
+  `SSHD_STARTED`).
+- Wi-Fi/Ethernet evidence (`wifi-guest.txt`, `wifi2-guest.txt`) supports the
+  presence of `iwlwifi`/`iwlmvm`/`r8169`, 13 `rtl8168*` firmware files and
+  `iwlwifi-105-6.ucode.zst` (213898 B); `tiny-net detect` rc=0 without Wi-Fi
+  and rc=3 with a clear message for scan without an interface.
+- Host read-only check confirms `/dev/sdb` is 0 B with no partition and the real
+  boot partition is `/dev/sda1` UUID `6e0a5834-e71a-41fb-822c-d4bd915d5c7d`.
+  The report honestly documents the sdb1 mismatch.
+- Honest limitations are stated: zstd-only kernel backend (also confirmed in
+  `kernel/configs/tinyalpine.config:88-93`), no real Wi-Fi hardware test, GRUB
+  install not applied (sudo password required), no `sdb1`.
+- SPDX headers present in all changed/new files; `bash -n`/`sh -n` pass.
+
+## NITS
+
+1. **Report slabinfo attribution mismatch** — `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:96-125`.
+   The table labelled "64 MB" is from `ladder-final/m64-guest.txt` (older ISO run:
+   `MemAvailable 540 kB`, `zs_handle-zram0 2560`, `lsm_inode_cache 2375`,
+   `dentry 641`), not from the final ISO's `ladder-final2/m64-guest.txt`
+   (`MemAvailable 6636 kB`, `zs_handle-zram0 512`, `lsm_inode_cache 811`,
+   `dentry 727`). The table's headline conclusion (`kernfs_node_cache` ~1.8 MB,
+   `SUnreclaim` ~7.9 MB) still holds, but the data source should be corrected.
+   Requirement also asked for slabinfo top on the smallest booting size (56M);
+   it exists in `ladder-final2/m56-guest.txt` but is not shown in the report.
+
+2. **Final ladder omitted 40M** — `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:83-90`,
+   evidence `ladder-final2/` has no `m40-*`. 40M was only run pre-change
+   (`ladder-baseline`, `ladder-final`). Either re-run 40M on the final ISO or
+   state explicitly that it was not re-run (32M and 48M bracket it).
+
+3. **Test-count claim** — `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:213` says
+   `cargo test ... --bin init` produced "20 passed", but `init.rs` defines 14
+   `#[test]` functions (the 20-test suite is `tiny-persist.rs`). Correct the
+   command/count. (My local `cargo test` did not complete within 120 s on this
+   small host while compiling dependencies; no compile error observed in review.)
+
+4. **Baseline 56M row conflates runs** — `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:30`:
+   baseline `ladder-floor/m56-guest.txt` had `MemAvailable 0 kB`; the "~1.4 MB
+   available" figure is from the optimized final run. Phrase as baseline result
+   plus post-optimization note.
+
+5. **Ladder scripts** —
+   - `scripts/boot-ladder-qemu.sh:26`: default `ISO` path uses `/home/usb/tmp/stage05/...`
+     (stale) while the rest uses `stage055`.
+   - `scripts/boot-ladder-qemu.sh:51` and `scripts/boot-ladder-disk-qemu.sh:51`:
+     `pkill -TERM -f '^qemu-system-x86_64'` kills every QEMU on the host, not
+     just this script's PID. Safer to kill only `$QEMU_PID`.
+   - `scripts/boot-ladder-disk-qemu.sh:55`: comment says "256 MiB raw disk" but
+     code builds a 1 MiB + 160 MiB = 161 MiB disk.
+
+6. **GRUB installer idempotency / safety hardening** —
+   `scripts/grub/install-tinyalpine-grub.sh`:
+   - lines 34-40: rerunning overwrites the pristine backups (and `cp -a` into an
+     existing `$BACKUP/boot_tinyalpine` nests a copy). Skip backup if it already
+     exists or refuse to overwrite.
+   - lines 60-78: predictable `/tmp/tinyalpine-grub-entries.$$` written as root
+     (symlink risk; no cleanup trap on failure); use `mktemp`.
+   - lines 63-78: only `menuentry "TinyAlpine...` blocks are stripped, so the
+     template's comment header is appended again on every run (comments
+     accumulate; menuentries are idempotent). Strip previous TinyAlpine comment
+     block too or generate only menuentry blocks.
+   - line 82: unconditional `chmod 644 /etc/default/grub` can override a custom
+     mode; not needed if only appending/sed-ing.
+
+7. **`--firmware-extra` edge cases** — `scripts/sprint7/build-unified-iso.sh:319-325`:
+   a nonexistent directory is silently skipped rather than erroring; a trailing
+   slash makes `${fw#"$FIRMWARE_EXTRA"/}` strip only one slash and corrupt `rel`;
+   `add_mount` canonicalizes the host path (`:398`) but the original
+   `$FIRMWARE_EXTRA` string is passed to the container, so symlink/relative
+   paths can mismatch. Normalize at argument validation.
+
+8. **Rust edge cases** — `core-rs/src/bin/init.rs:264-270`: discontinuous zram
+   sizing at the 128 MiB boundary (127 MiB → 127 MiB zram, 128 MiB → 64 MiB);
+   acceptable for the target range but add a boundary test or clarify intent.
+   `core-rs/src/bin/init.rs:382-391`: `write_sysctls` retains only the last
+   error, losing earlier failures if both writes fail.
+
+9. **Server `tinyalpine.wifi=1` branch not exercised in boot evidence** —
+   `scripts/sprint4-boot/rc.init:637` uses substring grep (would also match
+   `tinyalpine.wifi=10`); `wifi2-serial.log` still shows
+   `WIFI_DISABLED: mode=server` (booted without the flag), so only the manual
+   `mac80211_hwsim` + `tiny-net detect` path is evidenced, not an actual boot
+   with `tinyalpine.wifi=1` invoking `wifi_setup`.
+
+10. **Comment clarity** — `scripts/sprint4-boot/assemble-guest-root.sh:47-50`
+    says staying on v3.22 "keeps the firmware packages that still ship
+    iwlwifi-105", but the server package list only adds `linux-firmware-rtl_nic`;
+    `iwlwifi-105` is injected later from `linux-firmware-other` via
+    `--firmware-extra`. The comment should say so.

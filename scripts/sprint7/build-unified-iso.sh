@@ -316,9 +316,11 @@ if [ -n "$ROOT_SRC_DIR" ]; then
         # Extra single firmware files for specific hardware (e.g. the Intel
         # Centrino Wireless-N 105 of the reference laptop) without pulling a
         # whole vendor package into firmware.sqfs.
-        if [ -n "$FIRMWARE_EXTRA" ] && [ -d "$FIRMWARE_EXTRA" ]; then
-            find "$FIRMWARE_EXTRA" -type f | while IFS= read -r fw; do
-                rel=${fw#"$FIRMWARE_EXTRA"/}
+        if [ -n "$FIRMWARE_EXTRA" ]; then
+            [ -d "$FIRMWARE_EXTRA" ] || { echo "build-unified-iso: --firmware-extra is not a directory: $FIRMWARE_EXTRA" >&2; exit 1; }
+            extra="${FIRMWARE_EXTRA%/}"
+            find "$extra" -type f | while IFS= read -r fw; do
+                rel=${fw#"$extra"/}
                 mkdir -p "$(dirname "$W/firmware-image/lib/firmware/$rel")"
                 cp -f "$fw" "$W/firmware-image/lib/firmware/$rel"
                 echo "firmware-extra: $rel"

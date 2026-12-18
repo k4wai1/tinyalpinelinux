@@ -257,10 +257,10 @@ fn page_size() -> u64 {
 
 fn choose_zram_size(total_kb: u64, page: u64) -> u64 {
     let page = if page == 0 { 4096 } else { page };
-    // On small guests half of RAM is only 16-24 MB of swap, which the boot
-    // peak exhausts; give those systems the full detected RAM (still bounded
-    // by the cap and compressed, so it costs little real memory). Larger
-    // systems keep half of RAM.
+    // Small guests (in practice the 48-64 MB certification ladder) cannot
+    // survive on half of RAM during boot: give them all of it. Mid-size
+    // guests get half; everything is capped at ZRAM_MAX_BYTES and it is
+    // compressed swap, so the reservation costs little real memory.
     let small = total_kb < 128 * 1024;
     let asked = if small {
         total_kb.saturating_mul(1024)
@@ -377,19 +377,23 @@ fn enable_swap(device: &str) -> io::Result<()> {
 }
 
 /// Sysctl tuning for a RAM-tight boot: write each `path value` pair when the
-/// sysctl exists, ignoring the ones this kernel does not provide.
+/// sysctl exists, ignoring the ones this kernel does not provide. Each
+/// failure is logged; the first one is returned.
 fn write_sysctls(pairs: &[(&str, &str)]) -> io::Result<()> {
-    let mut last_err = None;
+    let mut first_err = None;
     for (path, value) in pairs {
         let file = Path::new(path);
         if !file.exists() {
             continue;
         }
         if let Err(e) = fs::write(file, format!("{value}\n")) {
-            last_err = Some(io::Error::new(e.kind(), format!("{path}: {e}")));
+            warn(&format!("cannot write {path}={value}: {e}"));
+            if first_err.is_none() {
+                first_err = Some(io::Error::new(e.kind(), format!("{path}: {e}")));
+            }
         }
     }
-    match last_err {
+    match first_err {
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -1250,8 +1254,10 @@ mod tests {
         assert_eq!(choose_zram_size(2_097_152, 4096), 512 * 1024 * 1024);
         // 512 MiB RAM -> 256 MiB (half, under the cap).
         assert_eq!(choose_zram_size(524_288, 4096), 256 * 1024 * 1024);
-        // 64 MiB RAM is "small": full RAM instead of half, still bounded.
+        // Small guests get all of RAM; the switch at 128 MiB is documented.
         assert_eq!(choose_zram_size(65_536, 4096), 64 * 1024 * 1024);
+        assert_eq!(choose_zram_size(127 * 1024, 4096), 127 * 1024 * 1024);
+        assert_eq!(choose_zram_size(128 * 1024, 4096), 64 * 1024 * 1024);
         // Very small RAM clamps to the minimum.
         assert_eq!(choose_zram_size(16_384, 4096), 16 * 1024 * 1024);
         assert_eq!(choose_zram_size(1_000_000, 4096) % 4096, 0);

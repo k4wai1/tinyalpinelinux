@@ -23,7 +23,7 @@
 
 set -uo pipefail
 
-ISO=${ISO:-/home/usb/tmp/stage05/iso/tinyalpine-server-x86_64.iso}
+ISO=${ISO:-/home/usb/tmp/stage055/iso/tinyalpine-server-x86_64.iso}
 SHARE=${SHARE:-/home/usb/tmp/stage055/share}
 OUT=${OUT:-/home/usb/tmp/stage055/evidence/ladder}
 TIMEOUT=${TIMEOUT:-120}
@@ -43,12 +43,17 @@ QEMU_PID=""
 overall=0
 
 stop_qemu() {
+    # Only the QEMU started by this script, never another host instance.
     if [ -n "$QEMU_PID" ]; then
-        kill "$QEMU_PID" 2>/dev/null || true
+        kill -TERM "$QEMU_PID" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        kill -KILL "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
         QEMU_PID=""
     fi
-    pkill -TERM -f '^qemu-system-x86_64' 2>/dev/null || true
 }
 trap stop_qemu EXIT INT TERM
 
