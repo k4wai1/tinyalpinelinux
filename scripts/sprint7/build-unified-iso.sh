@@ -153,7 +153,7 @@ KERNEL="$3"; KERNEL_TARBALL="$4"; KERNEL_CONFIG="$5"
 INIT_BIN="$6"; BUSYBOX="$7"
 CORE_DIR="$8"; DESKTOP_DIR="$9"; MANGO="${10}"; OVERLAY_STAGE="${11}"
 MODULES_DIR="${12}"; ROOT="${13}"; ROOT_DIR="${14}"; OUT_DIR="${15}"
-KEEP="${16}"; EXTCOUNT="${17}"; shift 17
+KEEP="${16}"; ISO_NAME="${17}"; CMDLINE_EXTRA="${18}"; EXTCOUNT="${19}"; shift 19
 EXTS=(); MODULES=()
 i=0
 while [ "$i" -lt "$EXTCOUNT" ]; do EXTS+=("$1"); shift; i=$((i+1)); done
@@ -389,6 +389,7 @@ docker run --rm \
         "$KERNEL" "$KERNEL_TARBALL" "$KERNEL_CONFIG" \
         "$INIT_BIN" "$BUSYBOX" "$CORE_DIR" "$DESKTOP_DIR" "$MANGO" \
         "$OVERLAY_STAGE" "$MODULES_DIR" "$ROOT" "$ROOT_DIR" "$OUT_DIR" "$KEEP" \
+        "$ISO_NAME" "$CMDLINE_EXTRA" \
         "${#EXT_ARGS[@]}" "${EXT_ARGS[@]}" "${MODULE_ARGS[@]}"
 
 echo "--- output ---"
