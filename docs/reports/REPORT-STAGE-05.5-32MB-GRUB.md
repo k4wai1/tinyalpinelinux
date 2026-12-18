@@ -241,3 +241,16 @@ Evidencia: `/home/usb/tmp/stage055/evidence/ladder-*` (escaleras),
   conectarla/montarla para leer su UUID exacto.
 - La instalación en GRUB no se aplicó: falta la confirmación del usuario y la
   contraseña de `sudo`.
+
+## 10. Revisión
+
+- Revisor independiente con `opunl/deepseek-v4.1-flash-free` sobre la rama:
+  verdictos sucesivos `APPROVED-WITH-NITS` (4a21988), `APPROVED-WITH-NITS`
+  (a58b712), `APPROVED-WITH-NITS` (be9520a) y **`APPROVED`** (d392eab) tras
+  corregir todos los NITs: slabinfo/meminfo de la ISO final
+  (`ladder-final3`), fila 40M, aclaración de los 20 tests (14 init + 6
+  coldplug), zram a 128 MiB documentado, sysctls con log, `wifi=1` como
+  token completo, defaults y limpieza por PID en los scripts de escalera,
+  `--firmware-extra` validado y canonicalizado, e instalador GRUB
+  idempotente con backups prístinos y bloque BEGIN/END.
+- Revisión completa en `docs/reports/REVIEW-feat-stage-05.5-server-32mb-and-grub.md`.
