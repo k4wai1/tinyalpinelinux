@@ -182,7 +182,7 @@ kernel_release() {
 verify_kernel_modules() {
     _config="$1"; _modules_dir="$2"
     [ -n "$_modules_dir" ] && [ -d "$_modules_dir" ] || return 0
-    _mod_ver=$(find "$_modules_dir" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
+    _mod_ver=$(find "$_modules_dir" -mindepth 1 -maxdepth 1 -type d -print -quit | sed 's#.*/##')
     [ -n "$_mod_ver" ] || return 0
     _kernel_ver=$(kernel_release "$_config") || {
         echo "verify-kernel-modules: cannot read the kernel release from $_config" >&2
@@ -194,8 +194,24 @@ verify_kernel_modules() {
     fi
     _sample=$(find "$_modules_dir/$_mod_ver" -name '*.ko*' -print -quit 2>/dev/null)
     if [ -n "$_sample" ]; then
+        # Read the whole stream: an early-exit `grep -m1` closes the pipe and
+        # under `pipefail` turns a successful match into SIGPIPE (exit 141).
         _vermagic=$( (zstd -dc "$_sample" 2>/dev/null || cat "$_sample") | \
-            strings | grep -m1 -o 'vermagic=[^ ]*' | cut -d= -f2)
+            strings | awk '
+                {
+                    for (i = 1; i <= NF; i++) {
+                        if (!seen && $i ~ /^vermagic=/) {
+                            value = $i
+                            seen = 1
+                        }
+                    }
+                }
+                END {
+                    if (seen) {
+                        sub(/^vermagic=/, "", value)
+                        print value
+                    }
+                }')
         case "$_vermagic" in
             "$_mod_ver"*) ;;
             *) echo "verify-kernel-modules: vermagic '$_vermagic' does not match '$_mod_ver' ($_sample)" >&2
@@ -242,7 +258,7 @@ mkdir -p "$W/out"
 verify_kernel_modules "$KERNEL_CONFIG" "$MODULES_DIR"
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
-    ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
+    ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d -print -quit | sed 's#.*/##')
     if [ -n "$ver_dir" ]; then
         mkdir -p "$W/all-modules/lib/modules"
         cp -a "$MODULES_DIR/$ver_dir" "$W/all-modules/lib/modules/$ver_dir"
