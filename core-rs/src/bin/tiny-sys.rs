@@ -62,6 +62,7 @@ type Result<T> = std::result::Result<T, SysError>;
 struct Cli {
     dry_run: bool,
     yes: bool,
+    save: bool,
     persist_dest: PathBuf,
     positionals: Vec<String>,
 }
@@ -70,6 +71,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
     let mut cli = Cli {
         dry_run: false,
         yes: false,
+        save: false,
         persist_dest: env::var_os("TINYALPINE_PERSIST_DEST")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_PERSIST_DEST)),
@@ -80,6 +82,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         match args[index].as_str() {
             "--dry-run" | "-n" => cli.dry_run = true,
             "--yes" | "-y" => cli.yes = true,
+            "--save" => cli.save = true,
             "--persist-dest" => {
                 index += 1;
                 cli.persist_dest = PathBuf::from(
@@ -357,43 +360,391 @@ fn cmd_docker(cli: &Cli, action: &str) -> Result<()> {
 fn cmd_power(cli: &Cli, action: &str) -> Result<()> {
     let persist = persist_argv(&cli.persist_dest);
     let power = power_argv(action);
+    let plan = |persist: bool| -> Vec<String> {
+        let mut lines = Vec::new();
+        if persist {
+            lines.push(format!("$ {}", persist_argv(&cli.persist_dest).join(" ")));
+        }
+        lines.push(format!("$ {}", power_argv(action).join(" ")));
+        lines
+    };
     if cli.dry_run {
-        println!("$ {}", persist.join(" "));
-        println!("$ {}", power.join(" "));
+        for line in plan(cli.save) {
+            println!("{line}");
+        }
         return Ok(());
     }
     if !should_execute(cli.dry_run, cli.yes) {
-        println!("$ {}", persist.join(" "));
-        println!("$ {}", power.join(" "));
+        for line in plan(cli.save) {
+            println!("{line}");
+        }
         return Err(SysError::new(
             "apagado/reinicio requiere --yes (usa --dry-run para simular)",
         ));
     }
-    let status = run_argv(&persist, false)?;
-    if status != 0 {
-        return Err(SysError::new(format!(
-            "tiny-persist falló (código {status}); se aborta {action}"
-        )));
+    if cli.save {
+        let status = run_argv(&persist, false)?;
+        if status != 0 {
+            return Err(SysError::new(format!(
+                "tiny-persist falló (código {status}); se aborta {action}"
+            )));
+        }
     }
     run_argv(&power, false)?;
     Ok(())
 }
 
+const MEMINFO: &str = "/proc/meminfo";
+const PROC_MODULES: &str = "/proc/modules";
+const PROC_CPUINFO: &str = "/proc/cpuinfo";
+
+/// Parse `/proc/meminfo` into kB values (e.g. `MemAvailable -> 123456`).
+fn parse_meminfo(text: &str) -> std::collections::BTreeMap<String, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if let Some(value) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+            out.insert(key.trim().to_string(), value);
+        }
+    }
+    out
+}
+
+fn cpu_summary(text: &str) -> (Option<String>, usize) {
+    let model = text
+        .lines()
+        .find_map(|line| line.strip_prefix("model name"))
+        .and_then(|rest| rest.split_once(':').map(|(_, value)| value.trim().to_string()));
+    let cores = text
+        .lines()
+        .filter(|line| line.starts_with("processor"))
+        .count();
+    (model, cores)
+}
+
+/// Active runit services: `NAME: run: SCRIPT (pid N) Xs` lines from `sv`.
+fn parse_sv_status(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once(": ") else {
+            continue;
+        };
+        let state = rest.split_whitespace().next().unwrap_or("").to_string();
+        out.push((name.trim().to_string(), state));
+    }
+    out
+}
+
+fn mod_loaded(name: &str) -> bool {
+    let text = fs::read_to_string(PROC_MODULES).unwrap_or_default();
+    module_loaded(&text, name)
+}
+
+fn module_loaded(text: &str, name: &str) -> bool {
+    let name = name.replace('-', "_");
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .any(|loaded| loaded.replace('-', "_") == name)
+}
+
+fn exclusions_path() -> PathBuf {
+    PathBuf::from(
+        env::var("TINY_SYS_EXCLUSIONS")
+            .unwrap_or_else(|_| "/etc/tinyalpine/module-exclusions.conf".to_string()),
+    )
+}
+
+fn read_exclusions() -> Vec<String> {
+    let text = fs::read_to_string(exclusions_path()).unwrap_or_default();
+    parse_exclusion_lines(&text)
+}
+
+fn parse_exclusion_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| line.strip_prefix("blacklist ").unwrap_or(line).trim().to_string())
+        .collect()
+}
+
+fn write_exclusions(entries: &[String]) -> Result<()> {
+    let path = exclusions_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = String::from("# TinyAlpine module exclusions (tiny-sys mod exclude/include).\n");
+    for entry in entries {
+        text.push_str(entry);
+        text.push('\n');
+    }
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, text)?;
+    fs::rename(&temp, &path)?;
+    Ok(())
+}
+
+fn cmd_mod(cli: &Cli) -> Result<()> {
+    let action = cli
+        .positionals
+        .get(1)
+        .map(String::as_str)
+        .unwrap_or("list");
+    match action {
+        "list" => {
+            let exclusions = read_exclusions();
+            let loaded = fs::read_to_string(PROC_MODULES).unwrap_or_default();
+            for class in [
+                "audio", "docker", "bluetooth", "camera", "cifs", "nfs",
+            ] {
+                let excluded = exclusions.iter().any(|entry| entry.starts_with(class));
+                println!(
+                    "{class:<10} {}",
+                    if excluded { "excluido" } else { "disponible" }
+                );
+            }
+            let count = loaded.lines().filter(|line| !line.trim().is_empty()).count();
+            println!("módulos cargados: {count}");
+            for entry in &exclusions {
+                println!("excluido: {entry}");
+            }
+            Ok(())
+        }
+        "load" | "unload" | "exclude" | "include" => {
+            let target = cli
+                .positionals
+                .get(2)
+                .ok_or_else(|| SysError::new(format!("mod {action} requiere un módulo o clase")))?;
+            match action {
+                "exclude" => {
+                    let mut entries = read_exclusions();
+                    let normalized = normalize_module(target);
+                    if !entries.iter().any(|entry| entry == &normalized) {
+                        entries.push(normalized.clone());
+                        entries.sort();
+                        write_exclusions(&entries)?;
+                    }
+                    println!("excluido: {normalized}");
+                    Ok(())
+                }
+                "include" => {
+                    let normalized = normalize_module(target);
+                    let mut entries = read_exclusions();
+                    let before = entries.len();
+                    entries.retain(|entry| entry != &normalized);
+                    if entries.len() != before {
+                        write_exclusions(&entries)?;
+                        println!("incluido: {normalized}");
+                    } else {
+                        println!("no estaba excluido: {normalized}");
+                    }
+                    Ok(())
+                }
+                "load" => {
+                    if cli.dry_run {
+                        println!("$ tiny-mod-trigger trigger {target}");
+                        return Ok(());
+                    }
+                    let status = Command::new("tiny-mod-trigger")
+                        .args(["trigger", target])
+                        .status()
+                        .map_err(|error| SysError::new(format!("tiny-mod-trigger: {error}")))?;
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(SysError::new(format!(
+                            "no se pudo cargar {target} (código {})",
+                            status.code().unwrap_or(1)
+                        )))
+                    }
+                }
+                _ => {
+                    if cli.dry_run {
+                        println!("$ tiny-mod-trigger trigger {target} --unload");
+                        return Ok(());
+                    }
+                    let status = Command::new("tiny-mod-trigger")
+                        .args(["trigger", target, "--unload"])
+                        .status()
+                        .map_err(|error| SysError::new(format!("tiny-mod-trigger: {error}")))?;
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(SysError::new(format!(
+                            "no se pudo descargar {target} (código {})",
+                            status.code().unwrap_or(1)
+                        )))
+                    }
+                }
+            }
+        }
+        other => Err(SysError::new(format!("mod: acción desconocida: {other}"))),
+    }
+}
+
+fn normalize_module(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let base = base.strip_suffix(".zst").unwrap_or(base);
+    let base = base.strip_suffix(".ko").unwrap_or(base);
+    base.replace('-', "_")
+}
+
+fn active_zram() -> Option<String> {
+    let swaps = fs::read_to_string(PROC_SWAPS).unwrap_or_default();
+    parse_zram_swaps(&swaps)
+        .into_iter()
+        .next()
+        .or_else(|| zram_device_names().into_iter().next())
+}
+fn cmd_zram_resize(cli: &Cli) -> Result<()> {
+    let size_mb: u64 = cli
+        .positionals
+        .get(2)
+        .ok_or_else(|| SysError::new("zram resize requiere el tamaño en MB"))?
+        .parse()
+        .map_err(|_| SysError::new("tamaño inválido: usa megabytes, p. ej. 'zram resize 512'"))?;
+    if size_mb == 0 {
+        return Err(SysError::new("el tamaño debe ser mayor que 0 MB"));
+    }
+    let device = active_zram()
+        .ok_or_else(|| SysError::new("no hay dispositivo zram activo"))?;
+    let path = format!("{ZRAM_BLOCK_DIR}/{device}/disksize");
+    if cli.dry_run {
+        println!("$ echo $(({size_mb} * 1024 * 1024)) > {path}");
+        println!("$ swapon --discard {device} (si procede)");
+        return Ok(());
+    }
+    let bytes = size_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| SysError::new("tamaño demasiado grande"))?;
+    fs::write(&path, bytes.to_string())
+        .map_err(|error| SysError::new(format!("no se pudo escribir {path}: {error}")))?;
+    println!("{device}: redimensionado a {size_mb} MB");
+    Ok(())
+}
+
+fn cmd_status(cli: &Cli) -> Result<()> {
+    let meminfo = fs::read_to_string(MEMINFO).unwrap_or_default();
+    let mem = parse_meminfo(&meminfo);
+    let kb = |key: &str| mem.get(key).copied().unwrap_or(0);
+    let cpu_text = fs::read_to_string(PROC_CPUINFO).unwrap_or_default();
+    let (cpu_model, cores) = cpu_summary(&cpu_text);
+    let swaps = fs::read_to_string(PROC_SWAPS).unwrap_or_default();
+    let zram_devices = parse_zram_swaps(&swaps);
+    let loaded_text = fs::read_to_string(PROC_MODULES).unwrap_or_default();
+    let loaded: Vec<String> = loaded_text
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|name| name.replace('-', "_"))
+        .collect();
+    let sv_text = Command::new("sv")
+        .arg("status")
+        .arg(service_dir())
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let services = parse_sv_status(&sv_text);
+
+    if cli.positionals.iter().any(|arg| arg == "--json") {
+        let json_modules: Vec<String> =
+            loaded.iter().map(|name| format!("\"{name}\"")).collect();
+        let json_zram: Vec<String> =
+            zram_devices.iter().map(|name| format!("\"{name}\"")).collect();
+        let json_services: Vec<String> = services
+            .iter()
+            .map(|(name, state)| format!("{{\"name\":\"{name}\",\"state\":\"{state}\"}}"))
+            .collect();
+        println!(
+            "{{\"mem_total_kb\":{},\"mem_available_kb\":{},\"slab_kb\":{},\"anon_pages_kb\":{},\"vmrss_kb\":{},\"zram\":[{}],\"cpus\":{},\"cpu_model\":{},\"services\":[{}],\"modules\":[{}]}}",
+            kb("MemTotal"),
+            kb("MemAvailable"),
+            kb("Slab"),
+            kb("AnonPages"),
+            kb("VmallocUsed"),
+            json_zram.join(","),
+            cores,
+            cpu_model
+                .map(|model| format!("\"{model}\""))
+                .unwrap_or_else(|| "null".to_string()),
+            json_services.join(","),
+            json_modules.join(",")
+        );
+        return Ok(());
+    }
+
+    println!("--- RAM ---");
+    println!("MemTotal:     {} kB", kb("MemTotal"));
+    println!("MemAvailable: {} kB", kb("MemAvailable"));
+    println!("Slab:         {} kB", kb("Slab"));
+    println!("AnonPages:    {} kB", kb("AnonPages"));
+    println!("VmRSS (self): {} kB", process_rss());
+    println!("--- zram ---");
+    if zram_devices.is_empty() {
+        println!("no zram active");
+    } else {
+        println!("{}", zram_devices.join(" "));
+    }
+    println!("--- CPU ---");
+    println!("modelo: {}", cpu_model.as_deref().unwrap_or("desconocido"));
+    println!("núcleos: {cores}");
+    println!("--- servicios runit ---");
+    if services.is_empty() {
+        println!("(sin servicios)");
+    }
+    for (name, state) in &services {
+        println!("{name}: {state}");
+    }
+    println!("--- módulos bajo demanda cargados ---");
+    let mut any = false;
+    for class in ["snd", "bridge", "veth", "nf_nat", "xt_", "btusb", "bluetooth", "uvcvideo", "cifs", "nfs"] {
+        let matches: Vec<&String> = loaded
+            .iter()
+            .filter(|name| name.starts_with(class))
+            .collect();
+        if !matches.is_empty() {
+            any = true;
+            println!("{class}: {}", matches.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(" "));
+        }
+    }
+    if !any {
+        println!("(ninguno)");
+    }
+    Ok(())
+}
+
+fn process_rss() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
 fn print_help() {
     println!(
-        "tiny-sys — energía, ZRAM y servicios (CLI + TUI)\n\
+        "tiny-sys — energía, ZRAM, módulos y servicios (CLI + TUI)\n\
          \n\
          USO:\n\
+         \x20 tiny-sys status [--json]\n\
          \x20 tiny-sys [--dry-run] zram\n\
+         \x20 tiny-sys [--dry-run] zram resize <MB>\n\
+         \x20 tiny-sys mod list\n\
+         \x20 tiny-sys mod load|unload <módulo_o_clase>\n\
+         \x20 tiny-sys mod exclude|include <módulo>\n\
          \x20 tiny-sys [--dry-run] service <nombre> <start|stop|restart|status|reload>\n\
          \x20 tiny-sys [--dry-run] docker <start|stop|restart|status|reload>\n\
-         \x20 tiny-sys [--dry-run] [--persist-dest DIR] shutdown [--yes]\n\
-         \x20 tiny-sys [--dry-run] [--persist-dest DIR] reboot [--yes]\n\
+         \x20 tiny-sys [--dry-run] [--persist-dest DIR] shutdown [--yes] [--save]\n\
+         \x20 tiny-sys [--dry-run] [--persist-dest DIR] reboot [--yes] [--save]\n\
          \x20 tiny-sys [--dry-run] tui\n\
          \n\
          Servicios vía runit (sv) en /run/service o /etc/service.\n\
-         shutdown/reboot ejecutan primero 'tiny-persist save'; si falla, no se\n\
-         apaga. Una acción real exige --yes. --dry-run solo imprime comandos."
+         Con --save, shutdown/reboot ejecutan antes 'tiny-persist save'; si falla,\n\
+         no se apaga. Una acción real exige --yes. --dry-run solo imprime comandos.\n\
+         Códigos: 0 ok, 1 error, 2 uso, 3 recurso no disponible."
     );
 }
 
@@ -511,22 +862,26 @@ fn power_captured(cli: &Cli, action: &str) -> Vec<String> {
     let mut log = Vec::new();
     let persist = persist_argv(&cli.persist_dest);
     let power = power_argv(action);
-    log.push(format!("$ {}", persist.join(" ")));
+    if cli.save {
+        log.push(format!("$ {}", persist.join(" ")));
+    }
     if cli.dry_run {
         log.push(format!("$ {}", power.join(" ")));
         return log;
     }
-    match run_status(&persist) {
-        Ok(0) => {}
-        Ok(code) => {
-            log.push(format!(
-                "tiny-persist falló (código {code}); se aborta {action}"
-            ));
-            return log;
-        }
-        Err(error) => {
-            log.push(format!("error: {error}"));
-            return log;
+    if cli.save {
+        match run_status(&persist) {
+            Ok(0) => {}
+            Ok(code) => {
+                log.push(format!(
+                    "tiny-persist falló (código {code}); se aborta {action}"
+                ));
+                return log;
+            }
+            Err(error) => {
+                log.push(format!("error: {error}"));
+                return log;
+            }
         }
     }
     log.push(format!("$ {}", power.join(" ")));
@@ -867,7 +1222,12 @@ fn dispatch(args: &[String]) -> Result<()> {
             print_help();
             Ok(())
         }
-        "zram" => cmd_zram(&cli),
+        "status" => cmd_status(&cli),
+        "mod" => cmd_mod(&cli),
+        "zram" => match cli.positionals.get(1).map(String::as_str) {
+            Some("resize") => cmd_zram_resize(&cli),
+            _ => cmd_zram(&cli),
+        },
         "service" => {
             let name = cli
                 .positionals
@@ -893,11 +1253,42 @@ fn dispatch(args: &[String]) -> Result<()> {
     }
 }
 
+/// Standard exit codes: 0 ok, 1 runtime error, 2 bad usage, 3 missing
+/// resource (no zram, unknown module/class, service not found).
+const EXIT_OK: i32 = 0;
+const EXIT_ERROR: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_UNAVAILABLE: i32 = 3;
+
+fn exit_code_for(error: &SysError) -> i32 {
+    let text = error.to_string();
+    if text.starts_with("subcomando desconocido")
+        || text.contains("requiere")
+        || text.contains("acción inválida")
+        || text.contains("acción desconocida")
+        || text.contains("opción desconocida")
+        || text.contains("tamaño inválido")
+        || text.contains("nombre de servicio inválido")
+    {
+        EXIT_USAGE
+    } else if text.contains("no hay dispositivo zram")
+        || text.contains("no está")
+        || text.contains("desconocida")
+    {
+        EXIT_UNAVAILABLE
+    } else {
+        EXIT_ERROR
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if let Err(error) = dispatch(&args) {
-        eprintln!("tiny-sys: {error}");
-        std::process::exit(1);
+    match dispatch(&args) {
+        Ok(()) => std::process::exit(EXIT_OK),
+        Err(error) => {
+            eprintln!("tiny-sys: {error}");
+            std::process::exit(exit_code_for(&error));
+        }
     }
 }
 
@@ -955,6 +1346,65 @@ mod tests {
         let plan = [persist, power_argv("poweroff")];
         assert_eq!(plan[0][0], "tiny-persist");
         assert_eq!(plan[1][0], "poweroff");
+    }
+
+    #[test]
+    fn power_without_save_does_not_persist() {
+        let cli = Cli {
+            dry_run: true,
+            yes: false,
+            save: false,
+            persist_dest: PathBuf::from("/mnt/usb"),
+            positionals: Vec::new(),
+        };
+        assert_eq!(power_captured(&cli, "poweroff"), vec!["$ poweroff".to_string()]);
+        let cli = Cli { save: true, ..cli };
+        let log = power_captured(&cli, "poweroff");
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("tiny-persist"));
+        assert_eq!(log[1], "$ poweroff");
+    }
+
+    #[test]
+    fn status_parsers_read_proc_files() {
+        let mem = parse_meminfo(
+            "MemTotal:        1954648 kB\nMemAvailable:     917504 kB\nSlab:              65536 kB\nAnonPages:        131072 kB\n",
+        );
+        assert_eq!(mem.get("MemTotal"), Some(&1_954_648));
+        assert_eq!(mem.get("MemAvailable"), Some(&917_504));
+        assert_eq!(mem.get("Slab"), Some(&65_536));
+        assert_eq!(mem.get("AnonPages"), Some(&131_072));
+        let cpu = "processor\t: 0\nmodel name\t: AMD Ryzen 7\n\nprocessor\t: 1\nmodel name\t: AMD Ryzen 7\n";
+        let (model, cores) = cpu_summary(cpu);
+        assert_eq!(model.as_deref(), Some("AMD Ryzen 7"));
+        assert_eq!(cores, 2);
+        let sv = "dockerd: run: /run/service/dockerd/run (pid 42) 12s\nsshd: down: /run/service/sshd/run 3s\n";
+        assert_eq!(
+            parse_sv_status(sv),
+            vec![
+                ("dockerd".to_string(), "run:".to_string()),
+                ("sshd".to_string(), "down:".to_string())
+            ]
+        );
+        assert!(module_loaded("bridge 180224 0 - Live 0x0\nnf_nat 1 2 - Live 0x0\n", "bridge"));
+        assert!(module_loaded("snd_hda_intel 1 2 - Live 0x0\n", "snd-hda-intel"));
+        assert!(!module_loaded("bridge 1 0 - Live 0x0\n", "veth"));
+    }
+
+    #[test]
+    fn exclusions_roundtrip_and_normalize() {
+        let text = "# comment\nsnd*\nblacklist btusb\n\nr8169\n";
+        assert_eq!(parse_exclusion_lines(text), vec!["snd*", "btusb", "r8169"]);
+        assert_eq!(normalize_module("snd-hda-intel.ko.zst"), "snd_hda_intel");
+        assert_eq!(normalize_module("/kernel/net/bridge.ko"), "bridge");
+    }
+
+    #[test]
+    fn exit_codes_are_standard() {
+        assert_eq!(exit_code_for(&SysError::new("subcomando desconocido: foo")), EXIT_USAGE);
+        assert_eq!(exit_code_for(&SysError::new("zram resize requiere el tamaño en MB")), EXIT_USAGE);
+        assert_eq!(exit_code_for(&SysError::new("no hay dispositivo zram activo")), EXIT_UNAVAILABLE);
+        assert_eq!(exit_code_for(&SysError::new("tiny-persist falló (código 1)")), EXIT_ERROR);
     }
 
     #[test]
@@ -1030,6 +1480,7 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         let cli = Cli {
             dry_run: true,
             yes: false,
+            save: true,
             persist_dest: PathBuf::from("/mnt/usb"),
             positionals: Vec::new(),
         };
