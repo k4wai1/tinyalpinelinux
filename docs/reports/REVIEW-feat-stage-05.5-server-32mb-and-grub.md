@@ -160,3 +160,37 @@ Verified against `/home/usb/tmp/stage055/evidence/`:
    `fdfa114...` / `ladder-final2`; current ISO is `c17cb1e1...` (build-opt5)
    and `ladder-final3` differs slightly while supporting the same conclusions
    (56M marginal, 64M/256M stable). Optional provenance note.
+
+---
+
+## Final confirmation — `be9520a` (on top of `a58b712`)
+
+- Scope: read-only review of `git show be9520a`, current files, evidence in
+  `/home/usb/tmp/stage055/evidence/`; no QEMU run.
+- **Verdict: APPROVED-WITH-NITS** (no blockers).
+
+### NIT status
+
+1. `scripts/boot-ladder-qemu.sh:14` — header now documents `stage055`,
+   matching the default at `:26`. **Fixed**.
+2. `scripts/sprint7/build-unified-iso.sh:87-91` — `--firmware-extra` has its
+   trailing slash stripped, is validated as a directory, and is canonicalized
+   with `pwd -P` before `add_mount` (`:422`) and the container argument
+   (`:442`). **Fixed**.
+3. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:206-208` — install step now
+   mentions the marked `# BEGIN/END tinyalpine` block replaced by
+   `scripts/grub/install-tinyalpine-grub.sh:76-104`. **Fixed**.
+4. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:81,89-91,97,101-119` — ISO
+   hash is now `c17cb1e1...` (matches `sha256sum` of
+   `/home/usb/tmp/stage055/iso/tinyalpine-server-x86_64.iso`); the ladder
+   table and 56M profile match `ladder-final3`. **Mostly fixed**; one stale
+   cell remains (below).
+
+### Remaining NIT
+
+1. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:106` — the 64 MB slabinfo
+   table still shows `kmalloc-32 949 1024` (from `ladder-final2/m64-guest.txt`);
+   `ladder-final3/m64-guest.txt` has `kmalloc-32 1024 1024` (and orders
+   `lsm_inode_cache` before `kmalloc-32`). All other rows match `final3`.
+
+Checks: `bash -n` clean on the changed scripts; `git diff --check` clean.

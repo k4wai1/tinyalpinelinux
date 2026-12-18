@@ -103,8 +103,8 @@ kmalloc-8           1536   1536      8  512  1
 kmalloc-16          1536   1536     16  256  1
 dentry              1365   1365    192   21  1
 kmalloc-64          1152   1152     64   64  1
-kmalloc-32           949   1024     32  128  1
 lsm_inode_cache     1095   1095     56   73  1
+kmalloc-32          1024   1024     32  128  1
 kmalloc-96           672    672     96   42  1
 kmalloc-512          560    560    512    8  1
 zs_handle-zram0      512    512      8  512  1
