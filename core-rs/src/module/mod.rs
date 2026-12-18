@@ -171,12 +171,28 @@ pub fn normalize_name(raw: &str) -> String {
 }
 
 /// Is the module (or a builtin of that name) present in the tree?
+///
+/// `modules.dep` is the authoritative mapping (full nested path -> module), so
+/// `kernel/sound/core/snd.ko.zst` is found for `snd`. The flat `kernel/<name>`
+/// layout is kept as a fallback for trees without modules.dep.
 pub fn module_present(root: &Path, name: &str) -> bool {
     let normalized = normalize_name(name);
     if normalized.is_empty() {
         return false;
     }
     for modules in modules_dirs(root) {
+        if let Ok(dep) = fs::read_to_string(modules.join("modules.dep")) {
+            for line in dep.lines() {
+                let path = line.split(':').next().unwrap_or("").trim();
+                if path.is_empty() {
+                    continue;
+                }
+                let stem = module_stem(path);
+                if stem == normalized && modules.join(path).exists() {
+                    return true;
+                }
+            }
+        }
         let flat = normalized.replace('_', "-");
         let candidates = [
             format!("kernel/{normalized}.ko"),
@@ -203,6 +219,18 @@ pub fn module_present(root: &Path, name: &str) -> bool {
         }
     }
     false
+}
+
+/// `kernel/sound/core/snd.ko.zst` -> `snd`.
+fn module_stem(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let base = base.strip_suffix(".zst").unwrap_or(base);
+    for suffix in [".ko", ".xz", ".gz"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            return stripped.replace('-', "_");
+        }
+    }
+    base.replace('-', "_")
 }
 
 fn modules_dirs(root: &Path) -> Vec<PathBuf> {
@@ -320,13 +348,19 @@ mod tests {
             .join("target")
             .join(format!("tinyapk-modtest-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let dir = base.join("lib/modules/6.18.67-tinyalpine/kernel");
-        fs::create_dir_all(&dir).unwrap();
+        let dir = base.join("lib/modules/6.18.67-tinyalpine");
+        let mut dep = String::new();
         for module in modules {
-            fs::write(dir.join(format!("{module}.ko.zst")), b"").unwrap();
+            // The real kernel nests modules (kernel/sound/core/snd.ko.zst).
+            let nested = dir.join("kernel/core");
+            fs::create_dir_all(&nested).unwrap();
+            let name = module.replace('_', "-");
+            fs::write(nested.join(format!("{name}.ko.zst")), b"").unwrap();
+            dep.push_str(&format!("kernel/core/{name}.ko.zst:\n"));
         }
+        fs::write(dir.join("modules.dep"), dep).unwrap();
         fs::write(
-            base.join("lib/modules/6.18.67-tinyalpine/modules.builtin"),
+            dir.join("modules.builtin"),
             "kernel/fs/builtin_fs.ko\n",
         )
         .unwrap();
