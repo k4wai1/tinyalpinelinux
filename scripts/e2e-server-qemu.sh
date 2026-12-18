@@ -89,6 +89,10 @@ require_env() {
     command -v ssh >/dev/null 2>&1 || die "ssh not found"
     [ -r /dev/kvm ] || die "/dev/kvm not accessible"
     [ -f "$ISO" ] || die "ISO not found: $ISO"
+    [ -f "$CORE_DIR/init" ] || die "CORE_DIR/init not found: $CORE_DIR"
+    for bin in init tiny-apk tiny-net tiny-persist tiny-sys tiny-mod-trigger; do
+        [ -f "$CORE_DIR/$bin" ] || die "CORE_DIR binary missing: $CORE_DIR/$bin"
+    done
     [ -f "$KEY" ] || die "SSH private key not found: $KEY"
     [ -f "$SHARE/ssh/authorized_keys" ] || die "authorized_keys not found in $SHARE/ssh"
     if [ "${TA_ALLOW_LOW_MEM:-0}" != 1 ]; then
@@ -133,7 +137,7 @@ qemu_start() { # serial err mon port extra...
 
 wait_ssh() { # port serial_log
     local port="$1" log="$2" i
-    for i in $(seq 1 70); do
+    for i in $(seq 1 90); do
         if ssh_guest "$port" true >/dev/null 2>&1; then
             return 0
         fi
@@ -141,7 +145,11 @@ wait_ssh() { # port serial_log
             echo "PANIC detected in $log" >&2
             return 1
         fi
-        sleep 2
+        if [ -n "$QEMU_PID" ] && ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            echo "QEMU exited before SSH became reachable ($log)" >&2
+            return 1
+        fi
+        sleep 1
     done
     return 1
 }
@@ -427,18 +435,16 @@ GUEST
         "CONSOLE_SHELL_READY"
     assert_no_panic "$serial" "BIOS"
 
-    if [ -f "$CORE_DIR/init" ]; then
-        local bin guest_hash host_hash name mismatch=0
-        for bin in init tiny-apk tiny-net tiny-persist tiny-sys tiny-mod-trigger; do
-            guest_hash=$(awk -v n="$bin" '$2 ~ ("/" n "$") {print $1}' "$log" | tail -1)
-            host_hash=$(sha256sum "$CORE_DIR/$bin" | awk '{print $1}')
-            if [ -z "$guest_hash" ] || [ "$guest_hash" != "$host_hash" ]; then
-                bad "guest hash mismatch for $bin (guest=${guest_hash:-missing} host=$host_hash)"
-                mismatch=1
-            fi
-        done
-        [ "$mismatch" -eq 0 ] && ok "guest binary SHA-256 hashes match host CI artifacts"
-    fi
+    local bin guest_hash host_hash mismatch=0
+    for bin in init tiny-apk tiny-net tiny-persist tiny-sys tiny-mod-trigger; do
+        guest_hash=$(awk -v n="$bin" '$2 ~ ("/" n "$") {print $1}' "$log" | tail -1)
+        host_hash=$(sha256sum "$CORE_DIR/$bin" | awk '{print $1}')
+        if [ -z "$guest_hash" ] || [ "$guest_hash" != "$host_hash" ]; then
+            bad "guest hash mismatch for $bin (guest=${guest_hash:-missing} host=$host_hash)"
+            mismatch=1
+        fi
+    done
+    [ "$mismatch" -eq 0 ] && ok "guest binary SHA-256 hashes match host CI artifacts"
 
     poweroff_guest "$port"
 }
@@ -554,6 +560,18 @@ mount | grep 'on /run/tinyalpine/persist type ext4' && echo "PERSIST_MOUNT_OK" |
 grep -q 'upperdir=/run/tinyalpine/persist/upper' /proc/mounts \
     && echo "PERSIST_OVERLAY_UPPER_OK" || need "overlay upper is not on persistence"
 
+echo "=== persisted cmdline exclusions ==="
+grep -qx 'cifs' /etc/tinyalpine/module-exclusions.conf \
+    && echo "CMDLINE_EXCLUDE_PERSISTED_OK" || need "cifs missing from module-exclusions.conf"
+tiny-mod-trigger trigger cifs >/tmp/exclude-cifs.out 2>&1
+rc=$?
+cat /tmp/exclude-cifs.out
+if [ "$rc" -eq 3 ] && ! grep -qw cifs /proc/modules; then
+    echo "EXCLUDED_CIFS_RC3_OK"
+else
+    need "cifs exclusion not enforced (rc=$rc)"
+fi
+
 echo "=== write persistent state ==="
 echo "$TOKEN" > /root/e2e-persist-proof.txt
 echo "$TOKEN" > /run/tinyalpine/persist/direct-proof.txt
@@ -602,7 +620,7 @@ GUEST
     else
         bad "persist boot1: guest assertions failed (see $log1)"
     fi
-    assert_serial "$serial1" "mounted persistence" "USB_PERSIST_HOOK_SKIPPED"
+    assert_serial "$serial1" "mounted persistence" "USB_PERSIST_HOOK_SKIPPED" "CMDLINE_EXCLUDE: cifs"
     if grep -qF 'USB_PERSIST_COLD_FAIL' "$serial1"; then
         bad "persist boot1: legacy USB hook attempted to run"
     else

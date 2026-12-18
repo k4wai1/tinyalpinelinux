@@ -118,7 +118,7 @@ WORK="$SCRATCH/work"
 ISODIR="$WORK/iso"
 if [ -n "$ISO_NAME" ]; then
   case "$ISO_NAME" in
-    */*|..|.) ta_die "invalid --iso-name '$ISO_NAME' (no '/', no '..')" 2 ;;
+    ""|*/*|..|.|-*|*[[:space:]]*) ta_die "invalid --iso-name '$ISO_NAME' (no '/', no '..', no whitespace, no leading '-')" 2 ;;
   esac
   case "$ISO_NAME" in
     *.iso) ;;

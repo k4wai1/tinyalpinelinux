@@ -47,6 +47,9 @@ apply_cmdline_exclusions() {
     tokens=$(tr ' ' '\n' </proc/cmdline 2>/dev/null | grep '^tinyalpine\.exclude=' || true)
     [ -n "$tokens" ] || return 0
     old_ifs=$IFS
+    # Keep glob characters such as `snd*` literal; pathname expansion must not
+    # rewrite them against files in the current directory.
+    set -f
     for token in $tokens; do
         value=${token#tinyalpine.exclude=}
         IFS=,
@@ -64,6 +67,7 @@ apply_cmdline_exclusions() {
         done
         IFS=$old_ifs
     done
+    set +f
 }
 apply_cmdline_exclusions
 

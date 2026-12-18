@@ -304,11 +304,18 @@ jobs:
         run: |
           set -euo pipefail
           ISO="$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.iso"
+          MAN="$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.manifest.txt"
           test -s "$ISO"
+          test -s "$ISO.sha256"
+          (cd "$(dirname "$ISO")" && sha256sum -c "$(basename "$ISO").sha256")
+          # shellcheck source=kernel/lib/iso-check.sh
+          . kernel/lib/iso-check.sh
+          ta_iso_check_hybrid "$ISO" "$(stat -c %s "$ISO")"
+          grep -Eq '^mode[[:space:]]+medium$' "$MAN"
+          grep -Eq '^cmdline[[:space:]].*tinyalpine\.mode=server([[:space:]]|$)' "$MAN"
           xorriso -indev "$ISO" -report_el_torito plain | grep -E 'El Torito'
-          cat "$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.iso.sha256"
-          grep -E '^(kernel|extension|mode) ' \
-            "$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.manifest.txt"
+          cat "$ISO.sha256"
+          grep -E '^(kernel|extension|mode|cmdline) ' "$MAN"
 
       - name: Upload server ISO
         uses: actions/upload-artifact@v4

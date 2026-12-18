@@ -16,6 +16,7 @@
 #     (--core-dir DIR --desktop-dir DIR | --root-dir DIR | --root FILE) \
 #     [--mango FILE] [--overlay DIR] [--modules-dir DIR] \
 #     [--extension FILE]... [--extensions-dir DIR]... \
+#     [--iso-name FILE] [--cmdline-extra ARGS] \
 #     --out DIR [--scratch DIR] [--keep]
 #
 # Exit codes: 0 ok, 1 runtime error, 2 usage error.
@@ -161,7 +162,8 @@ while [ "$#" -gt 0 ]; do MODULES+=("$1"); shift; done
 
 APK_PKGS="bash squashfs-tools syslinux mtools dosfstools e2fsprogs xorriso grub grub-efi zstd cpio binutils file coreutils kmod"
 if ! command -v mksquashfs >/dev/null 2>&1 || ! command -v xorriso >/dev/null 2>&1 || \
-   ! command -v mkfs.vfat >/dev/null 2>&1; then
+   ! command -v mkfs.vfat >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1 || \
+   ! command -v strings >/dev/null 2>&1; then
     apk add --no-cache $APK_PKGS >/dev/null
 fi
 
@@ -183,7 +185,10 @@ verify_kernel_modules() {
     _config="$1"; _modules_dir="$2"
     [ -n "$_modules_dir" ] && [ -d "$_modules_dir" ] || return 0
     _mod_ver=$(find "$_modules_dir" -mindepth 1 -maxdepth 1 -type d -print -quit | sed 's#.*/##')
-    [ -n "$_mod_ver" ] || return 0
+    if [ -z "$_mod_ver" ]; then
+        echo "verify-kernel-modules: module directory $_modules_dir has no version tree" >&2
+        exit 1
+    fi
     _kernel_ver=$(kernel_release "$_config") || {
         echo "verify-kernel-modules: cannot read the kernel release from $_config" >&2
         exit 1
@@ -192,8 +197,15 @@ verify_kernel_modules() {
         echo "verify-kernel-modules: bzImage is '$_kernel_ver' but /lib/modules has '$_mod_ver'" >&2
         exit 1
     fi
-    _sample=$(find "$_modules_dir/$_mod_ver" -name '*.ko*' -print -quit 2>/dev/null)
-    if [ -n "$_sample" ]; then
+    _list="$W/verify-modules.list"
+    find "$_modules_dir/$_mod_ver" -type f -name '*.ko*' -print | sort > "$_list"
+    if [ ! -s "$_list" ]; then
+        echo "verify-kernel-modules: no .ko modules under $_modules_dir/$_mod_ver" >&2
+        exit 1
+    fi
+    _checked=0
+    while IFS= read -r _sample; do
+        [ -n "$_sample" ] || continue
         # Read the whole stream: an early-exit `grep -m1` closes the pipe and
         # under `pipefail` turns a successful match into SIGPIPE (exit 141).
         _vermagic=$( (zstd -dc "$_sample" 2>/dev/null || cat "$_sample") | \
@@ -215,10 +227,13 @@ verify_kernel_modules() {
         case "$_vermagic" in
             "$_mod_ver"*) ;;
             *) echo "verify-kernel-modules: vermagic '$_vermagic' does not match '$_mod_ver' ($_sample)" >&2
+               rm -f "$_list"
                exit 1 ;;
         esac
-    fi
-    echo "verify-kernel-modules: OK ($_mod_ver)"
+        _checked=$((_checked + 1))
+    done < "$_list"
+    rm -f "$_list"
+    echo "verify-kernel-modules: OK ($_mod_ver, $_checked modules checked)"
 }
 
 if [ -n "$KERNEL_TARBALL" ]; then

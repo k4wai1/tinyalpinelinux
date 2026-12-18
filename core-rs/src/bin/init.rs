@@ -732,6 +732,16 @@ fn lookup_persist_device(raw: &str) -> Option<String> {
         ("LABEL=", "/dev/disk/by-label", true),
     ] {
         if let Some(value) = raw.strip_prefix(prefix) {
+            // Empty or path-traversal specs must never resolve to a directory
+            // such as /dev/disk/by-uuid/ itself.
+            if value.is_empty()
+                || value == "."
+                || value == ".."
+                || value.contains('/')
+                || value.contains("..")
+            {
+                return None;
+            }
             let path = Path::new(dir).join(value);
             if let Ok(resolved) = fs::canonicalize(&path) {
                 return Some(resolved.to_string_lossy().into_owned());
@@ -1266,6 +1276,11 @@ mod tests {
         // A missing UUID warns and keeps the raw value (no panic).
         assert_eq!(resolve_persist_device("UUID=no-such-uuid"), "UUID=no-such-uuid");
         assert_eq!(resolve_persist_device("/dev/vda"), "/dev/vda");
+        // Empty or traversal specs must never resolve to a /dev/disk directory.
+        assert_eq!(lookup_persist_device("UUID="), None);
+        assert_eq!(lookup_persist_device("LABEL="), None);
+        assert_eq!(lookup_persist_device("UUID=.."), None);
+        assert_eq!(lookup_persist_device("LABEL=../etc"), None);
     }
 
     #[test]
