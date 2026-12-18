@@ -161,12 +161,13 @@ pub fn load_exclusions(root: &Path) -> Vec<String> {
 /// both become `snd_hda_intel`.
 pub fn normalize_name(raw: &str) -> String {
     let base = raw.trim().rsplit('/').next().unwrap_or(raw);
-    let base = base.strip_suffix(".zst").unwrap_or(base);
-    for suffix in [".ko", ".xz", ".gz"] {
-        if let Some(stripped) = base.strip_suffix(suffix) {
-            return stripped.replace('-', "_");
-        }
-    }
+    // Strip the compression suffix first, then the .ko extension
+    // (`snd.ko.zst`, `snd.ko.xz`, `snd.ko.gz`).
+    let base = [".zst", ".xz", ".gz"]
+        .iter()
+        .find_map(|suffix| base.strip_suffix(suffix))
+        .unwrap_or(base);
+    let base = base.strip_suffix(".ko").unwrap_or(base);
     base.replace('-', "_")
 }
 
@@ -223,14 +224,7 @@ pub fn module_present(root: &Path, name: &str) -> bool {
 
 /// `kernel/sound/core/snd.ko.zst` -> `snd`.
 fn module_stem(path: &str) -> String {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let base = base.strip_suffix(".zst").unwrap_or(base);
-    for suffix in [".ko", ".xz", ".gz"] {
-        if let Some(stripped) = base.strip_suffix(suffix) {
-            return stripped.replace('-', "_");
-        }
-    }
-    base.replace('-', "_")
+    normalize_name(path)
 }
 
 fn modules_dirs(root: &Path) -> Vec<PathBuf> {
@@ -323,6 +317,35 @@ pub fn plan(
     Ok(result)
 }
 
+/// Family prefixes of each class, used to find loaded modules when unloading.
+pub fn class_prefixes(class: Class) -> &'static [&'static str] {
+    match class {
+        Class::Audio => &["snd", "soundcore"],
+        Class::Docker => &[
+            "bridge", "veth", "nf_nat", "nf_conntrack", "xt_conntrack", "xt_MASQUERADE",
+            "overlay",
+        ],
+        Class::Bluetooth => &["bluetooth", "btusb", "hci", "btintel"],
+        Class::Camera => &["uvcvideo", "videodev", "videobuf2"],
+        Class::Cifs => &["cifs"],
+        Class::Nfs => &["nfs", "sunrpc"],
+    }
+}
+
+/// Loaded modules belonging to `class`, in reverse load order so that
+/// dependents are unloaded before the modules they depend on.
+pub fn unload_candidates(class: Class, loaded: &[String]) -> Vec<String> {
+    let prefixes = class_prefixes(class);
+    let mut out: Vec<String> = loaded
+        .iter()
+        .rev()
+        .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+        .cloned()
+        .collect();
+    out.dedup();
+    out
+}
+
 /// `modprobe-ta` argv for one module.
 pub fn load_argv(name: &str) -> Vec<String> {
     vec!["modprobe-ta".to_string(), normalize_name(name)]
@@ -380,6 +403,8 @@ mod tests {
     fn names_are_normalized() {
         assert_eq!(normalize_name("snd-hda-intel"), "snd_hda_intel");
         assert_eq!(normalize_name("kernel/sound/snd_hda_intel.ko.zst"), "snd_hda_intel");
+        assert_eq!(normalize_name("snd-hda-intel.ko.xz"), "snd_hda_intel");
+        assert_eq!(normalize_name("snd.ko.gz"), "snd");
         assert_eq!(normalize_name("xt_MASQUERADE"), "xt_MASQUERADE");
         assert_eq!(normalize_name("bridge.ko"), "bridge");
     }
@@ -425,6 +450,31 @@ mod tests {
     fn load_and_unload_argv_use_modprobe_ta() {
         assert_eq!(load_argv("snd-hda-intel"), args(&["modprobe-ta", "snd_hda_intel"]));
         assert_eq!(unload_argv("bridge"), args(&["modprobe-ta", "-r", "bridge"]));
+    }
+
+    #[test]
+    fn unload_candidates_reverse_load_order() {
+        let loaded = args(&[
+            "soundcore",
+            "snd",
+            "snd_pcm",
+            "snd_timer",
+            "snd_hda_core",
+            "snd_hda_intel",
+            "bridge",
+        ]);
+        assert_eq!(
+            unload_candidates(Class::Audio, &loaded),
+            vec![
+                "snd_hda_intel",
+                "snd_hda_core",
+                "snd_timer",
+                "snd_pcm",
+                "snd",
+                "soundcore"
+            ]
+        );
+        assert_eq!(unload_candidates(Class::Docker, &loaded), vec!["bridge"]);
     }
 
     #[test]

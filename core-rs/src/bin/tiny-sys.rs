@@ -3,9 +3,9 @@
 //!
 //! Safety rules baked into this tool:
 //!
-//! * `shutdown` and `reboot` **always** persist first by invoking
-//!   `tiny-persist save <dest>`; if persistence fails the power action is
-//!   aborted (fail-closed).
+//! * `shutdown` and `reboot` only persist first when `--save` is given (then
+//!   `tiny-persist save <dest>` runs and the power action is aborted if it
+//!   fails); without `--save` the power action runs directly.
 //! * A real power action additionally requires `--yes`. `--dry-run` only
 //!   prints the commands, so tests and audits can never power off the host.
 //! * Services are managed through `runit`'s `sv`, including Docker (mapped to
@@ -36,23 +36,49 @@ const RUN_SERVICE_DIR: &str = "/run/service";
 const ETC_SERVICE_DIR: &str = "/etc/service";
 
 #[derive(Debug)]
-struct SysError(String);
+struct SysError {
+    message: String,
+    code: Option<i32>,
+}
 
 impl SysError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    fn coded(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: Some(code),
+        }
+    }
+}
+
+/// Error carrying an explicit exit code (e.g. 3 when a module is excluded).
+#[derive(Debug)]
+struct CodedError {
+    code: i32,
+    message: String,
+}
+
+impl fmt::Display for CodedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
 impl fmt::Display for SysError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl From<io::Error> for SysError {
     fn from(error: io::Error) -> Self {
-        Self(error.to_string())
+        Self::new(error.to_string())
     }
 }
 
@@ -485,6 +511,41 @@ fn write_exclusions(entries: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Prefixes of each class, so `mod list` shows a class as excluded when any of
+/// its modules (e.g. `snd*` for audio) is excluded.
+const CLASS_PREFIXES: &[(&str, &[&str])] = &[
+    ("audio", &["snd", "soundcore"]),
+    ("docker", &["bridge", "veth", "nf_nat", "xt_", "overlay"]),
+    ("bluetooth", &["bluetooth", "btusb"]),
+    ("camera", &["uvcvideo"]),
+    ("cifs", &["cifs"]),
+    ("nfs", &["nfs"]),
+];
+
+/// Entries to write for `mod exclude <target>`: a class expands to its core
+/// modules (a bare class name would never match a module), a module stays as is.
+fn exclusion_entries_for(target: &str) -> Vec<String> {
+    if let Some(class) = CLASS_PREFIXES.iter().find(|(name, _)| *name == target) {
+        return class.1.iter().map(|prefix| (*prefix).to_string()).collect();
+    }
+    vec![normalize_module(target)]
+}
+
+fn class_is_excluded(class: &str, exclusions: &[String]) -> bool {
+    let prefixes = CLASS_PREFIXES
+        .iter()
+        .find(|(name, _)| *name == class)
+        .map(|(_, prefixes)| *prefixes)
+        .unwrap_or(&[]);
+    prefixes.iter().any(|prefix| {
+        let prefix = prefix.trim_end_matches('_');
+        exclusions.iter().any(|entry| {
+            let entry = entry.trim_end_matches('*').trim_end_matches('_');
+            entry == prefix || entry.starts_with(&format!("{prefix}_")) || prefix.starts_with(entry)
+        })
+    })
+}
+
 fn cmd_mod(cli: &Cli) -> Result<()> {
     let action = cli
         .positionals
@@ -495,10 +556,8 @@ fn cmd_mod(cli: &Cli) -> Result<()> {
         "list" => {
             let exclusions = read_exclusions();
             let loaded = fs::read_to_string(PROC_MODULES).unwrap_or_default();
-            for class in [
-                "audio", "docker", "bluetooth", "camera", "cifs", "nfs",
-            ] {
-                let excluded = exclusions.iter().any(|entry| entry.starts_with(class));
+            for class in ["audio", "docker", "bluetooth", "camera", "cifs", "nfs"] {
+                let excluded = class_is_excluded(class, &exclusions);
                 println!(
                     "{class:<10} {}",
                     if excluded { "excluido" } else { "disponible" }
@@ -519,13 +578,15 @@ fn cmd_mod(cli: &Cli) -> Result<()> {
             match action {
                 "exclude" => {
                     let mut entries = read_exclusions();
-                    let normalized = normalize_module(target);
-                    if !entries.iter().any(|entry| entry == &normalized) {
-                        entries.push(normalized.clone());
-                        entries.sort();
-                        write_exclusions(&entries)?;
+                    for normalized in exclusion_entries_for(target) {
+                        if !entries.iter().any(|entry| entry == &normalized) {
+                            entries.push(normalized.clone());
+                            println!("excluido: {normalized}");
+                        }
                     }
-                    println!("excluido: {normalized}");
+                    entries.sort();
+                    entries.dedup();
+                    write_exclusions(&entries)?;
                     Ok(())
                 }
                 "include" => {
@@ -553,10 +614,11 @@ fn cmd_mod(cli: &Cli) -> Result<()> {
                     if status.success() {
                         Ok(())
                     } else {
-                        Err(SysError::new(format!(
-                            "no se pudo cargar {target} (código {})",
-                            status.code().unwrap_or(1)
-                        )))
+                        let code = status.code().unwrap_or(1);
+                        Err(SysError::coded(
+                            code,
+                            format!("no se pudo cargar {target} (código {code})"),
+                        ))
                     }
                 }
                 _ => {
@@ -571,10 +633,11 @@ fn cmd_mod(cli: &Cli) -> Result<()> {
                     if status.success() {
                         Ok(())
                     } else {
-                        Err(SysError::new(format!(
-                            "no se pudo descargar {target} (código {})",
-                            status.code().unwrap_or(1)
-                        )))
+                        let code = status.code().unwrap_or(1);
+                        Err(SysError::coded(
+                            code,
+                            format!("no se pudo descargar {target} (código {code})"),
+                        ))
                     }
                 }
             }
@@ -610,16 +673,34 @@ fn cmd_zram_resize(cli: &Cli) -> Result<()> {
     let device = active_zram()
         .ok_or_else(|| SysError::new("no hay dispositivo zram activo"))?;
     let path = format!("{ZRAM_BLOCK_DIR}/{device}/disksize");
-    if cli.dry_run {
-        println!("$ echo $(({size_mb} * 1024 * 1024)) > {path}");
-        println!("$ swapon --discard {device} (si procede)");
-        return Ok(());
-    }
     let bytes = size_mb
         .checked_mul(1024 * 1024)
         .ok_or_else(|| SysError::new("tamaño demasiado grande"))?;
-    fs::write(&path, bytes.to_string())
-        .map_err(|error| SysError::new(format!("no se pudo escribir {path}: {error}")))?;
+    let is_swap = parse_zram_swaps(&fs::read_to_string(PROC_SWAPS).unwrap_or_default())
+        .iter()
+        .any(|name| name == &device);
+    if cli.dry_run {
+        if is_swap {
+            println!("$ swapoff /dev/{device}");
+        }
+        println!("$ echo {bytes} > {path}");
+        if is_swap {
+            println!("$ swapon /dev/{device}");
+        }
+        return Ok(());
+    }
+    // A zram device in use as swap cannot be resized in place: swapoff first
+    // (freeing its pages back to RAM), resize, then swapon again.
+    let swap_argv = |action: &str| vec![action.to_string(), format!("/dev/{device}")];
+    if is_swap {
+        run_argv(&swap_argv("swapoff"), false)?;
+    }
+    let result = fs::write(&path, bytes.to_string())
+        .map_err(|error| SysError::new(format!("no se pudo escribir {path}: {error}")));
+    if is_swap {
+        run_argv(&swap_argv("swapon"), false)?;
+    }
+    result?;
     println!("{device}: redimensionado a {size_mb} MB");
     Ok(())
 }
@@ -631,7 +712,18 @@ fn cmd_status(cli: &Cli) -> Result<()> {
     let cpu_text = fs::read_to_string(PROC_CPUINFO).unwrap_or_default();
     let (cpu_model, cores) = cpu_summary(&cpu_text);
     let swaps = fs::read_to_string(PROC_SWAPS).unwrap_or_default();
-    let zram_devices = parse_zram_swaps(&swaps);
+    let zram_devices = {
+        let mut names = parse_zram_swaps(&swaps);
+        for name in zram_device_names() {
+            let status = zram_status_for(&name);
+            let configured = status.disksize.map(|size| size > 0).unwrap_or(false);
+            if configured && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+    };
     let loaded_text = fs::read_to_string(PROC_MODULES).unwrap_or_default();
     let loaded: Vec<String> = loaded_text
         .lines()
@@ -647,13 +739,20 @@ fn cmd_status(cli: &Cli) -> Result<()> {
     let services = parse_sv_status(&sv_text);
 
     if cli.positionals.iter().any(|arg| arg == "--json") {
+        let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
         let json_modules: Vec<String> =
-            loaded.iter().map(|name| format!("\"{name}\"")).collect();
+            loaded.iter().map(|name| format!("\"{}\"", escape(name))).collect();
         let json_zram: Vec<String> =
-            zram_devices.iter().map(|name| format!("\"{name}\"")).collect();
+            zram_devices.iter().map(|name| format!("\"{}\"", escape(name))).collect();
         let json_services: Vec<String> = services
             .iter()
-            .map(|(name, state)| format!("{{\"name\":\"{name}\",\"state\":\"{state}\"}}"))
+            .map(|(name, state)| {
+                format!(
+                    "{{\"name\":\"{}\",\"state\":\"{}\"}}",
+                    escape(name),
+                    escape(state)
+                )
+            })
             .collect();
         println!(
             "{{\"mem_total_kb\":{},\"mem_available_kb\":{},\"slab_kb\":{},\"anon_pages_kb\":{},\"vmrss_kb\":{},\"zram\":[{}],\"cpus\":{},\"cpu_model\":{},\"services\":[{}],\"modules\":[{}]}}",
@@ -661,11 +760,11 @@ fn cmd_status(cli: &Cli) -> Result<()> {
             kb("MemAvailable"),
             kb("Slab"),
             kb("AnonPages"),
-            kb("VmallocUsed"),
+            process_rss(),
             json_zram.join(","),
             cores,
             cpu_model
-                .map(|model| format!("\"{model}\""))
+                .map(|model| format!("\"{}\"", escape(&model)))
                 .unwrap_or_else(|| "null".to_string()),
             json_services.join(","),
             json_modules.join(",")
@@ -1261,6 +1360,9 @@ const EXIT_USAGE: i32 = 2;
 const EXIT_UNAVAILABLE: i32 = 3;
 
 fn exit_code_for(error: &SysError) -> i32 {
+    if let Some(code) = error.code {
+        return code;
+    }
     let text = error.to_string();
     if text.starts_with("subcomando desconocido")
         || text.contains("requiere")

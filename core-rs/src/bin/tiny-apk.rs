@@ -1972,8 +1972,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut ops = SystemMountOps;
     let probe = ProcMounts;
     let mut session = SharedSession::new(DEFAULT_REFS);
-    let outcome = session.run(&mut ops, &probe, &plan)?;
+    // Load the on-demand modules before the program starts, not after it ends.
     trigger_modules_for_program(&plan.command[0]);
+    let outcome = session.run(&mut ops, &probe, &plan)?;
     let code = propagated_exit_code(outcome.exit_code);
     if code != 0 {
         std::process::exit(code);

@@ -149,8 +149,8 @@ fn trigger(class: Class, unload: bool, dry_run: bool) -> i32 {
     }
     if unload {
         let mut code = EXIT_OK;
-        for name in plan.already.iter().rev() {
-            let rc = run_modprobe(&module::unload_argv(name), dry_run);
+        for name in module::unload_candidates(class, &loaded) {
+            let rc = run_modprobe(&module::unload_argv(&name), dry_run);
             if rc != EXIT_OK {
                 code = rc;
             }

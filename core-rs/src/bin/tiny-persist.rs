@@ -263,6 +263,13 @@ fn normalize_rel_path(input: &str) -> Result<String> {
             "path is part of the immutable system tree: {text:?}"
         )));
     }
+    // Hard denylist entries (etc/ld.so.preload) are rejected here too, so a
+    // config/list/add can never even store them.
+    if is_excluded(&text) {
+        return Err(PersistError::new(format!(
+            "path is always excluded from persistence: {text:?}"
+        )));
+    }
     Ok(text)
 }
 
