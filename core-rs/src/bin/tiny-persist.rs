@@ -101,23 +101,50 @@ const PROTECTED_ROOTS: &[&str] = &[
 ];
 
 #[derive(Debug)]
-struct PersistError(String);
+struct PersistError {
+    code: i32,
+    message: String,
+}
 
 impl PersistError {
     fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
+        Self {
+            code: 1,
+            message: msg.into(),
+        }
+    }
+
+    /// Invalid CLI usage or arguments (exit code 2).
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: msg.into(),
+        }
+    }
+
+    /// Policy/security refusal: hard denylist, path traversal, symlink
+    /// TOCTOU, excluded domain or tampered manifest (exit code 3).
+    fn policy(msg: impl Into<String>) -> Self {
+        Self {
+            code: 3,
+            message: msg.into(),
+        }
+    }
+
+    fn code(&self) -> i32 {
+        self.code
     }
 }
 
 impl fmt::Display for PersistError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl From<io::Error> for PersistError {
     fn from(e: io::Error) -> Self {
-        Self(e.to_string())
+        Self::new(e.to_string())
     }
 }
 
@@ -250,23 +277,23 @@ impl PersistConfig {
 fn normalize_rel_path(input: &str) -> Result<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(PersistError::new("empty path"));
+        return Err(PersistError::usage("empty path"));
     }
     let stripped = trimmed.trim_start_matches('/');
-    let rel = sanitize_rel(stripped).map_err(PersistError::new)?;
+    let rel = sanitize_rel(stripped).map_err(PersistError::policy)?;
     let text = rel.to_string_lossy().into_owned();
     if PROTECTED_ROOTS
         .iter()
         .any(|root| path_matches(&text, root))
     {
-        return Err(PersistError::new(format!(
+        return Err(PersistError::policy(format!(
             "path is part of the immutable system tree: {text:?}"
         )));
     }
     // Hard denylist entries (etc/ld.so.preload) are rejected here too, so a
     // config/list/add can never even store them.
     if is_excluded(&text) {
-        return Err(PersistError::new(format!(
+        return Err(PersistError::policy(format!(
             "path is always excluded from persistence: {text:?}"
         )));
     }
@@ -395,17 +422,19 @@ fn sanitize_rel(rel: &str) -> std::result::Result<PathBuf, String> {
 /// hard denylist. In particular `etc/ld.so.preload` is listed in
 /// [`EXCLUDED_PATHS`], so a tampered `MANIFEST` cannot inject a dynamic loader
 /// preload list even though `/etc` itself is mutable.
-fn validate_mutable_rel(rel: &str, config: &PersistConfig) -> std::result::Result<PathBuf, String> {
-    let rel = sanitize_rel(rel)?;
+fn validate_mutable_rel(rel: &str, config: &PersistConfig) -> Result<PathBuf> {
+    let rel = sanitize_rel(rel).map_err(PersistError::policy)?;
     let text = rel.to_string_lossy();
     if !is_mutable_with(&text, config) {
-        return Err(format!(
+        return Err(PersistError::policy(format!(
             "manifest path outside mutable domain ({}): {text:?}",
             effective_roots(config).join(", ")
-        ));
+        )));
     }
     if is_excluded(&text) || config.excludes(&text) {
-        return Err(format!("manifest path in excluded domain: {text:?}"));
+        return Err(PersistError::policy(format!(
+            "manifest path in excluded domain: {text:?}"
+        )));
     }
     Ok(rel)
 }
@@ -426,26 +455,29 @@ fn last_os_error(context: &str, path: &Path) -> String {
 /// `O_NOFOLLOW`, closing the previous check-then-use window. The returned
 /// directory handle is what the `*at` operations below act on, so a parent
 /// cannot be swapped between validation and use.
-fn open_parent_dir(target: &Path) -> std::result::Result<(fs::File, CString), String> {
+fn open_parent_dir(target: &Path) -> Result<(fs::File, CString)> {
     let mut components: Vec<&OsStr> = Vec::new();
     for component in target.components() {
         match component {
             Component::RootDir => {}
             Component::Normal(part) => components.push(part),
             _ => {
-                return Err(format!(
+                return Err(PersistError::policy(format!(
                     "unsupported component in target path {}",
                     target.display()
-                ));
+                )));
             }
         }
     }
     if components.is_empty() {
-        return Err(format!("target path has no name: {}", target.display()));
+        return Err(PersistError::policy(format!(
+            "target path has no name: {}",
+            target.display()
+        )));
     }
-    let mut dir = fs::File::open("/").map_err(|e| format!("cannot open /: {e}"))?;
+    let mut dir = fs::File::open("/").map_err(|e| PersistError::new(format!("cannot open /: {e}")))?;
     for part in &components[..components.len() - 1] {
-        let name = cstring(part)?;
+        let name = cstring(part).map_err(PersistError::policy)?;
         let fd = unsafe {
             libc::openat(
                 dir.as_raw_fd(),
@@ -454,15 +486,15 @@ fn open_parent_dir(target: &Path) -> std::result::Result<(fs::File, CString), St
             )
         };
         if fd < 0 {
-            return Err(format!(
+            return Err(PersistError::policy(format!(
                 "refusing to write through symlinked or non-directory parent {}: {}",
                 part.to_string_lossy(),
                 io::Error::last_os_error()
-            ));
+            )));
         }
         dir = unsafe { fs::File::from_raw_fd(fd) };
     }
-    let final_name = cstring(components[components.len() - 1])?;
+    let final_name = cstring(components[components.len() - 1]).map_err(PersistError::policy)?;
     Ok((dir, final_name))
 }
 
@@ -712,7 +744,7 @@ fn parse_manifest(text: &str, config: &PersistConfig) -> std::result::Result<Vec
             }
             _ => return Err(format!("unknown record at line {}", index + 2)),
         };
-        validate_mutable_rel(&entry.rel, config)?;
+        validate_mutable_rel(&entry.rel, config).map_err(|e| e.message)?;
         entries.push(entry);
     }
     Ok(entries)
@@ -803,7 +835,7 @@ fn verify_generation(gen: &Path, config: &PersistConfig) -> Result<usize> {
     let manifest_path = gen.join(MANIFEST_FILE);
     let text = fs::read_to_string(&manifest_path)
         .map_err(|e| PersistError::new(format!("cannot read {}: {e}", manifest_path.display())))?;
-    let entries = parse_manifest(&text, config).map_err(PersistError::new)?;
+    let entries = parse_manifest(&text, config).map_err(PersistError::policy)?;
     let data_root = gen.join(DATA_DIR);
     let mut verified = 0usize;
     for entry in &entries {
@@ -814,7 +846,7 @@ fn verify_generation(gen: &Path, config: &PersistConfig) -> Result<usize> {
         let meta = fs::symlink_metadata(&stored)
             .map_err(|e| PersistError::new(format!("missing stored file {}: {e}", stored.display())))?;
         if !meta.file_type().is_file() {
-            return Err(PersistError::new(format!(
+            return Err(PersistError::policy(format!(
                 "stored file is not a regular file: {}",
                 stored.display()
             )));
@@ -832,7 +864,7 @@ fn verify_generation(gen: &Path, config: &PersistConfig) -> Result<usize> {
             hash = fnv_update(hash, &buffer[..read]);
         }
         if size != entry.size || hash != entry.hash {
-            return Err(PersistError::new(format!(
+            return Err(PersistError::policy(format!(
                 "verification failed for {}: expected {} bytes / {:016x}, got {} / {:016x}",
                 entry.rel, entry.size, entry.hash, size, hash
             )));
@@ -959,9 +991,9 @@ fn install_dirs(entries: &[Entry], config: &PersistConfig) -> Result<Summary> {
     let mut dirs: Vec<&Entry> = entries.iter().filter(|e| e.kind == Kind::Dir).collect();
     dirs.sort_by_key(|e| e.rel.len());
     for entry in dirs {
-        let rel = validate_mutable_rel(&entry.rel, config).map_err(PersistError::new)?;
+        let rel = validate_mutable_rel(&entry.rel, config)?;
         let target = Path::new("/").join(&rel);
-        let (parent, name) = open_parent_dir(&target).map_err(PersistError::new)?;
+        let (parent, name) = open_parent_dir(&target)?;
         let mode = entry.mode & 0o7777;
         let rc = unsafe {
             libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode as libc::mode_t)
@@ -992,11 +1024,11 @@ fn install_files(gen: &Path, entries: &[Entry], config: &PersistConfig) -> Resul
     let data_root = gen.join(DATA_DIR);
     let mut summary = Summary::default();
     for entry in entries.iter().filter(|e| e.kind == Kind::File) {
-        let rel = validate_mutable_rel(&entry.rel, config).map_err(PersistError::new)?;
+        let rel = validate_mutable_rel(&entry.rel, config)?;
         let target = Path::new("/").join(&rel);
-        let (parent, final_name) = open_parent_dir(&target).map_err(PersistError::new)?;
+        let (parent, final_name) = open_parent_dir(&target)?;
         if existing_entry_is_dir(&parent, &final_name)? {
-            return Err(PersistError::new(format!(
+            return Err(PersistError::policy(format!(
                 "refusing to overwrite directory {} with a file",
                 target.display()
             )));
@@ -1083,27 +1115,27 @@ fn install_files(gen: &Path, entries: &[Entry], config: &PersistConfig) -> Resul
 fn install_links(entries: &[Entry], config: &PersistConfig) -> Result<Summary> {
     let mut summary = Summary::default();
     for entry in entries.iter().filter(|e| e.kind == Kind::Symlink) {
-        let rel = validate_mutable_rel(&entry.rel, config).map_err(PersistError::new)?;
+        let rel = validate_mutable_rel(&entry.rel, config)?;
         let target_path = Path::new("/").join(&rel);
-        let (parent, name) = open_parent_dir(&target_path).map_err(PersistError::new)?;
+        let (parent, name) = open_parent_dir(&target_path)?;
         let link_target = match entry.target.as_deref() {
             Some(t) if !t.is_empty() && !has_control_chars(t) => t,
             _ => {
-                return Err(PersistError::new(format!(
+                return Err(PersistError::policy(format!(
                     "unsafe symlink target for {}",
                     entry.rel
                 )));
             }
         };
         if existing_entry_is_dir(&parent, &name)? {
-            return Err(PersistError::new(format!(
+            return Err(PersistError::policy(format!(
                 "refusing to replace directory {} with a symlink",
                 target_path.display()
             )));
         }
         unlinkat_entry(&parent, &name)?;
         let link_c = CString::new(link_target.as_bytes())
-            .map_err(|_| PersistError::new(format!("unsafe symlink target for {}", entry.rel)))?;
+            .map_err(|_| PersistError::policy(format!("unsafe symlink target for {}", entry.rel)))?;
         let rc = unsafe {
             libc::symlinkat(link_c.as_ptr(), parent.as_raw_fd(), name.as_ptr())
         };
@@ -1133,7 +1165,7 @@ fn diff(root: &Path, dest: &Path, config: &PersistConfig) -> Result<()> {
     let name = read_current(&base)?;
     let gen = base.join(&name);
     let text = fs::read_to_string(gen.join(MANIFEST_FILE))?;
-    let saved = parse_manifest(&text, config).map_err(PersistError::new)?;
+    let saved = parse_manifest(&text, config).map_err(PersistError::policy)?;
 
     let mut live: Vec<Entry> = Vec::new();
     for base_rel in effective_roots(config) {
@@ -1248,7 +1280,7 @@ fn restore(dest: &Path, config: &PersistConfig) -> Result<()> {
     let gen = base.join(&name);
     let verified = verify_generation(&gen, config)?;
     let text = fs::read_to_string(gen.join(MANIFEST_FILE))?;
-    let entries = parse_manifest(&text, config).map_err(PersistError::new)?;
+    let entries = parse_manifest(&text, config).map_err(PersistError::policy)?;
     let dirs = install_dirs(&entries, config)?;
     let files = install_files(&gen, &entries, config)?;
     let links = install_links(&entries, config)?;
@@ -1294,7 +1326,11 @@ fn usage_text() -> &'static str {
      /etc/tinyalpine/persist.conf y guarda líneas 'include|exclude <ruta>';\n\
      /etc/tinyalpine/persist.list añade rutas a persistir. Restaurar rechaza\n\
      symlinks intermedios (O_NOFOLLOW padre a padre) y rutas peligrosas como\n\
-     etc/ld.so.preload."
+     etc/ld.so.preload.\n\
+     \n\
+     Códigos de salida: 0 OK, 1 error genérico/E-S, 2 uso o argumentos\n\
+     inválidos, 3 rechazo de política/seguridad (ld.so.preload, symlink\n\
+     TOCTOU, traversal o manifiesto manipulado)."
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1320,7 +1356,7 @@ fn extract_config(args: &[String]) -> Result<(PathBuf, Vec<String>)> {
             index += 1;
             let value = args
                 .get(index)
-                .ok_or_else(|| PersistError::new("--config requires a path"))?;
+                .ok_or_else(|| PersistError::usage("--config requires a path"))?;
             config = PathBuf::from(value);
         } else {
             rest.push(args[index].clone());
@@ -1338,75 +1374,75 @@ fn parse_command(args: &[String]) -> Result<Command> {
     match name {
         "list" | "ls" => {
             if !rest.is_empty() {
-                return Err(PersistError::new("list takes no arguments"));
+                return Err(PersistError::usage("list takes no arguments"));
             }
             Ok(Command::List)
         }
         "add" => {
             let path = rest
                 .first()
-                .ok_or_else(|| PersistError::new("add requires a path"))?;
+                .ok_or_else(|| PersistError::usage("add requires a path"))?;
             if rest.len() != 1 {
-                return Err(PersistError::new("add takes exactly one path"));
+                return Err(PersistError::usage("add takes exactly one path"));
             }
             Ok(Command::Add(path.clone()))
         }
         "remove" | "rm" | "del" => {
             let path = rest
                 .first()
-                .ok_or_else(|| PersistError::new("remove requires a path"))?;
+                .ok_or_else(|| PersistError::usage("remove requires a path"))?;
             if rest.len() != 1 {
-                return Err(PersistError::new("remove takes exactly one path"));
+                return Err(PersistError::usage("remove takes exactly one path"));
             }
             Ok(Command::Remove(path.clone()))
         }
         "save" | "backup" => {
             let dest = rest
                 .first()
-                .ok_or_else(|| PersistError::new("save requires a destination"))?;
+                .ok_or_else(|| PersistError::usage("save requires a destination"))?;
             if rest.len() != 1 {
-                return Err(PersistError::new("save takes exactly one destination"));
+                return Err(PersistError::usage("save takes exactly one destination"));
             }
             Ok(Command::Save(PathBuf::from(dest)))
         }
         "restore" => {
             let dest = rest
                 .first()
-                .ok_or_else(|| PersistError::new("restore requires a destination"))?;
+                .ok_or_else(|| PersistError::usage("restore requires a destination"))?;
             if rest.len() != 1 {
-                return Err(PersistError::new("restore takes exactly one destination"));
+                return Err(PersistError::usage("restore takes exactly one destination"));
             }
             Ok(Command::Restore(PathBuf::from(dest)))
         }
         "diff" => {
             let dest = rest
                 .first()
-                .ok_or_else(|| PersistError::new("diff requires a destination"))?;
+                .ok_or_else(|| PersistError::usage("diff requires a destination"))?;
             if rest.len() != 1 {
-                return Err(PersistError::new("diff takes exactly one destination"));
+                return Err(PersistError::usage("diff takes exactly one destination"));
             }
             Ok(Command::Diff(PathBuf::from(dest)))
         }
         "tui" | "interactive" => {
             if rest.len() > 1 {
-                return Err(PersistError::new("tui takes at most one destination"));
+                return Err(PersistError::usage("tui takes at most one destination"));
             }
             Ok(Command::Tui(rest.first().map(PathBuf::from)))
         }
         "-h" | "--help" | "help" => Ok(Command::Help),
-        other => Err(PersistError::new(format!("unknown command: {other}"))),
+        other => Err(PersistError::usage(format!("unknown command: {other}"))),
     }
 }
 
 fn add_path(config: &mut PersistConfig, input: &str) -> Result<String> {
     let rel = normalize_rel_path(input)?;
     if is_excluded(&rel) {
-        return Err(PersistError::new(format!(
+        return Err(PersistError::policy(format!(
             "path is always excluded: {rel:?}"
         )));
     }
     if config.excludes(&rel) {
-        return Err(PersistError::new(format!(
+        return Err(PersistError::policy(format!(
             "path is excluded by the config: {rel:?}"
         )));
     }
@@ -1954,7 +1990,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if let Err(error) = dispatch(&args) {
         eprintln!("tiny-persist: {error}");
-        std::process::exit(1);
+        std::process::exit(error.code());
     }
 }
 
@@ -2229,11 +2265,51 @@ exclude var/log
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let target = link.join("child");
         let error = open_parent_dir(&target).unwrap_err();
+        assert_eq!(error.code(), 3, "symlink TOCTOU must be a policy refusal");
         assert!(
-            error.contains("symlinked"),
+            error.to_string().contains("symlinked"),
             "unexpected error for {target:?}: {error}"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exit_code_contract_is_0_1_2_3() {
+        // 1: generic / I/O errors.
+        assert_eq!(PersistError::new("boom").code(), 1);
+        assert_eq!(
+            PersistError::from(io::Error::new(io::ErrorKind::NotFound, "gone")).code(),
+            1
+        );
+        // 2: invalid usage or arguments.
+        assert_eq!(
+            dispatch(&["frobnicate".to_string()]).unwrap_err().code(),
+            2
+        );
+        assert_eq!(dispatch(&["save".to_string()]).unwrap_err().code(), 2);
+        assert_eq!(
+            dispatch(&["list".to_string(), "extra".to_string()])
+                .unwrap_err()
+                .code(),
+            2
+        );
+        assert_eq!(
+            extract_config(&["--config".to_string()]).unwrap_err().code(),
+            2
+        );
+        assert_eq!(
+            parse_command(&["--config".to_string()]).unwrap_err().code(),
+            2
+        );
+        // 3: policy / security refusals.
+        let mut config = default_config();
+        assert_eq!(add_path(&mut config, "/etc/ld.so.preload").unwrap_err().code(), 3);
+        assert_eq!(normalize_rel_path("etc/ld.so.preload").unwrap_err().code(), 3);
+        assert_eq!(normalize_rel_path("../../etc/passwd").unwrap_err().code(), 3);
+        assert_eq!(normalize_rel_path("/bin/sh").unwrap_err().code(), 3);
+        let manifest = format!("{MANIFEST_HEADER}\nD\t755\tetc/ld.so.preload\n");
+        let parsed = parse_manifest(&manifest, &config).map_err(PersistError::policy);
+        assert_eq!(parsed.unwrap_err().code(), 3);
     }
 
     #[test]

@@ -89,6 +89,7 @@ struct Cli {
     dry_run: bool,
     yes: bool,
     save: bool,
+    json: bool,
     persist_dest: PathBuf,
     positionals: Vec<String>,
 }
@@ -98,6 +99,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         dry_run: false,
         yes: false,
         save: false,
+        json: false,
         persist_dest: env::var_os("TINYALPINE_PERSIST_DEST")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_PERSIST_DEST)),
@@ -109,6 +111,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
             "--dry-run" | "-n" => cli.dry_run = true,
             "--yes" | "-y" => cli.yes = true,
             "--save" => cli.save = true,
+            "--json" => cli.json = true,
             "--persist-dest" => {
                 index += 1;
                 cli.persist_dest = PathBuf::from(
@@ -450,15 +453,29 @@ fn cpu_summary(text: &str) -> (Option<String>, usize) {
     (model, cores)
 }
 
-/// Active runit services: `NAME: run: SCRIPT (pid N) Xs` lines from `sv`.
+/// Active runit services: `run|down|finish|fail: /path/to/service: ...` lines
+/// from `sv status <service dir>`.
 fn parse_sv_status(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let Some((name, rest)) = line.split_once(": ") else {
+        let line = line.trim();
+        let Some((state, rest)) = line.split_once(": ") else {
             continue;
         };
-        let state = rest.split_whitespace().next().unwrap_or("").to_string();
-        out.push((name.trim().to_string(), state));
+        let path = match rest.split_once(": ") {
+            Some((path, _)) => path.trim(),
+            None => rest.trim_end_matches(':').trim(),
+        };
+        if path.is_empty()
+            || !matches!(state, "run" | "down" | "finish" | "fail" | "restart")
+        {
+            continue;
+        }
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or(path);
+        out.push((name.to_string(), state.trim().to_string()));
     }
     out
 }
@@ -515,20 +532,63 @@ fn write_exclusions(entries: &[String]) -> Result<()> {
 /// its modules (e.g. `snd*` for audio) is excluded.
 const CLASS_PREFIXES: &[(&str, &[&str])] = &[
     ("audio", &["snd", "soundcore"]),
-    ("docker", &["bridge", "veth", "nf_nat", "xt_", "overlay"]),
-    ("bluetooth", &["bluetooth", "btusb"]),
-    ("camera", &["uvcvideo"]),
+    ("docker", &["bridge", "veth", "nf_", "xt_", "overlay"]),
+    ("bluetooth", &["bluetooth", "btusb", "hci", "btintel"]),
+    ("camera", &["uvcvideo", "videodev", "videobuf2"]),
     ("cifs", &["cifs"]),
-    ("nfs", &["nfs"]),
+    ("nfs", &["nfs", "sunrpc"]),
 ];
 
-/// Entries to write for `mod exclude <target>`: a class expands to its core
-/// modules (a bare class name would never match a module), a module stays as is.
+/// Patterns written for `mod exclude <class>`: wildcards make sure every
+/// module of the family (including hardware drivers) is covered.
+const CLASS_EXCLUSION_ENTRIES: &[(&str, &[&str])] = &[
+    ("audio", &["snd*", "soundcore"]),
+    ("docker", &["bridge", "veth", "nf_*", "xt_*", "overlay"]),
+    ("bluetooth", &["bluetooth*", "btusb", "hci*", "btintel"]),
+    ("camera", &["uvcvideo", "videodev*", "videobuf2*"]),
+    ("cifs", &["cifs"]),
+    ("nfs", &["nfs*", "sunrpc*"]),
+];
+
+/// Entries to write for `mod exclude <target>`: a class expands to its module
+/// families, a module stays as is.
 fn exclusion_entries_for(target: &str) -> Vec<String> {
-    if let Some(class) = CLASS_PREFIXES.iter().find(|(name, _)| *name == target) {
-        return class.1.iter().map(|prefix| (*prefix).to_string()).collect();
+    let target = target.trim();
+    if let Some((_, entries)) = CLASS_EXCLUSION_ENTRIES
+        .iter()
+        .find(|(name, _)| *name == target)
+    {
+        return entries.iter().map(|entry| (*entry).to_string()).collect();
     }
     vec![normalize_module(target)]
+}
+
+fn entry_module_name(entry: &str) -> String {
+    let base = entry.trim();
+    let base = base.strip_prefix("blacklist ").unwrap_or(base).trim();
+    let base = base.strip_suffix('*').unwrap_or(base);
+    normalize_module(base)
+}
+
+/// Does exclusion `entry` refer to `target` (module or class) so `mod include`
+/// must drop it? Remembering the old non-wildcard entries keeps upgrades clean.
+fn include_removes(entry: &str, target: &str) -> bool {
+    let target = target.trim();
+    if let Some((_, prefixes)) = CLASS_PREFIXES.iter().find(|(name, _)| *name == target) {
+        let name = entry_module_name(entry);
+        return prefixes.iter().any(|prefix| {
+            let prefix = prefix.trim_end_matches('_');
+            name == prefix || name.starts_with(prefix)
+        });
+    }
+    let normalized = normalize_module(target);
+    let base = entry.trim().strip_prefix("blacklist ").unwrap_or(entry).trim();
+    if let Some(prefix) = base.strip_suffix('*') {
+        let prefix = normalize_module(prefix);
+        normalized.starts_with(&prefix)
+    } else {
+        normalize_module(base) == normalized
+    }
 }
 
 fn class_is_excluded(class: &str, exclusions: &[String]) -> bool {
@@ -590,56 +650,51 @@ fn cmd_mod(cli: &Cli) -> Result<()> {
                     Ok(())
                 }
                 "include" => {
-                    let normalized = normalize_module(target);
-                    let mut entries = read_exclusions();
-                    let before = entries.len();
-                    entries.retain(|entry| entry != &normalized);
-                    if entries.len() != before {
-                        write_exclusions(&entries)?;
-                        println!("incluido: {normalized}");
+                    let entries = read_exclusions();
+                    let remaining: Vec<String> = entries
+                        .iter()
+                        .filter(|entry| !include_removes(entry, target))
+                        .cloned()
+                        .collect();
+                    let label = if CLASS_PREFIXES.iter().any(|(name, _)| *name == target.trim()) {
+                        target.trim().to_string()
                     } else {
-                        println!("no estaba excluido: {normalized}");
+                        normalize_module(target)
+                    };
+                    if remaining.len() != entries.len() {
+                        write_exclusions(&remaining)?;
+                        println!("incluido: {label}");
+                    } else {
+                        println!("no estaba excluido: {label}");
                     }
                     Ok(())
                 }
-                "load" => {
+                "load" | "unload" => {
+                    let subcommand = if action == "unload" { "unload" } else { "load" };
                     if cli.dry_run {
-                        println!("$ tiny-mod-trigger trigger {target}");
+                        println!("$ tiny-mod-trigger {subcommand} {target}");
                         return Ok(());
                     }
                     let status = Command::new("tiny-mod-trigger")
-                        .args(["trigger", target])
+                        .args([subcommand, target])
                         .status()
                         .map_err(|error| SysError::new(format!("tiny-mod-trigger: {error}")))?;
                     if status.success() {
                         Ok(())
                     } else {
                         let code = status.code().unwrap_or(1);
+                        let verb = if action == "unload" {
+                            "descargar"
+                        } else {
+                            "cargar"
+                        };
                         Err(SysError::coded(
                             code,
-                            format!("no se pudo cargar {target} (código {code})"),
+                            format!("no se pudo {verb} {target} (código {code})"),
                         ))
                     }
                 }
-                _ => {
-                    if cli.dry_run {
-                        println!("$ tiny-mod-trigger trigger {target} --unload");
-                        return Ok(());
-                    }
-                    let status = Command::new("tiny-mod-trigger")
-                        .args(["trigger", target, "--unload"])
-                        .status()
-                        .map_err(|error| SysError::new(format!("tiny-mod-trigger: {error}")))?;
-                    if status.success() {
-                        Ok(())
-                    } else {
-                        let code = status.code().unwrap_or(1);
-                        Err(SysError::coded(
-                            code,
-                            format!("no se pudo descargar {target} (código {code})"),
-                        ))
-                    }
-                }
+                other => Err(SysError::new(format!("mod: acción desconocida: {other}"))),
             }
         }
         other => Err(SysError::new(format!("mod: acción desconocida: {other}"))),
@@ -730,15 +785,24 @@ fn cmd_status(cli: &Cli) -> Result<()> {
         .filter_map(|line| line.split_whitespace().next())
         .map(|name| name.replace('-', "_"))
         .collect();
-    let sv_text = Command::new("sv")
-        .arg("status")
-        .arg(service_dir())
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
+    let service_root = service_dir();
+    let service_names = list_services(&service_root);
+    let sv_text = if service_names.is_empty() {
+        String::new()
+    } else {
+        let mut command = Command::new("sv");
+        command.arg("status");
+        for name in &service_names {
+            command.arg(service_root.join(name));
+        }
+        command
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
     let services = parse_sv_status(&sv_text);
 
-    if cli.positionals.iter().any(|arg| arg == "--json") {
+    if cli.json {
         let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
         let json_modules: Vec<String> =
             loaded.iter().map(|name| format!("\"{}\"", escape(name))).collect();
@@ -1456,6 +1520,7 @@ mod tests {
             dry_run: true,
             yes: false,
             save: false,
+            json: false,
             persist_dest: PathBuf::from("/mnt/usb"),
             positionals: Vec::new(),
         };
@@ -1480,12 +1545,13 @@ mod tests {
         let (model, cores) = cpu_summary(cpu);
         assert_eq!(model.as_deref(), Some("AMD Ryzen 7"));
         assert_eq!(cores, 2);
-        let sv = "dockerd: run: /run/service/dockerd/run (pid 42) 12s\nsshd: down: /run/service/sshd/run 3s\n";
+        let sv = "run: /run/service/dockerd: (pid 42) 12s\ndown: /run/service/sshd: 3s\nwarning: ignored\nfail: /run/service/broken: 1s\n";
         assert_eq!(
             parse_sv_status(sv),
             vec![
-                ("dockerd".to_string(), "run:".to_string()),
-                ("sshd".to_string(), "down:".to_string())
+                ("dockerd".to_string(), "run".to_string()),
+                ("sshd".to_string(), "down".to_string()),
+                ("broken".to_string(), "fail".to_string())
             ]
         );
         assert!(module_loaded("bridge 180224 0 - Live 0x0\nnf_nat 1 2 - Live 0x0\n", "bridge"));
@@ -1583,6 +1649,7 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
             dry_run: true,
             yes: false,
             save: true,
+            json: false,
             persist_dest: PathBuf::from("/mnt/usb"),
             positionals: Vec::new(),
         };
@@ -1590,5 +1657,34 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         assert_eq!(log.len(), 2);
         assert!(log[0].contains("tiny-persist"));
         assert_eq!(log[1], "$ poweroff");
+    }
+
+    #[test]
+    fn status_accepts_json_flag() {
+        let cli = parse_cli(&args(&["status", "--json"])).unwrap();
+        assert!(cli.json);
+        assert_eq!(cli.positionals, vec!["status"]);
+        let cli = parse_cli(&args(&["status"])).unwrap();
+        assert!(!cli.json);
+    }
+
+    #[test]
+    fn class_exclusions_expand_and_include_removes_them() {
+        let audio = exclusion_entries_for("audio");
+        assert!(audio.contains(&"snd*".to_string()));
+        assert!(audio.contains(&"soundcore".to_string()));
+        assert!(include_removes("snd*", "audio"));
+        assert!(include_removes("snd_pcm", "audio"));
+        assert!(!include_removes("bridge", "audio"));
+        assert!(include_removes("snd*", "snd"));
+        assert!(include_removes("snd_hda_intel", "snd_hda_intel"));
+        assert!(!include_removes("snd", "snd_hda_intel"));
+        assert!(class_is_excluded("audio", &audio));
+        assert!(class_is_excluded("audio", &["snd_pcm".to_string()]));
+        assert!(class_is_excluded(
+            "audio",
+            &["snd".to_string(), "soundcore".to_string()]
+        ));
+        assert!(!class_is_excluded("audio", &["bridge".to_string()]));
     }
 }
