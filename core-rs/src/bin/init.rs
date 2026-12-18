@@ -8,7 +8,6 @@ use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "../coldplug.rs"]
@@ -32,19 +31,51 @@ const ZRAM_MIN_BYTES: u64 = 16 * 1024 * 1024;
 // any disk swap when several swap areas are active.
 const SWAP_PRIORITY: libc::c_int = 0x8000 | 100;
 
-static KMSG: Mutex<Option<fs::File>> = Mutex::new(None);
+/// Best-effort log sink for PID 1. Stdout/stderr are inherited from the
+/// kernel's `/dev/console`, which is the *preferred* console: with
+/// `console=tty0 console=ttyS0,115200` on a laptop without a real UART that
+/// resolves to ttyS0 and every write returns EIO. Rust's `println!`/`eprintln!`
+/// panic on write errors, so init must never use them; write directly to
+/// `/dev/tty0` (visible screen before/without printk) and `/dev/kmsg` (kernel
+/// log/console) and ignore failures. Never hold a global lock here: this is
+/// called from the panic hook too.
+fn log_to(path: &str, bytes: &[u8]) {
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.write_all(bytes);
+    }
+}
+
+/// The last `console=` token on the kernel command line is the preferred
+/// console backing `/dev/console`.
+fn preferred_console(cmdline: &str) -> Option<&str> {
+    cmdline
+        .split_whitespace()
+        .filter_map(|arg| arg.strip_prefix("console="))
+        .last()
+}
 
 fn klog(level: char, msg: &str) {
-    let line = format!("<{}>tinyalpine-init: {}\n", level, msg);
-    if let Ok(mut guard) = KMSG.lock() {
-        if guard.is_none() {
-            *guard = fs::OpenOptions::new().write(true).open("/dev/kmsg").ok();
-        }
-        if let Some(file) = guard.as_mut() {
-            let _ = file.write_all(line.as_bytes());
-        }
+    // Direct tty0 copy first: it is visible even if the kernel console path is
+    // blocked writing to a dead preferred serial console.
+    let plain = format!("tinyalpine-init: {msg}\n");
+    log_to("/dev/tty0", plain.as_bytes());
+    // Mirror to the preferred console unless that already is tty0 (avoids
+    // duplicate lines). With a real serial port `/dev/console` is ttyS0, which
+    // keeps the boot markers in serial logs at loglevel=4; on a laptop without
+    // UART the write returns EIO and is ignored, never fatal.
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let preferred = preferred_console(&cmdline);
+    let console_is_tty0 = preferred
+        .is_some_and(|name| name == "tty0" || name.starts_with("tty0,"));
+    if !console_is_tty0 {
+        log_to("/dev/console", plain.as_bytes());
     }
-    let _ = io::stderr().write_all(line.as_bytes());
+    let line = format!("<{}>tinyalpine-init: {}\n", level, msg);
+    log_to("/dev/kmsg", line.as_bytes());
+}
+
+fn init_step(step: &str) {
+    info(&format!("[INIT-STEP] {step}"));
 }
 
 fn info(msg: &str) {
@@ -663,6 +694,7 @@ fn prepare_lowers(extensions: &[Extension]) -> io::Result<Vec<String>> {
         }
         let target = base.join(format!("{:02}-{}", index, ext.name));
         fs::create_dir_all(&target)?;
+        init_step(&format!("sqfs {} begin", ext.name));
         match attach_loop(&ext.path) {
             Ok(loopdev) => {
                 match mount_fs(
@@ -692,6 +724,7 @@ fn prepare_lowers(extensions: &[Extension]) -> io::Result<Vec<String>> {
                 ext.path.display()
             )),
         }
+        init_step(&format!("sqfs {} done", ext.name));
     }
     Ok(mounted)
 }
@@ -989,6 +1022,7 @@ fn exec_real_init(preferred: &str) -> ! {
     for candidate in candidates {
         if Path::new(&candidate).is_file() {
             info(&format!("exec real init {candidate}"));
+            init_step(&format!("exec real init {candidate}"));
             exec_path(&candidate, &[candidate.as_str()]);
         }
     }
@@ -1092,6 +1126,7 @@ fn detect_stage2(
 
 fn switch_root(real_init: &str) -> io::Result<()> {
     let root = Path::new(NEWROOT);
+    init_step("switch-root begin");
     // The kernel mounts the initramfs root shared; mount moves into a shared
     // parent are rejected with EINVAL. Make the whole tree private first.
     if let Err(e) = mount_fs(
@@ -1104,7 +1139,9 @@ fn switch_root(real_init: &str) -> io::Result<()> {
         warn(&format!("cannot make root mount private: {e}"));
     }
     move_mounts(root);
+    init_step("switch-root mounts moved");
     mount_devices(root);
+    init_step("switch-root devices mounted");
     chdir(root)?;
     // initramfs is rootfs: it can be neither pivot_root()ed nor unmounted
     // (Documentation/filesystems/ramfs-rootfs-initramfs.rst). Move the newly
@@ -1124,20 +1161,24 @@ fn switch_root(real_init: &str) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     chdir(Path::new("/"))?;
+    init_step("switch-root chroot ready");
     if let Err(e) = mark_booted() {
         warn(&format!("cannot write stage2 marker {BOOTED_MARKER}: {e}"));
     }
     info("switch root complete");
+    init_step("switch-root done");
     exec_real_init(real_init)
 }
 
 fn stage2() -> Result<(), InitError> {
+    init_step("stage2 begin");
     if !root_is_composed() {
         warn("stage2 requested but / is not an overlay/SquashFS mount");
     }
     info("TinyAlpine init stage2: root already composed, handing over");
     if Path::new(STAGE2_INIT).is_file() {
         info(&format!("exec stage2 init {STAGE2_INIT}"));
+        init_step(&format!("exec stage2 init {STAGE2_INIT}"));
         exec_path(STAGE2_INIT, &[STAGE2_INIT]);
         return Err(InitError::new("stage2", io::Error::last_os_error()));
     }
@@ -1160,12 +1201,16 @@ fn run() -> Result<(), InitError> {
         warn("runtime marker present but / is not a composed root; ignoring it");
     }
     info("starting TinyAlpine early init");
+    init_step("stage1 begin");
     if unsafe { libc::getpid() } != 1 {
         warn("not running as PID 1; continuing for test/debug purposes");
     }
+    init_step("early-mounts begin");
     early_mounts().ctx("early mounts")?;
+    init_step("early-mounts done");
     let cmdline_text = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let cmd = parse_cmdline(&cmdline_text);
+    init_step("cmdline parsed");
     // Robust stage-2 detection for the second exec of this binary from the
     // composed root: cmdline flag, root marker or runtime marker, but only
     // when / is actually the overlay/SquashFS root.
@@ -1177,18 +1222,22 @@ fn run() -> Result<(), InitError> {
     ) {
         return stage2();
     }
+    init_step("zram begin");
     match setup_zram() {
         Ok(Some(device)) => info(&format!("zram ready: {device}")),
         Ok(None) => warn("no zram device configured"),
         Err(e) => warn(&format!("zram setup failed: {e}")),
     }
+    init_step("zram done");
     let real_init = cmd
         .init
         .clone()
         .unwrap_or_else(|| "/sbin/init".to_string());
+    init_step("extensions begin");
     let extensions = load_extensions(&cmd);
     info(&format!("{} extension(s) configured", extensions.len()));
     let lowers = prepare_lowers(&extensions).ctx("mount extensions")?;
+    init_step("extensions done");
     if lowers.is_empty() {
         warn("no extension layers mounted; attempting direct init");
         if Path::new(&real_init).is_file() {
@@ -1212,9 +1261,12 @@ fn run() -> Result<(), InitError> {
     }
     // Reserve swap space for the coldplug + overlay + userspace peak before
     // those allocations happen: zram must already be active here.
+    init_step("tune-memory begin");
     if let Err(e) = tune_memory_pressure() {
         warn(&format!("cannot tune memory pressure: {e}"));
     }
+    init_step("tune-memory done");
+    init_step("coldplug begin");
     match coldplug::run_with_exclusions(&mode, &lower_base, &cmd.exclude) {
         Ok(report) => info(&format!(
             "coldplug profile={} loaded={} skipped={} mounted={}",
@@ -1225,12 +1277,20 @@ fn run() -> Result<(), InitError> {
         )),
         Err(e) => warn(&format!("coldplug failed: {e}")),
     }
+    init_step("coldplug done");
+    init_step("overlay begin");
     compose_overlay(&cmd, &lowers).ctx("compose overlay")?;
+    init_step("overlay done");
     switch_root(&real_init).ctx("switch root")?;
     Ok(())
 }
 
 fn main() {
+    // Keep a Rust panic visible even when stdout/stderr point at a dead
+    // preferred console; with panic=abort the hook runs before abort().
+    std::panic::set_hook(Box::new(|info| {
+        error(&format!("PANIC: {info}"));
+    }));
     if let Err(e) = run() {
         error(&format!("fatal: {e}"));
     }
@@ -1240,6 +1300,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_console_is_the_last_console_token() {
+        assert_eq!(
+            preferred_console("console=tty0 console=ttyS0,115200 loglevel=4"),
+            Some("ttyS0,115200")
+        );
+        assert_eq!(
+            preferred_console("console=ttyS0,115200 console=tty0"),
+            Some("tty0")
+        );
+        assert_eq!(preferred_console("loglevel=4"), None);
+    }
 
     #[test]
     fn meminfo_parses_total() {

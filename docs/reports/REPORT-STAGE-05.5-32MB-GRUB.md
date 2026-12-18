@@ -6,6 +6,12 @@ seguras, verificación de Wi-Fi/Ethernet del portátil de referencia y
 preparación de la instalación en GRUB junto a Debian / Loc-OS.
 
 - Rama: `feat/stage-05.5-server-32mb-and-grub` (base `13ef398c`).
+- Corrección posterior: rama
+  `fix/stage-05.5-baremetal-init-sigsegv` (sobre `b95ced5`), ver sección 11.
+  **ISO corregida vigente:**
+  `7df38da43178343420d19f6b578542dcfda8955edb40a348fe58ddd3091289ca`
+  (36 700 160 bytes); sustituye a la ISO histórica `c17cb1e1...` de las
+  secciones 1–8.
 - Licencia: `GPL-3.0-or-later` en todos los ficheros nuevos/modificados.
 - Kernel de las pruebas: `6.18.67-tinyalpine` del artefacto CI del run
   `50241186612`; binarios Rust musl del mismo artefacto más los cambios de
@@ -77,6 +83,10 @@ la comparación queda pendiente de un build en GitHub Actions. Con zstd el
 sistema **sí arranca por debajo de 64 MB** (56 MB con SSH, 64 MB estable).
 
 ## 3. Escalera final (ISO de 5.5: zram completo, page-cluster=0, firmware del portátil)
+
+> Nota: esta sección conserva la evidencia histórica de la ISO `c17cb1e1...`,
+> que provocaba el pánico de PID 1 en el portátil sin UART real. La ISO
+> corregida y su validación completa están en la sección 11.
 
 ISO final local `c17cb1e1b8dc057d1a22c08477409a61c85ef9bf2aaf971b5e8bf29cd1573bac`
 (35 MB, misma base CI + firmware `iwlwifi-105-6.ucode.zst` y `rtl_nic`):
@@ -214,11 +224,11 @@ contraseñas en ningún fichero.
 
 ## 8. Código y validación
 
-Pruebas del host:
-- `cargo test --target x86_64-unknown-linux-gnu --bin init` → 20 passed
-  (14 en el módulo de tests de `init.rs` más 6 del `coldplug` incluido;
-  cubre el nuevo caso de zram a 64 MB = RAM completa y el de specs de
-  persistencia vacías/traversal).
+Pruebas del host (estado final de la corrección; ver sección 11):
+- `cargo test --target x86_64-unknown-linux-gnu --bin init` → 21 passed
+  (15 en el módulo de tests de `init.rs` más 6 del `coldplug` incluido;
+  cubre el caso de zram a 64 MB = RAM completa, el de specs de persistencia
+  vacías/traversal y el de consola preferida).
 - `bash -n`/`sh -n` limpios en `init.rs`-scripts tocados, `rc.init`,
   `assemble-guest-root.sh`, `build-unified-iso.sh`, `boot-ladder-*.sh`,
   `install-tinyalpine-grub.sh`.
@@ -254,3 +264,158 @@ Evidencia: `/home/usb/tmp/stage055/evidence/ladder-*` (escaleras),
   `--firmware-extra` validado y canonicalizado, e instalador GRUB
   idempotente con backups prístinos y bloque BEGIN/END.
 - Revisión completa en `docs/reports/REVIEW-feat-stage-05.5-server-32mb-and-grub.md`.
+
+## 11. Corrección del pánico de PID 1 sin UART real (rama `fix/stage-05.5-baremetal-init-sigsegv`)
+
+### 11.1 Causa raíz
+
+En el portátil de referencia no hay UART real: `/dev/ttyS0` existe (nodo
+plataforma `serial8250`), pero `/proc/tty/driver/serial` lo reporta como
+`uart:unknown` y cualquier escritura en `/dev/ttyS0` devuelve `EIO`. La cmdline
+`console=tty0 console=ttyS0,115200` deja `ttyS0` como **consola preferida**
+(el último `console=`), de modo que `/dev/console` apunta a `ttyS0`.
+
+`init` (PID 1) hereda stdout/stderr de `/dev/console`. `coldplug::info` y
+`coldplug::warn` usaban `println!`/`eprintln!`, que en Rust entran en pánico
+si la escritura falla. El primer mensaje de coldplug (justo después de montar
+`firmware.sqfs`) devolvía `EIO` y disparaba el pánico. Con el perfil
+`panic = "abort"` y el binario musl static-pie, el camino de abort ejecuta un
+`hlt` en ring 3 (`0f 05 <f4>` tras `syscall` 200 `tkill` y `rt_sigprocmask`
+bloqueando SIGABRT), lo que produce un `#GP` → SIGSEGV → el kernel mata a PID 1:
+
+```text
+tinyalpine-init: mounted /ext/firmware.sqfs on /run/tinyalpine/lower/02-firmware via /dev/loop3
+traps: init[1] general protection fault ip:7f1231e8e7e0 sp:7ffd995b2000 error:0 in init[667e0,7f1231e2f000+68000]
+Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b
+```
+
+Reproducido en QEMU+KVM con la ISO histórica y el arranque real por GRUB/ext4
+(sección 5): el fallo exige **ausencia de UART (`-serial none`) y exactamente
+el orden `console=tty0 console=ttyS0,115200`**. Con `console=tty0` solo, con el
+orden invertido o con `-serial file:...` arranca bien (el puerto serie tapa el
+error). El volcado de RAM del invitado que contiene la traza está resumido en
+`/home/usb/tmp/stage055/evidence/fix/repro-panic-ram-extract.txt`.
+
+### 11.2 Cambios
+
+- `core-rs/src/bin/init.rs`:
+  - `klog()` ya no usa `Mutex` global ni `print!`/`println!`/`eprintln!`:
+    escribe con `log_to()` (apertura + escritura best-effort, errores
+    ignorados) en `/dev/tty0` (línea plana visible en pantalla), en
+    `/dev/console` solo si la consola preferida (último `console=`) no es
+    `tty0` (conserva los marcadores en el log serie cuando hay UART real; en
+    el portátil el `EIO` se ignora) y en `/dev/kmsg` con `<nivel>`.
+  - `init_step()` añade diagnósticos durables `[INIT-STEP] ...` antes y
+    después de: montajes tempranos, parseo de cmdline, zram, cada extensión
+    SquashFS, extensions, `tune-memory`, coldplug, overlay, `switch-root`
+    (inicio, montajes movidos, dispositivos montados, chroot listo, fin),
+    stage2 y `exec` de `/etc/tinyalpine/rc.init`.
+  - `main()` instala un panic hook que escribe `PANIC: ...` por el logger
+    fallible; `coldplug::info`/`warn` se enrutan a `super::info`/`warn`.
+  - `preferred_console()` y test unitario del orden de `console=`.
+- `scripts/sprint4-boot/rc.init`: `setup_console()` siempre puede usar
+  `/dev/tty0`; solo añade `/dev/ttyS0` al `tee` si una escritura de prueba
+  (`timeout 1`) tiene éxito; si no hay FIFO cae a `exec >/dev/tty0`.
+- `scripts/grub/40_custom.tinyalpine.template`: añadido
+  `printk.devkmsg=on` a las tres entradas y `panic=0` a la entrada
+  **Debug / Consola** (las otras dos mantienen `panic=-1`).
+- `iso-builder/build-iso.sh` y `iso-builder/README.md`: `printk.devkmsg=on`
+  en la cmdline generada por la ISO.
+
+### 11.3 ISO corregida
+
+Construida con el mismo kernel CI (`6.18.67-tinyalpine`, run `50241186612`),
+busybox, binarios core/desktop del CI (con `init` local sustituido en un
+directorio staging `core-local` para que `/sbin/init` dentro de `root.sqfs`
+sea también el binario corregido), firmware extra del portátil y
+`--cmdline-extra "tinyalpine.mode=server"`:
+
+- ISO: `tinyalpine-server-x86_64.iso`, **36 700 160 bytes**,
+  SHA-256 **`7df38da43178343420d19f6b578542dcfda8955edb40a348fe58ddd3091289ca`**
+  (`/home/usb/tmp/stage055/iso/tinyalpine-server-x86_64.iso`).
+- `init` (initramfs y `/sbin/init` de `root.sqfs`):
+  `5efaf53902d4c66026f162cb5baf34222989cdd6bab7bdf8ab30864c2b9c82d1`
+  (563 408 bytes, static-pie musl, 0 `NEEDED`, 0 instrucciones AVX).
+- `root.sqfs`: `0486e90c1c02c2b4ebf308af5ea095df11f0b7685ecaa0449a7bdd3a92c0b97f`
+  (13 606 912 bytes).
+- Cmdline interna de la ISO:
+  `console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 printk.devkmsg=on tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs tinyalpine.mode=server`.
+- Log de build: `/home/usb/tmp/stage055/evidence/build-stage055-fix6.log`.
+
+### 11.4 Validación final
+
+Pruebas de host: `cargo test --manifest-path core-rs/Cargo.toml --target
+x86_64-unknown-linux-gnu --bin init` → **21 passed** (15 init + 6 coldplug);
+`cargo build --release --target x86_64-unknown-linux-musl --bin init` →
+static-pie sin `NEEDED` ni AVX; `iso-builder/tests/run-tests.sh` → 3 suites
+(22+11+11 checks) OK; `scripts/sprint7/test-no-secrets.sh` → clean; `bash -n
+scripts/sprint4-boot/rc.init iso-builder/build-iso.sh` OK; `git diff --check`
+limpio.
+
+Arranque real por GRUB/ext4 (`iso_uuid=6e0a5834-e71a-41fb-822c-d4bd915d5c7d`,
+`iso_file=/boot/tinyalpine/tinyalpine.iso`, plantilla final, sin `-kernel` ni
+`-initrd` externos; un QEMU a la vez bajo `timeout`; `-machine pc -enable-kvm
+-cpu SandyBridge -smp 2`):
+
+| Prueba | `-m` | Serie | Resultado |
+|---|---:|---|---|
+| Entrada Mínimo | 1750 | `-serial none` (sin UART, igual que el portátil) | **SSH OK**; 26 `[INIT-STEP]` en dmesg; `uart:unknown`; escritura `ttyS0` rc=1; `tee /dev/tty0`; zram0 536 870 912 B; `free -m`: total 1695, usada 33, disponible 1640; `Attempted to kill init`=0 |
+| Entrada Mínimo | 1750 | `-serial file` | **SSH OK**; 28 `[INIT-STEP]` en el log serie (26 en dmesg del invitado); `BOOT_TEXT_OK`, `CONSOLE_SHELL_READY`; escritura `ttyS0` rc=0 |
+| Entrada Mínimo | 64 | `-serial none` | **SSH OK**; `MemTotal 38400`, `MemAvailable 5680`, `Slab 9984`; zram0 39 321 600 B; swap 38 396 KiB (1396 usados); panic=0 |
+| Entrada Mínimo | 256 | `-serial none` | **SSH OK**; `MemTotal 232624`, `MemAvailable 194024`, `Slab 10180`; zram0 119 103 488 B; swap 116 308 KiB (0 usados); panic=0 |
+| Entrada Wi-Fi (`tinyalpine.wifi=1`) | 1750 | `-serial none` | **SSH OK**; cmdline con `tinyalpine.mode=server tinyalpine.wifi=1`; panic=0; con serie: `BOOT_MODE=server`, `WIFI_MODALIASES`, `WIFI_DRIVER_MATCH/LOADED virtio_pci`, `WIFI_NO_IFACE`, `BOOT_TEXT_OK`, `CONSOLE_SHELL_READY` |
+| Entrada Debug / Consola | 1750 | `-serial none` | **SSH OK**; cmdline `loglevel=7 panic=0 ... tinyalpine.shell=1`; panic=0; con serie: `BOOT_TEXT_OK`, `CONSOLE_SHELL_READY` |
+
+Evidencia en `/home/usb/tmp/stage055/evidence/fix/`: `final-min-noserial-guest.txt`,
+`final-min-serial-guest.txt`, `final-min-serial-serial.log`,
+`final-m64-guest.txt`, `final-m256-guest.txt`, `final-wifi2-guest.txt`,
+`final-wifi2-serial.log`, `final-debug2-guest.txt`,
+`final-debug2-serial.log`, `repro-panic-ram-extract.txt`.
+
+Escalera directa de ISO (`scripts/boot-ladder-qemu.sh`, q35, `-serial file`,
+misma metodología que la escalera histórica):
+
+| `-m` | Resultado | Datos del invitado |
+|---:|---|---|
+| 32M | NO | sin salida serie |
+| 40M | NO | sin salida serie |
+| 48M | NO | `Kernel panic - not syncing: System is deadlocked on memory` |
+| 56M | SÍ (marginal) | SSH OK; `MemTotal 30392`, `MemAvailable 0`, `Slab 8768`; zram0 31 121 408 B; swap 30 388 KiB (3544 usados) |
+| 64M | SÍ (estable) | SSH OK; `MemTotal 38580`, `MemAvailable 6236`, `Slab 9100`; zram0 39 505 920 B; swap 38 576 KiB (180 usados) |
+| 256M | SÍ | SSH OK; `MemTotal 232808`, `MemAvailable 196748`, `Slab 9104`; zram0 119 197 696 B; swap 116 400 KiB (0 usados) |
+
+Evidencia: `/home/usb/tmp/stage055/evidence/fix/ladder-final/`.
+
+### 11.5 Nota honesta sobre el log zram del portátil
+
+El log previo del portátil mencionaba `zram1` y `1848576` sectores, lo que no
+coincide con el comportamiento de la ISO instalada `c17cb1e1...` en QEMU
+(`zram0`, tamaño limitado a 512 MiB en equipos de 1.7 GiB) ni con el código
+de esta rama. Esa evidencia podría proceder de una entrada/ISO antigua
+(las entradas legacy sin marcar se eliminan con el instalador desde `b95ced5`).
+La causa del pánico está confirmada de forma independiente por la traza y la
+reproducción exacta sin UART; la confirmación final en el portátil del usuario
+sigue pendiente.
+
+### 11.6 Instalación pendiente en el portátil
+
+No se ha ejecutado la instalación en GRUB del host (requiere `sudo` y
+confirmación del usuario). Comando previsto, sin `dd` ni cambios de
+particiones, con backups en `/root/grub-backup-stage55/` y reemplazando solo
+el bloque `TinyAlpine`:
+
+```sh
+sudo scripts/grub/install-tinyalpine-grub.sh \
+  /home/usb/tmp/stage055/iso/tinyalpine-server-x86_64.iso \
+  scripts/grub/40_custom.tinyalpine.template
+```
+
+SHA-256 que debe mostrar la instalación:
+`7df38da43178343420d19f6b578542dcfda8955edb40a348fe58ddd3091289ca`.
+No fusionar con `main` hasta que el usuario confirme el arranque real.
+
+### 11.7 Revisión
+
+Revisión independiente de la corrección: pendiente de registrar en
+`docs/reports/REVIEW-feat-stage-05.5-server-32mb-and-grub.md` (modelo
+`openkodo/deepseek-v4.1-flash-1214`).

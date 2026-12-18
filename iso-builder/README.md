@@ -116,7 +116,7 @@ Outputs in `--out`:
 The kernel command line is generated:
 
 ```text
-console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0
+console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 printk.devkmsg=on
 tinyalpine.ext=/ext/<root>.sqfs [tinyalpine.ext=/ext/<extra>.sqfs ...]
 ```
 

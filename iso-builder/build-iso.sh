@@ -256,7 +256,7 @@ build_cmdline() {
     *'
 '*) ta_die "--cmdline-extra must be a single line" 2 ;;
   esac
-  CMDLINE="console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0${list}"
+  CMDLINE="console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 printk.devkmsg=on${list}"
   if [ -n "$CMDLINE_EXTRA" ]; then
     CMDLINE="$CMDLINE $CMDLINE_EXTRA"
   fi

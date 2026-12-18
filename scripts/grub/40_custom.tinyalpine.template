@@ -19,7 +19,7 @@ menuentry "TinyAlpine Server — Minimo (32MB test / Ethernet)" {
     insmod loopback
     search --no-floppy --fs-uuid --set=root @BOOT_UUID@
     loopback loop /boot/tinyalpine/tinyalpine.iso
-    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.mode=server iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
+    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 printk.devkmsg=on tinyalpine.mode=server iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
     initrd (loop)/boot/initramfs.cpio.zst
 }
 
@@ -28,7 +28,7 @@ menuentry "TinyAlpine Server — Con Wi-Fi Autodetect" {
     insmod loopback
     search --no-floppy --fs-uuid --set=root @BOOT_UUID@
     loopback loop /boot/tinyalpine/tinyalpine.iso
-    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.mode=server tinyalpine.wifi=1 iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
+    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 printk.devkmsg=on tinyalpine.mode=server tinyalpine.wifi=1 iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
     initrd (loop)/boot/initramfs.cpio.zst
 }
 
@@ -37,6 +37,6 @@ menuentry "TinyAlpine Server — Debug / Consola (loglevel=7)" {
     insmod loopback
     search --no-floppy --fs-uuid --set=root @BOOT_UUID@
     loopback loop /boot/tinyalpine/tinyalpine.iso
-    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=7 panic=-1 zswap.enabled=0 tinyalpine.mode=server tinyalpine.shell=1 iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
+    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=7 panic=0 zswap.enabled=0 printk.devkmsg=on tinyalpine.mode=server tinyalpine.shell=1 iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
     initrd (loop)/boot/initramfs.cpio.zst
 }

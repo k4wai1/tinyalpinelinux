@@ -21,12 +21,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// Route coldplug output through the PID 1 fallible logger in init.rs. The
+// previous println!/eprintln! panicked on write errors (for example when the
+// preferred /dev/console is a ttyS0 with no real UART), which abort()ed PID 1.
 fn info(msg: &str) {
-    println!("coldplug: {msg}");
+    super::info(msg);
 }
 
 fn warn(msg: &str) {
-    eprintln!("coldplug: {msg}");
+    super::warn(msg);
 }
 
 /// Driver families grouped by the profile feature that enables them.
