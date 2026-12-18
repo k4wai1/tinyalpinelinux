@@ -60,6 +60,7 @@ ALLOW_UNKNOWN_ISO=0
 MAX_EMBED_BYTES=134217728
 VOLID="TINYALPINE"
 ISO_NAME=""
+CMDLINE_EXTRA=""
 EXTS=()
 MODULES=()
 
@@ -95,6 +96,7 @@ while [ $# -gt 0 ]; do
     --max-embed-bytes)     [ $# -ge 2 ] || ta_die "--max-embed-bytes needs a value" 2; MAX_EMBED_BYTES="$2"; shift ;;
     --volume-id)      [ $# -ge 2 ] || ta_die "--volume-id needs a value" 2; VOLID="$2"; shift ;;
     --iso-name)       [ $# -ge 2 ] || ta_die "--iso-name needs a value" 2; ISO_NAME="$2"; shift ;;
+    --cmdline-extra)  [ $# -ge 2 ] || ta_die "--cmdline-extra needs a value" 2; CMDLINE_EXTRA="$2"; shift ;;
     --keep)           KEEP=1 ;;
     --clean)          CLEAN=1 ;;
     *) ta_die "unknown argument: $1 (try --help)" 2 ;;
@@ -249,7 +251,15 @@ build_cmdline() {
   for img in "${images[@]}"; do
     list+=" tinyalpine.ext=/ext/$(basename "$img")"
   done
+  # Free-form kernel command line additions (e.g. tinyalpine.mode=server).
+  case "$CMDLINE_EXTRA" in
+    *'
+'*) ta_die "--cmdline-extra must be a single line" 2 ;;
+  esac
   CMDLINE="console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0${list}"
+  if [ -n "$CMDLINE_EXTRA" ]; then
+    CMDLINE="$CMDLINE $CMDLINE_EXTRA"
+  fi
   ta_log "cmdline:$CMDLINE"
 }
 

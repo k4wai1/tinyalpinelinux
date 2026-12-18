@@ -39,6 +39,34 @@ setup_console() {
 }
 setup_console
 
+# `tinyalpine.exclude=a,b` (Stage 5) blocks modules everywhere, not only in
+# the initramfs coldplug: persist it into the exclusion list so modprobe-ta,
+# tiny-mod-trigger, tiny-sys and tiny-apk all honor it from the first command.
+apply_cmdline_exclusions() {
+    conf=/etc/tinyalpine/module-exclusions.conf
+    tokens=$(tr ' ' '\n' </proc/cmdline 2>/dev/null | grep '^tinyalpine\.exclude=' || true)
+    [ -n "$tokens" ] || return 0
+    old_ifs=$IFS
+    for token in $tokens; do
+        value=${token#tinyalpine.exclude=}
+        IFS=,
+        for module in $value; do
+            module=$(printf '%s' "$module" | tr -cd 'A-Za-z0-9_.*-')
+            [ -n "$module" ] || continue
+            if [ ! -f "$conf" ]; then
+                mkdir -p /etc/tinyalpine
+                : > "$conf"
+            fi
+            if ! grep -qxF "$module" "$conf" 2>/dev/null; then
+                printf '%s\n' "$module" >> "$conf"
+            fi
+            echo "CMDLINE_EXCLUDE: $module"
+        done
+        IFS=$old_ifs
+    done
+}
+apply_cmdline_exclusions
+
 # Interactive boot entries skip the long self-test suite so the console prompt
 # appears in a few seconds. The QEMU harness boots without these flags and
 # still gets every evidence marker.

@@ -39,6 +39,7 @@ ROOT_DIR=""
 OUT_DIR=""
 SCRATCH=""
 ISO_NAME=""
+CMDLINE_EXTRA=""
 KEEP=0
 EXTS=()
 MODULES=()
@@ -69,6 +70,7 @@ while [ $# -gt 0 ]; do
         --extensions-dir) [ $# -ge 2 ] || die "--extensions-dir needs a value"; EXTS+=("$2"/*.sqfs); shift ;;
         -o|--out) [ $# -ge 2 ] || die "--out needs a value"; OUT_DIR="$2"; shift ;;
         --iso-name) [ $# -ge 2 ] || die "--iso-name needs a value"; ISO_NAME="$2"; shift ;;
+        --cmdline-extra) [ $# -ge 2 ] || die "--cmdline-extra needs a value"; CMDLINE_EXTRA="$2"; shift ;;
         --scratch) [ $# -ge 2 ] || die "--scratch needs a value"; SCRATCH="$2"; shift ;;
         --keep) KEEP=1 ;;
         *) die "unknown argument: $1 (try --help)" ;;
@@ -336,6 +338,7 @@ for m in "${MODULES[@]}"; do
     ISO_ARGS+=(--module "$m")
 done
 [ -n "$ISO_NAME" ] && ISO_ARGS+=(--iso-name "$ISO_NAME")
+[ -n "$CMDLINE_EXTRA" ] && ISO_ARGS+=(--cmdline-extra "$CMDLINE_EXTRA")
 [ "$KEEP" = "1" ] && ISO_ARGS+=(--keep)
 
 bash "$REPO/iso-builder/build-iso.sh" "${ISO_ARGS[@]}"

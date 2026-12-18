@@ -295,6 +295,7 @@ jobs:
             --core-dir "${{ steps.inputs.outputs.core_dir }}" \
             --desktop-dir "${{ steps.inputs.outputs.core_dir }}" \
             --iso-name tinyalpine-server-x86_64.iso \
+            --cmdline-extra "tinyalpine.mode=server" \
             --out "$RUNNER_TEMP/server-iso-out" \
             --scratch /tmp/server-iso-scratch
 
