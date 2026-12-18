@@ -33,6 +33,10 @@ path = "src/bin/tiny-net.rs"
 name = "tiny-sys"
 path = "src/bin/tiny-sys.rs"
 
+[[bin]]
+name = "tiny-mod-trigger"
+path = "src/bin/tiny-mod-trigger.rs"
+
 [dependencies]
 libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
