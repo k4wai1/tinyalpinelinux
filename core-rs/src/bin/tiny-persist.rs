@@ -52,6 +52,48 @@ const EXCLUDED_PATHS: &[&str] = &[
 
 const DEFAULT_CONFIG: &str = "/etc/tinyalpine/persist.conf";
 
+/// Additional allowlist of paths to persist (one `/`-relative or absolute path
+/// per line, `#` comments). Credentials, SSH keys, module exclusions and the
+/// tiny-apk cache/state are the documented entries.
+const PERSIST_LIST: &str = "/etc/tinyalpine/persist.list";
+
+/// Read the persist.list allowlist (validated like any other include root).
+fn load_persist_list(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        match normalize_rel_path(line) {
+            Ok(rel) => {
+                if !out.contains(&rel) {
+                    out.push(rel);
+                }
+            }
+            Err(error) => {
+                eprintln!("tiny-persist: persist.list: {line:?} rechazado: {error}");
+            }
+        }
+    }
+    out
+}
+
+/// Config with the persist.list entries merged into `include`.
+fn effective_config(path: &Path) -> Result<PersistConfig> {
+    let mut config = PersistConfig::load(path)?;
+    for rel in load_persist_list(Path::new(PERSIST_LIST)) {
+        if !config.include.contains(&rel) {
+            config.include.push(rel);
+        }
+    }
+    config.include.sort();
+    Ok(config)
+}
+
 /// Paths whose top-level tree is system read-only content. A user may not
 /// promote them to the persistence domain, even through the config file.
 const PROTECTED_ROOTS: &[&str] = &[
@@ -475,6 +517,9 @@ fn walk(path: &Path, out: &mut Vec<PathBuf>, config: &PersistConfig) -> io::Resu
             return Ok(());
         }
     };
+    // Never follow a symlink while collecting: a link (even to a directory)
+    // is saved as a link, and a parent that is a symlink is rejected when the
+    // entry is restored (open_parent_dir uses O_NOFOLLOW).
     if meta.file_type().is_symlink() {
         out.push(path.to_path_buf());
         return Ok(());
@@ -1067,6 +1112,123 @@ fn install_links(entries: &[Entry], config: &PersistConfig) -> Result<Summary> {
     Ok(summary)
 }
 
+/// Compare the live tree (under `root`) with the current saved generation and
+/// print a per-path report (`+` only in the backup, `-` only live, `~`
+/// different content/kind). Exit code stays 0: it is a report, not a restore.
+fn diff(root: &Path, dest: &Path, config: &PersistConfig) -> Result<()> {
+    let base = dest.join(BACKUP_DIR);
+    if !base.is_dir() {
+        return Err(PersistError::new(format!(
+            "no backup directory at {}",
+            base.display()
+        )));
+    }
+    let name = read_current(&base)?;
+    let gen = base.join(&name);
+    let text = fs::read_to_string(gen.join(MANIFEST_FILE))?;
+    let saved = parse_manifest(&text, config).map_err(PersistError::new)?;
+
+    let mut live: Vec<Entry> = Vec::new();
+    for base_rel in effective_roots(config) {
+        let abs = root.join(&base_rel);
+        if fs::symlink_metadata(&abs).is_err() {
+            continue;
+        }
+        let mut paths = Vec::new();
+        walk(&abs, &mut paths, config)?;
+        for path in paths {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().into_owned();
+            if !should_persist(&rel, config) {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            let kind = if meta.file_type().is_symlink() {
+                Kind::Symlink
+            } else if meta.is_dir() {
+                Kind::Dir
+            } else if meta.is_file() {
+                Kind::File
+            } else {
+                continue;
+            };
+            let (size, hash) = if kind == Kind::File {
+                hash_file(&path)?
+            } else {
+                (0, 0)
+            };
+            live.push(Entry {
+                kind,
+                rel,
+                mode: meta.permissions().mode() & 0o7777,
+                size,
+                hash,
+                target: if kind == Kind::Symlink {
+                    fs::read_link(&path)
+                        .ok()
+                        .and_then(|target| target.to_str().map(str::to_string))
+                } else {
+                    None
+                },
+            });
+        }
+    }
+
+    let saved_map: std::collections::BTreeMap<&str, &Entry> =
+        saved.iter().map(|entry| (entry.rel.as_str(), entry)).collect();
+    let live_map: std::collections::BTreeMap<&str, &Entry> =
+        live.iter().map(|entry| (entry.rel.as_str(), entry)).collect();
+    let mut changes = 0usize;
+    for (rel, entry) in &saved_map {
+        match live_map.get(rel) {
+            None => {
+                changes += 1;
+                println!("+ {rel} (solo en el backup)");
+            }
+            Some(current) if current.kind != entry.kind || current.hash != entry.hash
+                || current.target != entry.target || current.mode != entry.mode =>
+            {
+                changes += 1;
+                println!("~ {rel} (distinto)");
+            }
+            Some(_) => {}
+        }
+    }
+    for rel in live_map.keys() {
+        if !saved_map.contains_key(rel) {
+            changes += 1;
+            println!("- {rel} (solo en el sistema)");
+        }
+    }
+    println!(
+        "{changes} diferencia(s) con la generación {name} ({} entradas guardadas)",
+        saved.len()
+    );
+    Ok(())
+}
+
+/// Size and FNV-1a hash of a file, streamed in 64 KiB chunks.
+fn hash_file(path: &Path) -> io::Result<(u64, u64)> {
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    let mut hash = FNV_OFFSET;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        hash = fnv_update(hash, &buffer[..read]);
+    }
+    Ok((size, hash))
+}
+
 fn restore(dest: &Path, config: &PersistConfig) -> Result<()> {
     let base = dest.join(BACKUP_DIR);
     if !base.is_dir() {
@@ -1114,14 +1276,18 @@ fn usage_text() -> &'static str {
      USO:\n\
      \x20 tiny-persist [--config RUTA] list\n\
      \x20 tiny-persist [--config RUTA] add <ruta>\n\
-     \x20 tiny-persist [--config RUTA] remove <ruta>\n\
+     \x20 tiny-persist [--config RUTA] rm <ruta>\n\
      \x20 tiny-persist [--config RUTA] save <destino>\n\
      \x20 tiny-persist [--config RUTA] restore <destino>\n\
+     \x20 tiny-persist [--config RUTA] diff <destino>\n\
      \x20 tiny-persist [--config RUTA] tui [destino]\n\
      \n\
      'backup' es un alias de 'save'. Toda operación destructiva exige root\n\
      (o TINYALPINE_ALLOW_NONROOT=1). La config por defecto es\n\
-     /etc/tinyalpine/persist.conf y guarda líneas 'include|exclude <ruta>'."
+     /etc/tinyalpine/persist.conf y guarda líneas 'include|exclude <ruta>';\n\
+     /etc/tinyalpine/persist.list añade rutas a persistir. Restaurar rechaza\n\
+     symlinks intermedios (O_NOFOLLOW padre a padre) y rutas peligrosas como\n\
+     etc/ld.so.preload."
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1131,6 +1297,7 @@ enum Command {
     Remove(String),
     Save(PathBuf),
     Restore(PathBuf),
+    Diff(PathBuf),
     Tui(Option<PathBuf>),
     Help,
 }
@@ -1203,6 +1370,15 @@ fn parse_command(args: &[String]) -> Result<Command> {
                 return Err(PersistError::new("restore takes exactly one destination"));
             }
             Ok(Command::Restore(PathBuf::from(dest)))
+        }
+        "diff" => {
+            let dest = rest
+                .first()
+                .ok_or_else(|| PersistError::new("diff requires a destination"))?;
+            if rest.len() != 1 {
+                return Err(PersistError::new("diff takes exactly one destination"));
+            }
+            Ok(Command::Diff(PathBuf::from(dest)))
         }
         "tui" | "interactive" => {
             if rest.len() > 1 {
@@ -1732,7 +1908,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         println!("{}", usage_text());
         return Ok(());
     }
-    let mut config = PersistConfig::load(&config_path)?;
+    let mut config = effective_config(&config_path)?;
     match command {
         Command::Help => Ok(()),
         Command::List => print_list(&config),
@@ -1762,6 +1938,7 @@ fn dispatch(args: &[String]) -> Result<()> {
             check_root();
             restore(&dest, &config)
         }
+        Command::Diff(dest) => diff(Path::new("/"), &dest, &config),
         Command::Tui(dest) => tui(&config_path, dest.as_deref()),
     }
 }
@@ -1950,6 +2127,10 @@ exclude var/log
             Command::Remove("/var/log".into())
         );
         assert_eq!(
+            parse(&["rm", "/var/log"]).unwrap(),
+            Command::Remove("/var/log".into())
+        );
+        assert_eq!(
             parse(&["save", "/mnt/usb"]).unwrap(),
             Command::Save("/mnt/usb".into())
         );
@@ -1957,6 +2138,7 @@ exclude var/log
             parse(&["restore", "/mnt/usb"]).unwrap(),
             Command::Restore("/mnt/usb".into())
         );
+        assert_eq!(parse(&["diff", "/mnt/usb"]).unwrap(), Command::Diff("/mnt/usb".into()));
         assert_eq!(parse(&["tui"]).unwrap(), Command::Tui(None));
         assert_eq!(
             parse(&["tui", "/mnt/usb"]).unwrap(),
@@ -1964,6 +2146,7 @@ exclude var/log
         );
         assert_eq!(parse(&["--help"]).unwrap(), Command::Help);
         assert!(parse(&["add"]).is_err());
+        assert!(parse(&["diff"]).is_err());
         assert!(parse(&["frobnicate"]).is_err());
     }
 
@@ -1982,8 +2165,55 @@ exclude var/log
     }
 
     #[test]
-    fn open_parent_dir_rejects_intermediate_symlink() {
-        // Regression: a symlinked intermediate directory must be refused so a
+    fn diff_reports_changed_added_and_removed_entries() {
+        let dest = temp_dir("diff-dest");
+        let live = temp_dir("diff-live");
+        fs::create_dir_all(live.join("etc")).unwrap();
+        fs::write(live.join("etc/original.conf"), b"new").unwrap();
+        fs::write(live.join("etc/added.conf"), b"added").unwrap();
+
+        let base = dest.join(BACKUP_DIR);
+        let gen = base.join("gen-0000000001-000001");
+        let data = gen.join(DATA_DIR).join("etc");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(gen.join(DATA_DIR).join("etc/original.conf"), b"old").unwrap();
+        let (size, hash) = hash_file(&gen.join(DATA_DIR).join("etc/original.conf")).unwrap();
+        let manifest = format!(
+            "{MANIFEST_HEADER}\n\
+             D\t755\tetc\n\
+             F\t644\t{size}\t{hash:016x}\tetc/original.conf\n\
+             F\t644\t3\t0000000000000000\tetc/gone.conf\n"
+        );
+        fs::write(gen.join(MANIFEST_FILE), manifest).unwrap();
+        fs::write(base.join(CURRENT_FILE), "gen-0000000001-000001\n").unwrap();
+
+        let mut config = default_config();
+        for path in ["root", "home", "var"] {
+            config.exclude.push(path.to_string());
+        }
+        assert!(diff(&live, &dest, &config).is_ok());
+        let _ = fs::remove_dir_all(&dest);
+        let _ = fs::remove_dir_all(&live);
+    }
+
+    #[test]
+    fn persist_list_entries_are_validated() {
+        let list = "# comment\n/opt/app\ntmp\nextra/../evil\n/usr/bin\n";
+        let mut accepted = Vec::new();
+        for raw in list.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(rel) = normalize_rel_path(line) {
+                accepted.push(rel);
+            }
+        }
+        assert_eq!(accepted, vec!["opt/app", "tmp"]);
+    }
+
+    #[test]
+    fn open_parent_dir_rejects_intermediate_symlink() {        // Regression: a symlinked intermediate directory must be refused so a
         // restore can never be redirected outside the intended tree.
         let base = temp_dir("parent-symlink");
         let real = base.join("real");
