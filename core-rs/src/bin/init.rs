@@ -654,22 +654,96 @@ fn prepare_lowers(extensions: &[Extension]) -> io::Result<Vec<String>> {
     Ok(mounted)
 }
 
+/// Format a 16-byte ext4 UUID as the canonical 8-4-4-4-12 string.
+fn format_ext_uuid(raw: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    for (index, byte) in raw.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Read the ext2/3/4 superblock of `device` and return `(uuid, label)`.
+/// Used before udev exists (initramfs), where /dev/disk/by-uuid is empty.
+fn ext_superblock_id(device: &Path) -> Option<(String, String)> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::open(device).ok()?;
+    let mut sb = [0u8; 1024];
+    file.read_exact_at(&mut sb, 1024).ok()?;
+    // s_magic at 0x38 inside the superblock (little-endian 0xEF53).
+    if u16::from_le_bytes([sb[0x38], sb[0x39]]) != 0xEF53 {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&sb[0x68..0x78]);
+    if uuid.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut label = sb[0x78..0x88].to_vec();
+    if let Some(pos) = label.iter().position(|&c| c == 0) {
+        label.truncate(pos);
+    }
+    Some((
+        format_ext_uuid(&uuid),
+        String::from_utf8_lossy(&label).into_owned(),
+    ))
+}
+
+/// Find a block device under /dev whose ext4 UUID (or label) matches.
+fn find_ext_device(value: &str, by_label: bool) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let entries = fs::read_dir("/dev").ok()?;
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = Path::new("/dev").join(&name);
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if !meta.file_type().is_block_device() {
+            continue;
+        }
+        if let Some((uuid, label)) = ext_superblock_id(&path) {
+            let hit = if by_label { label == value } else { uuid == value };
+            if hit {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Resolve `UUID=<uuid>` / `LABEL=<label>` to a device node, like the kernel's
 /// root= syntax, so `tinyalpine.persist=UUID=...` is stable across boots.
 fn resolve_persist_device(raw: &str) -> String {
-    for (prefix, dir) in [("UUID=", "/dev/disk/by-uuid"), ("LABEL=", "/dev/disk/by-label")] {
+    for (prefix, dir, by_label) in [
+        ("UUID=", "/dev/disk/by-uuid", false),
+        ("LABEL=", "/dev/disk/by-label", true),
+    ] {
         if let Some(value) = raw.strip_prefix(prefix) {
             let path = Path::new(dir).join(value);
-            return match fs::canonicalize(&path) {
-                Ok(resolved) => resolved.to_string_lossy().into_owned(),
-                Err(e) => {
-                    warn(&format!(
-                        "persist {} no existe ({e}); se usa tal cual",
-                        path.display()
-                    ));
-                    raw.to_string()
-                }
-            };
+            if let Ok(resolved) = fs::canonicalize(&path) {
+                return resolved.to_string_lossy().into_owned();
+            }
+            // Early boot has no udev: scan block devices' ext4 superblocks.
+            if let Some(found) = find_ext_device(value, by_label) {
+                return found;
+            }
+            warn(&format!(
+                "persist {} no existe ({prefix}{value}); se usa tal cual",
+                path.display()
+            ));
+            return raw.to_string();
         }
     }
     raw.to_string()
@@ -1152,6 +1226,31 @@ mod tests {
         // A missing UUID warns and keeps the raw value (no panic).
         assert_eq!(resolve_persist_device("UUID=no-such-uuid"), "UUID=no-such-uuid");
         assert_eq!(resolve_persist_device("/dev/vda"), "/dev/vda");
+    }
+
+    #[test]
+    fn ext4_superblock_uuid_and_label_are_parsed() {
+        let dir = std::env::temp_dir().join(format!("tinyalpine-uuid-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("persist.ext4");
+        let mut bytes = vec![0u8; 2048];
+        bytes[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+        let uuid: [u8; 16] = [
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        bytes[1024 + 0x68..1024 + 0x78].copy_from_slice(&uuid);
+        bytes[1024 + 0x78..1024 + 0x7b].copy_from_slice(b"TAP");
+        fs::write(&image, &bytes).unwrap();
+        let (parsed_uuid, label) = ext_superblock_id(&image).unwrap();
+        assert_eq!(parsed_uuid, "12345678-9abc-def0-1122-334455667788");
+        assert_eq!(label, "TAP");
+        // Garbage / missing magic is ignored instead of yielding an id.
+        let junk = dir.join("junk.img");
+        fs::write(&junk, vec![0u8; 4096]).unwrap();
+        assert!(ext_superblock_id(&junk).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

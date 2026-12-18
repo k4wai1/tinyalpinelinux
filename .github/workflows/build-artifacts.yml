@@ -76,7 +76,7 @@ jobs:
             --manifest-path desktop/Cargo.toml --bins
       - name: Verify static ELF
         run: |
-          for b in core-rs/target/x86_64-unknown-linux-musl/release/{init,tiny-apk,tiny-persist,tiny-net,tiny-sys} \
+          for b in core-rs/target/x86_64-unknown-linux-musl/release/{init,tiny-apk,tiny-persist,tiny-net,tiny-sys,tiny-mod-trigger} \
                    desktop/target/x86_64-unknown-linux-musl/release/{tiny-launcher,tiny-panel}; do
             echo "== $b"
             file "$b"
@@ -92,6 +92,7 @@ jobs:
             core-rs/target/x86_64-unknown-linux-musl/release/tiny-persist
             core-rs/target/x86_64-unknown-linux-musl/release/tiny-net
             core-rs/target/x86_64-unknown-linux-musl/release/tiny-sys
+            core-rs/target/x86_64-unknown-linux-musl/release/tiny-mod-trigger
             desktop/target/x86_64-unknown-linux-musl/release/tiny-launcher
             desktop/target/x86_64-unknown-linux-musl/release/tiny-panel
           if-no-files-found: error
@@ -235,6 +236,86 @@ jobs:
             ${{ runner.temp }}/iso-out/*.iso
             ${{ runner.temp }}/iso-out/*.sha256
             ${{ runner.temp }}/iso-out/*manifest*
+          if-no-files-found: error
+          retention-days: 14
+
+  iso-server:
+    name: server ISO (hybrid BIOS+UEFI, <32 MB idle)
+    needs: [kernel, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ISO verification tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso
+
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tinyalpine-kernel
+          path: ${{ runner.temp }}/artifacts/kernel
+
+      - name: Download binaries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tinyalpine-binaries
+          path: ${{ runner.temp }}/artifacts/binaries
+
+      - name: Prepare static busybox
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          docker run --rm -v "$RUNNER_TEMP:$RUNNER_TEMP" alpine:3.22 sh -euc '
+            apk add --no-cache busybox-static >/dev/null
+            cp /bin/busybox.static "$RUNNER_TEMP/busybox.static"
+          '
+
+      - name: Locate inputs
+        id: inputs
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          KERNEL_TARBALL=$(find "$RUNNER_TEMP/artifacts/kernel" -name '*.tar.zst' -print -quit)
+          INIT=$(find "$RUNNER_TEMP/artifacts/binaries" -type f -name init -print -quit)
+          test -n "$KERNEL_TARBALL"; test -n "$INIT"
+          find "$RUNNER_TEMP/artifacts/binaries" -type f -exec chmod +x {} +
+          echo "kernel_tarball=$KERNEL_TARBALL" >> "$GITHUB_OUTPUT"
+          echo "init=$INIT" >> "$GITHUB_OUTPUT"
+          echo "core_dir=$(dirname "$INIT")" >> "$GITHUB_OUTPUT"
+          echo "busybox=$RUNNER_TEMP/busybox.static" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble server guest root, root.sqfs and tinyalpine-server-x86_64.iso
+        run: |
+          TINYALPINE_MODE=server bash scripts/sprint7/build-unified-iso.sh \
+            --kernel-tarball "${{ steps.inputs.outputs.kernel_tarball }}" \
+            --init "${{ steps.inputs.outputs.init }}" \
+            --busybox "${{ steps.inputs.outputs.busybox }}" \
+            --core-dir "${{ steps.inputs.outputs.core_dir }}" \
+            --desktop-dir "${{ steps.inputs.outputs.core_dir }}" \
+            --iso-name tinyalpine-server-x86_64.iso \
+            --out "$RUNNER_TEMP/server-iso-out" \
+            --scratch /tmp/server-iso-scratch
+
+      - name: Verify server ISO and collect manifest
+        run: |
+          set -euo pipefail
+          ISO="$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.iso"
+          test -s "$ISO"
+          xorriso -indev "$ISO" -report_el_torito plain | grep -E 'El Torito'
+          cat "$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.iso.sha256"
+          grep -E '^(kernel|extension|mode) ' \
+            "$RUNNER_TEMP/server-iso-out/tinyalpine-server-x86_64.manifest.txt"
+
+      - name: Upload server ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyalpine-server-iso
+          path: |
+            ${{ runner.temp }}/server-iso-out/tinyalpine-server-x86_64.iso
+            ${{ runner.temp }}/server-iso-out/tinyalpine-server-x86_64.iso.sha256
+            ${{ runner.temp }}/server-iso-out/tinyalpine-server-x86_64.manifest.txt
           if-no-files-found: error
           retention-days: 14
 

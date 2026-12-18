@@ -38,6 +38,7 @@ ROOT=""
 ROOT_DIR=""
 OUT_DIR=""
 SCRATCH=""
+ISO_NAME=""
 KEEP=0
 EXTS=()
 MODULES=()
@@ -67,6 +68,7 @@ while [ $# -gt 0 ]; do
         -m|--module) [ $# -ge 2 ] || die "--module needs a value"; MODULES+=("$2"); shift ;;
         --extensions-dir) [ $# -ge 2 ] || die "--extensions-dir needs a value"; EXTS+=("$2"/*.sqfs); shift ;;
         -o|--out) [ $# -ge 2 ] || die "--out needs a value"; OUT_DIR="$2"; shift ;;
+        --iso-name) [ $# -ge 2 ] || die "--iso-name needs a value"; ISO_NAME="$2"; shift ;;
         --scratch) [ $# -ge 2 ] || die "--scratch needs a value"; SCRATCH="$2"; shift ;;
         --keep) KEEP=1 ;;
         *) die "unknown argument: $1 (try --help)" ;;
@@ -155,11 +157,51 @@ i=0
 while [ "$i" -lt "$EXTCOUNT" ]; do EXTS+=("$1"); shift; i=$((i+1)); done
 while [ "$#" -gt 0 ]; do MODULES+=("$1"); shift; done
 
-APK_PKGS="bash squashfs-tools syslinux mtools dosfstools e2fsprogs xorriso grub grub-efi zstd cpio binutils file coreutils"
+APK_PKGS="bash squashfs-tools syslinux mtools dosfstools e2fsprogs xorriso grub grub-efi zstd cpio binutils file coreutils kmod"
 if ! command -v mksquashfs >/dev/null 2>&1 || ! command -v xorriso >/dev/null 2>&1 || \
    ! command -v mkfs.vfat >/dev/null 2>&1; then
     apk add --no-cache $APK_PKGS >/dev/null
 fi
+
+# kernel_release KERNEL_CONFIG: the exact kernel version string from the
+# config shipped with bzImage in the same CI artifact tarball
+# ("# Linux/x86 6.18.67 Kernel Configuration" + CONFIG_LOCALVERSION).
+kernel_release() {
+    _cfg="$1"
+    [ -f "$_cfg" ] || return 1
+    _base=$(sed -n 's/^# Linux\/x86 \([0-9][^ ]*\) Kernel Configuration.*/\1/p' "$_cfg" | head -1)
+    [ -n "$_base" ] || return 1
+    _local=$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"/\1/p' "$_cfg" | head -1)
+    printf '%s%s\n' "$_base" "$_local"
+}
+
+# Fail fast when the kernel image and the module bundle disagree: a mismatch
+# only shows up at boot as "Exec format error"/unknown symbols.
+verify_kernel_modules() {
+    _config="$1"; _modules_dir="$2"
+    [ -n "$_modules_dir" ] && [ -d "$_modules_dir" ] || return 0
+    _mod_ver=$(find "$_modules_dir" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
+    [ -n "$_mod_ver" ] || return 0
+    _kernel_ver=$(kernel_release "$_config") || {
+        echo "verify-kernel-modules: cannot read the kernel release from $_config" >&2
+        exit 1
+    }
+    if [ "$_kernel_ver" != "$_mod_ver" ]; then
+        echo "verify-kernel-modules: bzImage is '$_kernel_ver' but /lib/modules has '$_mod_ver'" >&2
+        exit 1
+    fi
+    _sample=$(find "$_modules_dir/$_mod_ver" -name '*.ko*' -print -quit 2>/dev/null)
+    if [ -n "$_sample" ]; then
+        _vermagic=$( (zstd -dc "$_sample" 2>/dev/null || cat "$_sample") | \
+            strings | grep -m1 -o 'vermagic=[^ ]*' | cut -d= -f2)
+        case "$_vermagic" in
+            "$_mod_ver"*) ;;
+            *) echo "verify-kernel-modules: vermagic '$_vermagic' does not match '$_mod_ver' ($_sample)" >&2
+               exit 1 ;;
+        esac
+    fi
+    echo "verify-kernel-modules: OK ($_mod_ver)"
+}
 
 if [ -n "$KERNEL_TARBALL" ]; then
     mkdir -p "$W/kernel-extract"
@@ -193,6 +235,9 @@ mksquashfs "$W/test-sqfs" "$OVERLAY_STAGE/usr/share/tinyalpine/test.sqfs" \
 # root exists) holds lib/firmware. Both are mounted as extensions (lowerdirs),
 # so they keep the standard layout; root.sqfs does not carry them.
 mkdir -p "$W/out"
+# Fail fast if bzImage and the module tree disagree (the Sprint 8 ISO shipped
+# a kernel that did not match its modules).
+verify_kernel_modules "$KERNEL_CONFIG" "$MODULES_DIR"
 if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
     rm -rf "$W/all-modules"
     ver_dir=$(find "$MODULES_DIR" -mindepth 1 -maxdepth 1 -type d | head -1 | sed 's#.*/##')
@@ -290,6 +335,7 @@ done
 for m in "${MODULES[@]}"; do
     ISO_ARGS+=(--module "$m")
 done
+[ -n "$ISO_NAME" ] && ISO_ARGS+=(--iso-name "$ISO_NAME")
 [ "$KEEP" = "1" ] && ISO_ARGS+=(--keep)
 
 bash "$REPO/iso-builder/build-iso.sh" "${ISO_ARGS[@]}"

@@ -59,6 +59,7 @@ ALLOW_LARGE=0
 ALLOW_UNKNOWN_ISO=0
 MAX_EMBED_BYTES=134217728
 VOLID="TINYALPINE"
+ISO_NAME=""
 EXTS=()
 MODULES=()
 
@@ -93,6 +94,7 @@ while [ $# -gt 0 ]; do
     --allow-unknown-iso9660) ALLOW_UNKNOWN_ISO=1 ;;
     --max-embed-bytes)     [ $# -ge 2 ] || ta_die "--max-embed-bytes needs a value" 2; MAX_EMBED_BYTES="$2"; shift ;;
     --volume-id)      [ $# -ge 2 ] || ta_die "--volume-id needs a value" 2; VOLID="$2"; shift ;;
+    --iso-name)       [ $# -ge 2 ] || ta_die "--iso-name needs a value" 2; ISO_NAME="$2"; shift ;;
     --keep)           KEEP=1 ;;
     --clean)          CLEAN=1 ;;
     *) ta_die "unknown argument: $1 (try --help)" 2 ;;
@@ -112,7 +114,18 @@ fi
 
 WORK="$SCRATCH/work"
 ISODIR="$WORK/iso"
-OUT="$OUT_DIR/tinyalpine-${VOLID_SLUG}.iso"
+if [ -n "$ISO_NAME" ]; then
+  case "$ISO_NAME" in
+    */*|..|.) ta_die "invalid --iso-name '$ISO_NAME' (no '/', no '..')" 2 ;;
+  esac
+  case "$ISO_NAME" in
+    *.iso) ;;
+    *) ISO_NAME="$ISO_NAME.iso" ;;
+  esac
+  OUT="$OUT_DIR/$ISO_NAME"
+else
+  OUT="$OUT_DIR/tinyalpine-${VOLID_SLUG}.iso"
+fi
 CMDLINE=""
 
 tool_paths() {

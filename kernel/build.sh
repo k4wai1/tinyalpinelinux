@@ -218,6 +218,10 @@ check_mode() {
     'CONFIG_USB_XHCI_HCD=m' \
     'CONFIG_USB_EHCI_HCD=m' \
     'CONFIG_USB_STORAGE=m' \
+    'CONFIG_BT=m' \
+    'CONFIG_BT_HCIBTUSB=m' \
+    'CONFIG_MEDIA_SUPPORT=m' \
+    'CONFIG_USB_VIDEO_CLASS=m' \
     'CONFIG_CFG80211=m' \
     'CONFIG_MAC80211=m'; do
     if grep -qxF "$key" "$FRAGMENT"; then
@@ -387,6 +391,10 @@ assert_config() {
     'CONFIG_USB_XHCI_HCD=m' \
     'CONFIG_USB_XHCI_PCI=m' \
     'CONFIG_USB_STORAGE=m' \
+    'CONFIG_BT=m' \
+    'CONFIG_BT_HCIBTUSB=m' \
+    'CONFIG_MEDIA_SUPPORT=m' \
+    'CONFIG_USB_VIDEO_CLASS=m' \
     'CONFIG_CFG80211=m' \
     'CONFIG_MAC80211=m'; do
     key="${entry%%=*}"

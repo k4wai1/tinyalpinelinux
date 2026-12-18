@@ -145,7 +145,7 @@ done
 echo "[guest] TinyAlpine binaries"
 install -d "$GR/sbin" "$GR/usr/sbin" "$GR/usr/bin" "$GR/usr/lib/tinyalpine"
 install -m755 "$CORE/init" "$GR/sbin/init"
-for b in tiny-sys tiny-persist tiny-apk tiny-net; do
+for b in tiny-sys tiny-persist tiny-apk tiny-net tiny-mod-trigger; do
     install -m755 "$CORE/$b" "$GR/usr/sbin/$b"
 done
 if [ "$GUEST_MODE" != "server" ]; then
