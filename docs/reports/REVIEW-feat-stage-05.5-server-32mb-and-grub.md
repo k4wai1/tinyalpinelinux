@@ -194,3 +194,59 @@ Verified against `/home/usb/tmp/stage055/evidence/`:
    `lsm_inode_cache` before `kmalloc-32`). All other rows match `final3`.
 
 Checks: `bash -n` clean on the changed scripts; `git diff --check` clean.
+
+---
+
+## Revisión de corrección — `f815dd1` (rama `fix/stage-05.5-baremetal-init-sigsegv`, sobre `b95ced5`)
+
+- Revisor independiente: `openkodo/deepseek-v4.1-flash-1214` (sólo lectura; sin
+  QEMU).
+- **Veredicto: APPROVED-WITH-NITS** (sin bloqueantes).
+
+### Verificado
+
+- Alcance: el commit toca sólo 7 ficheros esperados (`core-rs/src/bin/init.rs`,
+  `core-rs/src/coldplug.rs`, `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md`,
+  `iso-builder/README.md`, `iso-builder/build-iso.sh`,
+  `scripts/grub/40_custom.tinyalpine.template`,
+  `scripts/sprint4-boot/rc.init`).
+- `klog()` es totalmente fallible (sin `Mutex` global), escribe `/dev/tty0`,
+  `/dev/console` opcional y `/dev/kmsg`; no quedan
+  `print!`/`println!`/`eprintln!`/`dbg!` en `init.rs` ni `coldplug.rs`;
+  `coldplug::info/warn` se enrutan a `super::info/warn`. Marcadores
+  `[INIT-STEP]` cubren zram, cada SquashFS, extensions, tune-memory, coldplug,
+  overlay, switch-root, stage2 y exec de rc.init.
+- `rc.init` sondea `ttyS0` antes de añadirlo al `tee` y cae a `/dev/tty0` si
+  falla; sin tuberías rotas con `ttyS0` muerto. Plantilla: Debug con
+  `panic=0`, las otras con `panic=-1`, las tres con `printk.devkmsg=on`.
+- Licencia SPDX `GPL-3.0-or-later` en los 7 ficheros modificados.
+- ISO: SHA-256 real
+  `7df38da43178343420d19f6b578542dcfda8955edb40a348fe58ddd3091289ca`
+  (36 700 160 bytes), `root.sqfs` `0486e90c...`, binario `init` y `/sbin/init`
+  del invitado `5efaf539...` static-pie musl, sin `NEEDED` ni AVX.
+- Evidencia QEMU+KVM sin UART (`-serial none`) por GRUB/ext4: SSH OK,
+  `uart:unknown`, `ttyS0_write_rc=1`, `tee /dev/tty0`, zram 512 MiB,
+  `Attempted to kill init`=0; 64M/256M, Wi-Fi (`tinyalpine.wifi=1`) y Debug
+  (`panic=0`, `tinyalpine.shell=1`) conformes; escalera 32/40/48 fallan,
+  56M marginal, 64M/256M estables, cifras coinciden con
+  `/home/usb/tmp/stage055/evidence/fix/`. Instalador GRUB sin cambios
+  inseguros. Nota de discrepancia zram y instalación pendiente en sección 11.5
+  y 11.6 del reporte son honestas.
+
+### NITs
+
+1. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:362` — `free -m` decía
+   `usada 33`; la evidencia final muestra `used 29`. **Corregido** en el
+   commit de registro.
+2. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:336-338` — aclarar que en el
+   initramfs medium el binario es `/usr/lib/tinyalpine/init` (`/init` es el
+   script `init-media.sh` de 5153 bytes) y en `root.sqfs` es `/sbin/init`.
+   **Corregido** en el commit de registro.
+3. `core-rs/src/bin/init.rs:1141-1144` — los marcadores intermedios
+   `switch-root mounts moved` y `switch-root devices mounted` se emiten cuando
+   `/dev` ya se movió a `/newroot/dev`, por lo que no llegan a `/dev/kmsg` ni
+   a `/dev/tty0` (26 entradas en dmesg frente a 28 en serie en el arranque con
+   UART; se pierden con UART muerta). Los marcadores clave
+   `switch-root begin/chroot ready/done` sí sobreviven, así que el requisito
+   se cumple; queda como mejora opcional futura (fd abierto o rutas
+   `/newroot/dev/...`).

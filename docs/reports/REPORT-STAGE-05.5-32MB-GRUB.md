@@ -333,7 +333,8 @@ sea también el binario corregido), firmware extra del portátil y
 - ISO: `tinyalpine-server-x86_64.iso`, **36 700 160 bytes**,
   SHA-256 **`7df38da43178343420d19f6b578542dcfda8955edb40a348fe58ddd3091289ca`**
   (`/home/usb/tmp/stage055/iso/tinyalpine-server-x86_64.iso`).
-- `init` (initramfs y `/sbin/init` de `root.sqfs`):
+- binario `init` (`/usr/lib/tinyalpine/init` en el initramfs medium y
+  `/sbin/init` en `root.sqfs`):
   `5efaf53902d4c66026f162cb5baf34222989cdd6bab7bdf8ab30864c2b9c82d1`
   (563 408 bytes, static-pie musl, 0 `NEEDED`, 0 instrucciones AVX).
 - `root.sqfs`: `0486e90c1c02c2b4ebf308af5ea095df11f0b7685ecaa0449a7bdd3a92c0b97f`
@@ -359,7 +360,7 @@ Arranque real por GRUB/ext4 (`iso_uuid=6e0a5834-e71a-41fb-822c-d4bd915d5c7d`,
 
 | Prueba | `-m` | Serie | Resultado |
 |---|---:|---|---|
-| Entrada Mínimo | 1750 | `-serial none` (sin UART, igual que el portátil) | **SSH OK**; 26 `[INIT-STEP]` en dmesg; `uart:unknown`; escritura `ttyS0` rc=1; `tee /dev/tty0`; zram0 536 870 912 B; `free -m`: total 1695, usada 33, disponible 1640; `Attempted to kill init`=0 |
+| Entrada Mínimo | 1750 | `-serial none` (sin UART, igual que el portátil) | **SSH OK**; 26 `[INIT-STEP]` en dmesg; `uart:unknown`; escritura `ttyS0` rc=1; `tee /dev/tty0`; zram0 536 870 912 B; `free -m`: total 1695, usada 29, disponible 1640; `Attempted to kill init`=0 |
 | Entrada Mínimo | 1750 | `-serial file` | **SSH OK**; 28 `[INIT-STEP]` en el log serie (26 en dmesg del invitado); `BOOT_TEXT_OK`, `CONSOLE_SHELL_READY`; escritura `ttyS0` rc=0 |
 | Entrada Mínimo | 64 | `-serial none` | **SSH OK**; `MemTotal 38400`, `MemAvailable 5680`, `Slab 9984`; zram0 39 321 600 B; swap 38 396 KiB (1396 usados); panic=0 |
 | Entrada Mínimo | 256 | `-serial none` | **SSH OK**; `MemTotal 232624`, `MemAvailable 194024`, `Slab 10180`; zram0 119 103 488 B; swap 116 308 KiB (0 usados); panic=0 |
@@ -416,6 +417,12 @@ No fusionar con `main` hasta que el usuario confirme el arranque real.
 
 ### 11.7 Revisión
 
-Revisión independiente de la corrección: pendiente de registrar en
+Revisión independiente de la corrección registrada en
 `docs/reports/REVIEW-feat-stage-05.5-server-32mb-and-grub.md` (modelo
-`openkodo/deepseek-v4.1-flash-1214`).
+`openkodo/deepseek-v4.1-flash-1214`): **APPROVED-WITH-NITS** sobre `f815dd1`,
+sin bloqueantes. Los NITs 1 y 2 (cifra `free -m` y ruta exacta del binario
+`init`) quedan corregidos en el commit de registro; el NIT 3 queda como mejora
+menor opcional: los dos marcadores intermedios de `switch_root`
+(`mounts moved`/`devices mounted`) no llegan a `/dev/kmsg` en el breve tramo
+en que `/dev` ya se movió a `/newroot/dev`, aunque los marcadores clave
+`switch-root begin/chroot ready/done` sí sobreviven.
