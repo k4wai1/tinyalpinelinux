@@ -723,9 +723,10 @@ fn find_ext_device(value: &str, by_label: bool) -> Option<String> {
     None
 }
 
-/// Resolve `UUID=<uuid>` / `LABEL=<label>` to a device node, like the kernel's
-/// root= syntax, so `tinyalpine.persist=UUID=...` is stable across boots.
-fn resolve_persist_device(raw: &str) -> String {
+/// Look up a `UUID=<uuid>` / `LABEL=<label>` block device without warning.
+/// Returns `None` when the value is not a spec or no matching device is
+/// visible yet.
+fn lookup_persist_device(raw: &str) -> Option<String> {
     for (prefix, dir, by_label) in [
         ("UUID=", "/dev/disk/by-uuid", false),
         ("LABEL=", "/dev/disk/by-label", true),
@@ -733,15 +734,32 @@ fn resolve_persist_device(raw: &str) -> String {
         if let Some(value) = raw.strip_prefix(prefix) {
             let path = Path::new(dir).join(value);
             if let Ok(resolved) = fs::canonicalize(&path) {
-                return resolved.to_string_lossy().into_owned();
+                return Some(resolved.to_string_lossy().into_owned());
             }
             // Early boot has no udev: scan block devices' ext4 superblocks.
             if let Some(found) = find_ext_device(value, by_label) {
+                return Some(found);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Resolve `UUID=<uuid>` / `LABEL=<label>` to a device node, like the kernel's
+/// root= syntax, so `tinyalpine.persist=UUID=...` is stable across boots.
+fn resolve_persist_device(raw: &str) -> String {
+    for (prefix, dir) in [
+        ("UUID=", "/dev/disk/by-uuid"),
+        ("LABEL=", "/dev/disk/by-label"),
+    ] {
+        if let Some(value) = raw.strip_prefix(prefix) {
+            if let Some(found) = lookup_persist_device(raw) {
                 return found;
             }
             warn(&format!(
                 "persist {} no existe ({prefix}{value}); se usa tal cual",
-                path.display()
+                Path::new(dir).join(value).display()
             ));
             return raw.to_string();
         }
@@ -749,8 +767,30 @@ fn resolve_persist_device(raw: &str) -> String {
     raw.to_string()
 }
 
+/// USB mass storage and virtio disks enumerate asynchronously; wait up to
+/// 15 seconds for the persistence device before giving up.
+fn resolve_persist_device_wait(raw: &str) -> String {
+    let is_spec = raw.starts_with("UUID=") || raw.starts_with("LABEL=");
+    if !is_spec {
+        for _ in 0..60 {
+            if Path::new(raw).exists() {
+                return raw.to_string();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        return raw.to_string();
+    }
+    for _ in 0..60 {
+        if let Some(found) = lookup_persist_device(raw) {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    resolve_persist_device(raw)
+}
+
 fn mount_persistence(cmd: &Cmdline) -> Option<PathBuf> {
-    let device = resolve_persist_device(cmd.persist.as_ref()?);
+    let device = resolve_persist_device_wait(cmd.persist.as_ref()?);
     let base = PathBuf::from(RUNTIME).join("persist");
     if let Err(e) = fs::create_dir_all(&base) {
         warn(&format!("cannot create persistence mountpoint: {e}"));

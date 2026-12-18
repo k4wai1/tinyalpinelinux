@@ -642,6 +642,8 @@ if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     fi
     if grep -q 'tinyalpine.nopersist=1' /proc/cmdline; then
         echo "USB_PERSIST_DISABLED: tinyalpine.nopersist=1"
+    elif grep -q 'tinyalpine.persist=' /proc/cmdline; then
+        echo "USB_PERSIST_HOOK_SKIPPED: tinyalpine.persist= (gestionado por init)"
     elif grep -q 'tinyalpine.usb.persist=save' /proc/cmdline; then
         sprint7_usb_save
     elif [ -d /sys/bus/usb/devices ] && \
