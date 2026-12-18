@@ -148,14 +148,32 @@ fn trigger(class: Class, unload: bool, dry_run: bool) -> i32 {
         println!("ya cargados: {}", plan.already.join(" "));
     }
     if unload {
-        let mut code = EXIT_OK;
-        for name in module::unload_candidates(class, &loaded) {
-            let rc = run_modprobe(&module::unload_argv(&name), dry_run);
-            if rc != EXIT_OK {
-                code = rc;
+        // Two passes: releasing dependents first lets the next pass unload the
+        // modules that were still in use during the first one. The exit code
+        // reflects the final state, not the intermediate failures.
+        for _ in 0..2 {
+            let candidates = module::unload_candidates(
+                class,
+                &module::loaded_modules(
+                    &fs::read_to_string("/proc/modules").unwrap_or_default(),
+                ),
+            );
+            if candidates.is_empty() {
+                break;
+            }
+            for name in candidates {
+                let _ = run_modprobe(&module::unload_argv(&name), dry_run);
             }
         }
-        return code;
+        let remaining = module::unload_candidates(
+            class,
+            &module::loaded_modules(&fs::read_to_string("/proc/modules").unwrap_or_default()),
+        );
+        if remaining.is_empty() {
+            return EXIT_OK;
+        }
+        eprintln!("tiny-mod-trigger: siguen cargados: {}", remaining.join(" "));
+        return EXIT_ERROR;
     }
     let mut code = EXIT_OK;
     for name in &plan.load {

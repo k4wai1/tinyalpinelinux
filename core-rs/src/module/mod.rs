@@ -332,13 +332,12 @@ pub fn class_prefixes(class: Class) -> &'static [&'static str] {
     }
 }
 
-/// Loaded modules belonging to `class`, in reverse load order so that
-/// dependents are unloaded before the modules they depend on.
+/// Loaded modules belonging to `class`, in load order (dependencies first) so
+/// that a caller can retry the whole family after releasing dependents.
 pub fn unload_candidates(class: Class, loaded: &[String]) -> Vec<String> {
     let prefixes = class_prefixes(class);
     let mut out: Vec<String> = loaded
         .iter()
-        .rev()
         .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
         .cloned()
         .collect();
@@ -466,12 +465,12 @@ mod tests {
         assert_eq!(
             unload_candidates(Class::Audio, &loaded),
             vec![
-                "snd_hda_intel",
-                "snd_hda_core",
-                "snd_timer",
-                "snd_pcm",
+                "soundcore",
                 "snd",
-                "soundcore"
+                "snd_pcm",
+                "snd_timer",
+                "snd_hda_core",
+                "snd_hda_intel"
             ]
         );
         assert_eq!(unload_candidates(Class::Docker, &loaded), vec!["bridge"]);
