@@ -33,6 +33,9 @@
 #[path = "../apk/mod.rs"]
 mod apk;
 
+#[path = "../module/mod.rs"]
+mod module;
+
 use apk::container::{read_index_text, verify_index_signature, ApkContainer, SignatureStatus};
 use apk::index::{parse_apkindex, DepName, Dependency, IndexEntry};
 use apk::layer::{build_layer, cleanup_stale_staging, ensure_disk_staging, LayerBuildReport};
@@ -41,6 +44,7 @@ use apk::modes::{
 };
 use apk::resolver::{satisfies, RepoIndex, RepoPolicy, ResolveRequest, Resolver};
 use apk::search;
+use module::Class;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -861,6 +865,54 @@ fn proc_uses_mountpoint(proc_root: &Path, mountpoint: &Path) -> bool {
     false
 }
 
+/// Load the on-demand kernel modules a program needs, through
+/// `tiny-mod-trigger` (which runs `modprobe-ta` and honours the exclusions).
+/// Best effort: a missing trigger, an excluded module or a module absent from
+/// the bundle never blocks the program. `TINYAPK_NO_MOD_TRIGGER=1` disables it.
+fn trigger_modules_for_program(program: &str) {
+    if std::env::var("TINYAPK_NO_MOD_TRIGGER").as_deref() == Ok("1") {
+        return;
+    }
+    let Some(class) = Class::for_program(program) else {
+        return;
+    };
+    run_module_trigger(class);
+}
+
+fn trigger_modules_for_packages(packages: &[String]) {
+    if std::env::var("TINYAPK_NO_MOD_TRIGGER").as_deref() == Ok("1") {
+        return;
+    }
+    let mut classes: Vec<Class> = Vec::new();
+    for package in packages {
+        if let Some(class) = Class::for_package(package) {
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+    }
+    for class in classes {
+        run_module_trigger(class);
+    }
+}
+
+fn run_module_trigger(class: Class) {
+    match Command::new("tiny-mod-trigger")
+        .args(["trigger", class.as_str()])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "tiny-apk: tiny-mod-trigger {} terminó con {status} (no bloquea)",
+            class.as_str()
+        ),
+        Err(error) => eprintln!(
+            "tiny-apk: no se pudo ejecutar tiny-mod-trigger para {}: {error}",
+            class.as_str()
+        ),
+    }
+}
+
 fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
     let opts = Options::parse(args)?;
     let repos = opts.repositories();
@@ -1043,6 +1095,9 @@ fn cmd_add(args: &[String], upgrade: bool) -> Result<(), String> {
                 opts.positionals.len()
             );
         }
+    }
+    if !upgrade {
+        trigger_modules_for_packages(&opts.positionals);
     }
     Ok(())
 }
@@ -1918,6 +1973,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let probe = ProcMounts;
     let mut session = SharedSession::new(DEFAULT_REFS);
     let outcome = session.run(&mut ops, &probe, &plan)?;
+    trigger_modules_for_program(&plan.command[0]);
     let code = propagated_exit_code(outcome.exit_code);
     if code != 0 {
         std::process::exit(code);

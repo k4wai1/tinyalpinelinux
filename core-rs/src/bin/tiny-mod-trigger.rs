@@ -42,27 +42,7 @@ fn root_dir() -> PathBuf {
 /// Map a program name to the module class it needs. `None` means the program
 /// does not need on-demand modules.
 pub fn class_for_program(program: &str) -> Option<Class> {
-    let name = program
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or(program)
-        .trim_end_matches(".static");
-    let base = name.split('.').next().unwrap_or(name);
-    match name {
-        "mount.cifs" => Some(Class::Cifs),
-        "mount.nfs" => Some(Class::Nfs),
-        _ => match base {
-            "alsa-utils" | "aplay" | "arecord" | "amixer" | "alsactl" | "mpv" | "mplayer"
-            | "pipewire" | "wireplumber" | "pulseaudio" | "pactl" | "paplay" => Some(Class::Audio),
-            "docker" | "dockerd" | "containerd" | "podman" | "nerdctl" => Some(Class::Docker),
-            "bluetoothctl" | "bluetoothd" | "btmgmt" | "bluetooth" => Some(Class::Bluetooth),
-            "guvcview" | "cheese" | "fswebcam" | "v4l2-ctl" | "uvcvideo" => Some(Class::Camera),
-            "smbclient" | "smbstatus" | "cifs" => Some(Class::Cifs),
-            "showmount" | "nfsstat" | "nfs" => Some(Class::Nfs),
-            _ => None,
-        },
-    }
+    Class::for_program(program)
 }
 
 /// Does the binary link `lib` (e.g. `libasound.so`)? Reads the ELF dynamic

@@ -49,6 +49,49 @@ impl Class {
             _ => None,
         }
     }
+
+    /// Class needed by a program name (used by the tiny-apk hooks).
+    pub fn for_program(program: &str) -> Option<Self> {
+        let name = program
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or(program)
+            .trim_end_matches(".static");
+        match name {
+            "mount.cifs" => return Some(Class::Cifs),
+            "mount.nfs" => return Some(Class::Nfs),
+            _ => {}
+        }
+        let base = name.split('.').next().unwrap_or(name);
+        match base {
+            "alsa-utils" | "aplay" | "arecord" | "amixer" | "alsactl" | "mpv" | "mplayer"
+            | "pipewire" | "wireplumber" | "pulseaudio" | "pactl" | "paplay" => Some(Class::Audio),
+            "docker" | "dockerd" | "containerd" | "podman" | "nerdctl" => Some(Class::Docker),
+            "bluetoothctl" | "bluetoothd" | "btmgmt" | "bluetooth" => Some(Class::Bluetooth),
+            "guvcview" | "cheese" | "fswebcam" | "v4l2-ctl" | "uvcvideo" => Some(Class::Camera),
+            "smbclient" | "smbstatus" | "cifs" => Some(Class::Cifs),
+            "showmount" | "nfsstat" | "nfs" => Some(Class::Nfs),
+            _ => None,
+        }
+    }
+
+    /// Classes a package pulls in when installed.
+    pub fn for_package(package: &str) -> Option<Self> {
+        let name = package.trim();
+        let base = name.split(|c: char| matches!(c, '=' | '<' | '>' | '~')).next().unwrap_or(name);
+        match base {
+            "alsa-utils" | "alsa-lib" | "mpv" | "pipewire" | "pulseaudio" | "wireplumber" => {
+                Some(Class::Audio)
+            }
+            "docker" | "dockerd" | "containerd" | "podman" => Some(Class::Docker),
+            "bluez" | "bluez-utils" | "bluetoothctl" => Some(Class::Bluetooth),
+            "cifs-utils" | "samba" | "samba-client" => Some(Class::Cifs),
+            "nfs-utils" => Some(Class::Nfs),
+            "v4l-utils" | "guvcview" | "cheese" | "fswebcam" => Some(Class::Camera),
+            _ => None,
+        }
+    }
 }
 
 /// Core modules of each class, loaded in this order (dependencies first).
@@ -315,6 +358,12 @@ mod tests {
         assert_eq!(Class::parse("nfs"), Some(Class::Nfs));
         assert_eq!(Class::parse("bogus"), None);
         assert_eq!(Class::Docker.as_str(), "docker");
+        assert_eq!(Class::for_program("aplay"), Some(Class::Audio));
+        assert_eq!(Class::for_program("mount.cifs"), Some(Class::Cifs));
+        assert_eq!(Class::for_program("htop"), None);
+        assert_eq!(Class::for_package("alsa-utils=1.2"), Some(Class::Audio));
+        assert_eq!(Class::for_package("docker"), Some(Class::Docker));
+        assert_eq!(Class::for_package("curl"), None);
     }
 
     #[test]
