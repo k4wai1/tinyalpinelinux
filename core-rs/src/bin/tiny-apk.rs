@@ -873,7 +873,7 @@ fn trigger_modules_for_program(program: &str) {
     if std::env::var("TINYAPK_NO_MOD_TRIGGER").as_deref() == Ok("1") {
         return;
     }
-    let Some(class) = Class::for_program(program) else {
+    let Some(class) = module::class_for_program_file(program) else {
         return;
     };
     run_module_trigger(class);

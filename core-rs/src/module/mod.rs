@@ -94,6 +94,49 @@ impl Class {
     }
 }
 
+/// Does the binary at `path` reference `library` (e.g. `libasound.so`)?
+/// A plain byte scan of the ELF is enough for a NEEDED/musl-loader check and
+/// keeps the tools free of an ELF parser dependency.
+pub fn binary_needs_library(path: &Path, library: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let needle = library.as_bytes();
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Resolve a program name or path the same way the shell would.
+pub fn resolve_program_path(program: &str) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(program);
+    if program.contains('/') {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Class needed by a program: by name, or because the binary is linked to
+/// `libasound.so` (so any audio program triggers the sound stack, not only
+/// the well-known names).
+pub fn class_for_program_file(program: &str) -> Option<Class> {
+    if let Some(class) = Class::for_program(program) {
+        return Some(class);
+    }
+    let path = resolve_program_path(program)?;
+    binary_needs_library(&path, "libasound.so").then_some(Class::Audio)
+}
+
 /// Core modules of each class, loaded in this order (dependencies first).
 /// Driver-specific modules (e.g. `snd_hda_intel` vs `snd_usb_audio`) are
 /// appended by the caller after probing the hardware modalias.

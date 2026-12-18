@@ -45,21 +45,15 @@ pub fn class_for_program(program: &str) -> Option<Class> {
     Class::for_program(program)
 }
 
-/// Does the binary link `lib` (e.g. `libasound.so`)? Reads the ELF dynamic
-/// section as text, which is enough for a `NEEDED` substring check and keeps
-/// the tool dependency-free.
+/// Does the binary link `lib` (e.g. `libasound.so`)? Kept as a thin wrapper
+/// around the shared helper so the trigger tests exercise the real probe.
 pub fn binary_needs_library(path: &Path, library: &str) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    let needle = library.as_bytes();
-    bytes
-        .windows(needle.len())
-        .any(|window| window == needle)
+    module::binary_needs_library(path, library)
 }
 
-/// Audio hardware classes found in sysfs (PCI multimedia 0x0403 and USB audio
-/// interface class 01), returned as the driver names to load.
+/// Audio hardware classes found in sysfs (PCI multimedia 0x0403 / modalias
+/// `bc04sc03` and USB audio interface class 01 / `ic01`), returned as the
+/// driver names to load.
 pub fn audio_driver_modules(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let pci = root.join("sys/bus/pci/devices");
@@ -69,8 +63,11 @@ pub fn audio_driver_modules(root: &Path) -> Vec<String> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            // 0x0403 is the PCI base class/subclass "multimedia audio".
-            if class.starts_with("0x0403") {
+            let modalias = fs::read_to_string(entry.path().join("modalias"))
+                .unwrap_or_default();
+            // PCI base class/subclass 0x0403 is "multimedia audio"; the same
+            // device appears in its modalias as bc04sc03.
+            if class.starts_with("0x0403") || modalias.contains("bc04sc03") {
                 out.push("snd_hda_intel".to_string());
             }
         }
@@ -80,7 +77,9 @@ pub fn audio_driver_modules(root: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let class = fs::read_to_string(entry.path().join("bInterfaceClass"))
                 .unwrap_or_default();
-            if class.trim() == "01" {
+            let modalias = fs::read_to_string(entry.path().join("modalias"))
+                .unwrap_or_default();
+            if class.trim() == "01" || modalias.contains("ic01") {
                 out.push("snd_usb_audio".to_string());
             }
         }
@@ -88,6 +87,12 @@ pub fn audio_driver_modules(root: &Path) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Program or class -> module class, including binaries linked to
+/// `libasound.so` whose name is not one of the well-known audio tools.
+pub fn class_for_target(target: &str) -> Option<Class> {
+    Class::parse(target).or_else(|| module::class_for_program_file(target))
 }
 
 /// Modules for `class`, including the hardware-specific drivers for audio.
@@ -191,6 +196,65 @@ fn trigger(class: Class, unload: bool, dry_run: bool) -> i32 {
     code
 }
 
+/// Load or unload one explicit module (used by `tiny-sys mod load|unload
+/// <module>`). Exclusions are checked before any `modprobe-ta` invocation.
+fn trigger_module(raw: &str, unload: bool, dry_run: bool) -> i32 {
+    if let Some(class) = Class::parse(raw) {
+        return trigger(class, unload, dry_run);
+    }
+    let name = module::normalize_name(raw);
+    if name.is_empty() {
+        eprintln!("tiny-mod-trigger: nombre de módulo vacío");
+        return EXIT_USAGE;
+    }
+    let root = root_dir();
+    let exclusions = module::load_exclusions(&root);
+    let loaded = loaded_modules();
+    if module::is_excluded(&name, &exclusions) {
+        eprintln!(
+            "tiny-mod-trigger: {name} excluido en /etc/tinyalpine/module-exclusions.conf; \
+             no se toca modprobe"
+        );
+        return EXIT_UNAVAILABLE;
+    }
+    if unload {
+        if !loaded.iter().any(|item| item == &name) {
+            println!("no cargado: {name}");
+            return EXIT_OK;
+        }
+        return run_modprobe(&module::unload_argv(&name), dry_run);
+    }
+    let modules = vec![name.clone()];
+    let plan = match module::plan(&modules, &root, &loaded, &exclusions) {
+        Ok(plan) => plan,
+        Err(PlanError::Excluded(name)) => {
+            eprintln!(
+                "tiny-mod-trigger: {name} excluido en /etc/tinyalpine/module-exclusions.conf; \
+                 no se carga nada"
+            );
+            return EXIT_UNAVAILABLE;
+        }
+    };
+    for missing in &plan.missing {
+        eprintln!("tiny-mod-trigger: {missing} no está en all-modules.sqfs (se omite)");
+    }
+    if plan.load.is_empty() {
+        if !plan.missing.is_empty() {
+            return EXIT_UNAVAILABLE;
+        }
+        println!("ya cargados: {}", plan.already.join(" "));
+        return EXIT_OK;
+    }
+    let mut code = EXIT_OK;
+    for name in &plan.load {
+        let rc = run_modprobe(&module::load_argv(name), dry_run);
+        if rc != EXIT_OK {
+            code = rc;
+        }
+    }
+    code
+}
+
 fn usage() {
     println!(
         "tiny-mod-trigger — carga bajo demanda de módulos del kernel\n\
@@ -198,11 +262,12 @@ fn usage() {
          USO:\n\
          \x20 tiny-mod-trigger trigger <programa|clase> [--unload] [--dry-run]\n\
          \x20 tiny-mod-trigger plan <clase>\n\
+         \x20 tiny-mod-trigger load|unload <módulo> [--dry-run]\n\
          \x20 tiny-mod-trigger list\n\
          \n\
          clases: audio, docker, bluetooth, camera, cifs, nfs\n\
          programas: aplay, mpv, pipewire, pulseaudio, docker, bluetoothctl,\n\
-         mount.cifs, mount.nfs, ...\n\
+         mount.cifs, mount.nfs, y cualquier binario enlazado a libasound.so\n\
          \n\
          Toda carga pasa por modprobe-ta y respeta\n\
          /etc/tinyalpine/module-exclusions.conf (excluido => código 3).\n\
@@ -263,6 +328,31 @@ fn dispatch(args: &[String]) -> i32 {
                 }
             }
         }
+        "load" | "unload" => {
+            let mut dry_run = false;
+            let mut target: Option<&String> = None;
+            for arg in &rest {
+                match arg.as_str() {
+                    "--dry-run" | "-n" => dry_run = true,
+                    other if other.starts_with('-') => {
+                        eprintln!("tiny-mod-trigger: opción desconocida: {other}");
+                        return EXIT_USAGE;
+                    }
+                    _ => {
+                        if target.is_some() {
+                            eprintln!("tiny-mod-trigger: {command} acepta un solo módulo");
+                            return EXIT_USAGE;
+                        }
+                        target = Some(arg);
+                    }
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("tiny-mod-trigger: {command} requiere un módulo");
+                return EXIT_USAGE;
+            };
+            trigger_module(target, command == "unload", dry_run)
+        }
         "trigger" => {
             let mut unload = false;
             let mut dry_run = false;
@@ -282,8 +372,7 @@ fn dispatch(args: &[String]) -> i32 {
                 eprintln!("tiny-mod-trigger: trigger requiere un programa o clase");
                 return EXIT_USAGE;
             };
-            let class = Class::parse(target).or_else(|| class_for_program(target));
-            match class {
+            match class_for_target(target) {
                 Some(class) => trigger(class, unload, dry_run),
                 None => {
                     eprintln!("tiny-mod-trigger: {target} no necesita módulos bajo demanda");
@@ -351,6 +440,16 @@ mod tests {
         assert!(binary_needs_library(&path, "libasound.so"));
         assert!(!binary_needs_library(&path, "libpipewire"));
         assert!(!binary_needs_library(&base.join("missing"), "libasound.so"));
+        // A non-well-known binary linked to libasound.so triggers audio.
+        let target = path.display().to_string();
+        assert_eq!(class_for_target(&target), Some(Class::Audio));
+        assert_eq!(class_for_target("htop"), None);
+        let plain = base.join("fake-no-sound");
+        fs::write(&plain, b"\x7fELF...libc.so").unwrap();
+        assert_eq!(
+            class_for_target(&plain.display().to_string()),
+            None
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
