@@ -44,9 +44,15 @@ fi
 GUEST_MODE=${GUEST_MODE:-desktop}
 
 if [ "$GUEST_MODE" = "server" ]; then
+    # The server profile needs nothing from edge (no wlroots/scenefx); staying
+    # on stable v3.22 keeps the firmware packages that still ship iwlwifi-105
+    # for the Intel Centrino Wireless-N 105 of the reference laptop.
+    REPOS="--repository https://dl-cdn.alpinelinux.org/alpine/v3.22/main \
+--repository https://dl-cdn.alpinelinux.org/alpine/v3.22/community"
     SERVER_PKGS="alpine-baselayout busybox-static musl alpine-keys kmod \
         dropbear runit iw wpa_supplicant wireless-regdb iproute2 \
-        squashfs-tools ca-certificates curl eudev util-linux"
+        squashfs-tools ca-certificates curl eudev util-linux \
+        linux-firmware-rtl_nic"
     # shellcheck disable=SC2086
     apk --root "$GR" --initdb --arch x86_64 --keys-dir /etc/apk/keys --no-scripts \
         $REPOS add --no-cache $SERVER_PKGS >/dev/null

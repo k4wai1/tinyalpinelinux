@@ -16,7 +16,7 @@
 #     (--core-dir DIR --desktop-dir DIR | --root-dir DIR | --root FILE) \
 #     [--mango FILE] [--overlay DIR] [--modules-dir DIR] \
 #     [--extension FILE]... [--extensions-dir DIR]... \
-#     [--iso-name FILE] [--cmdline-extra ARGS] \
+#     [--iso-name FILE] [--cmdline-extra ARGS] [--firmware-extra DIR] \
 #     --out DIR [--scratch DIR] [--keep]
 #
 # Exit codes: 0 ok, 1 runtime error, 2 usage error.
@@ -41,6 +41,7 @@ OUT_DIR=""
 SCRATCH=""
 ISO_NAME=""
 CMDLINE_EXTRA=""
+FIRMWARE_EXTRA=""
 KEEP=0
 EXTS=()
 MODULES=()
@@ -72,6 +73,7 @@ while [ $# -gt 0 ]; do
         -o|--out) [ $# -ge 2 ] || die "--out needs a value"; OUT_DIR="$2"; shift ;;
         --iso-name) [ $# -ge 2 ] || die "--iso-name needs a value"; ISO_NAME="$2"; shift ;;
         --cmdline-extra) [ $# -ge 2 ] || die "--cmdline-extra needs a value"; CMDLINE_EXTRA="$2"; shift ;;
+        --firmware-extra) [ $# -ge 2 ] || die "--firmware-extra needs a value"; FIRMWARE_EXTRA="$2"; shift ;;
         --scratch) [ $# -ge 2 ] || die "--scratch needs a value"; SCRATCH="$2"; shift ;;
         --keep) KEEP=1 ;;
         *) die "unknown argument: $1 (try --help)" ;;
@@ -154,7 +156,7 @@ KERNEL="$3"; KERNEL_TARBALL="$4"; KERNEL_CONFIG="$5"
 INIT_BIN="$6"; BUSYBOX="$7"
 CORE_DIR="$8"; DESKTOP_DIR="$9"; MANGO="${10}"; OVERLAY_STAGE="${11}"
 MODULES_DIR="${12}"; ROOT="${13}"; ROOT_DIR="${14}"; OUT_DIR="${15}"
-KEEP="${16}"; ISO_NAME="${17}"; CMDLINE_EXTRA="${18}"; EXTCOUNT="${19}"; shift 19
+KEEP="${16}"; ISO_NAME="${17}"; CMDLINE_EXTRA="${18}"; FIRMWARE_EXTRA="${19}"; EXTCOUNT="${20}"; shift 20
 EXTS=(); MODULES=()
 i=0
 while [ "$i" -lt "$EXTCOUNT" ]; do EXTS+=("$1"); shift; i=$((i+1)); done
@@ -311,6 +313,17 @@ if [ -n "$ROOT_SRC_DIR" ]; then
         rm -rf "$W/firmware-image"
         mkdir -p "$W/firmware-image/lib"
         cp -a "$FIRMWARE_DIR" "$W/firmware-image/lib/firmware"
+        # Extra single firmware files for specific hardware (e.g. the Intel
+        # Centrino Wireless-N 105 of the reference laptop) without pulling a
+        # whole vendor package into firmware.sqfs.
+        if [ -n "$FIRMWARE_EXTRA" ] && [ -d "$FIRMWARE_EXTRA" ]; then
+            find "$FIRMWARE_EXTRA" -type f | while IFS= read -r fw; do
+                rel=${fw#"$FIRMWARE_EXTRA"/}
+                mkdir -p "$(dirname "$W/firmware-image/lib/firmware/$rel")"
+                cp -f "$fw" "$W/firmware-image/lib/firmware/$rel"
+                echo "firmware-extra: $rel"
+            done
+        fi
         mkdir -p "$W/out"
         mksquashfs "$W/firmware-image" "$W/out/firmware.sqfs" -comp zstd \
             -all-root -no-xattrs -processors 1 -noappend >/dev/null
@@ -401,6 +414,7 @@ add_mount "$MANGO"
 add_mount "$ROOT"
 add_mount "$ROOT_DIR"
 add_mount "$MODULES_DIR"
+add_mount "$FIRMWARE_EXTRA"
 for e in "${EXTS[@]}"; do add_mount "$e"; done
 for m in "${MODULES[@]}"; do add_mount "$m"; done
 
@@ -420,7 +434,7 @@ docker run --rm \
         "$KERNEL" "$KERNEL_TARBALL" "$KERNEL_CONFIG" \
         "$INIT_BIN" "$BUSYBOX" "$CORE_DIR" "$DESKTOP_DIR" "$MANGO" \
         "$OVERLAY_STAGE" "$MODULES_DIR" "$ROOT" "$ROOT_DIR" "$OUT_DIR" "$KEEP" \
-        "$ISO_NAME" "$CMDLINE_EXTRA" \
+        "$ISO_NAME" "$CMDLINE_EXTRA" "$FIRMWARE_EXTRA" \
         "${#EXT_ARGS[@]}" "${EXT_ARGS[@]}" "${MODULE_ARGS[@]}"
 
 echo "--- output ---"

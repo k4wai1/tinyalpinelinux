@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# 40_custom.tinyalpine.template - TinyAlpine entries for /etc/grub.d/40_custom.
+#
+# The file is a template, not installed automatically:
+#   * @BOOT_UUID@ is the UUID of the partition holding /boot/tinyalpine/
+#     (on this laptop /dev/sda1: 6e0a5834-e71a-41fb-822c-d4bd915d5c7d).
+#   * The ISO lives at /boot/tinyalpine/tinyalpine.iso on that partition.
+# Install by copying the three menuentry blocks below the "exec tail -n +3 $0"
+# line of /etc/grub.d/40_custom, then run update-grub. Nothing else in
+# 40_custom (or in Debian/Loc-OS entries) is touched.
+#
+# Boot works two ways: GRUB maps the ISO with loopback and hands the kernel
+# iso_uuid/iso_file, so init-media.sh can also re-find the ISO from a partition
+# UUID even if GRUB's loop device numbering differs.
+
+menuentry "TinyAlpine Server — Minimo (32MB test / Ethernet)" {
+    insmod ext2
+    insmod loopback
+    search --no-floppy --fs-uuid --set=root @BOOT_UUID@
+    loopback loop /boot/tinyalpine/tinyalpine.iso
+    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.mode=server iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
+    initrd (loop)/boot/initramfs.cpio.zst
+}
+
+menuentry "TinyAlpine Server — Con Wi-Fi Autodetect" {
+    insmod ext2
+    insmod loopback
+    search --no-floppy --fs-uuid --set=root @BOOT_UUID@
+    loopback loop /boot/tinyalpine/tinyalpine.iso
+    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=4 panic=-1 zswap.enabled=0 tinyalpine.mode=server tinyalpine.wifi=1 iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
+    initrd (loop)/boot/initramfs.cpio.zst
+}
+
+menuentry "TinyAlpine Server — Debug / Consola (loglevel=7)" {
+    insmod ext2
+    insmod loopback
+    search --no-floppy --fs-uuid --set=root @BOOT_UUID@
+    loopback loop /boot/tinyalpine/tinyalpine.iso
+    linux (loop)/boot/bzImage console=tty0 console=ttyS0,115200 loglevel=7 panic=-1 zswap.enabled=0 tinyalpine.mode=server tinyalpine.shell=1 iso_uuid=@BOOT_UUID@ iso_file=/boot/tinyalpine/tinyalpine.iso tinyalpine.ext=/ext/root.sqfs tinyalpine.ext=/ext/all-modules.sqfs tinyalpine.ext=/ext/firmware.sqfs
+    initrd (loop)/boot/initramfs.cpio.zst
+}

@@ -1,0 +1,237 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# REPORT-STAGE-05.5-32MB-GRUB
+
+Etapa 5.5: medición real del suelo de RAM del perfil Server, optimizaciones
+seguras, verificación de Wi-Fi/Ethernet del portátil de referencia y
+preparación de la instalación en GRUB junto a Debian / Loc-OS.
+
+- Rama: `feat/stage-05.5-server-32mb-and-grub` (base `13ef398c`).
+- Licencia: `GPL-3.0-or-later` en todos los ficheros nuevos/modificados.
+- Kernel de las pruebas: `6.18.67-tinyalpine` del artefacto CI del run
+  `50241186612`; binarios Rust musl del mismo artefacto más los cambios de
+  esta etapa compilados localmente con el toolchain musl del host
+  (`rustc 1.85.0` + `rust-std` musl, `RUSTFLAGS='-C target-feature=+crt-static'`).
+
+## 1. Escalera de arranque real (ISO de Etapa 5)
+
+Arranque directo desde ISO (`-cdrom ... -boot d`), QEMU+KVM
+(`-enable-kvm -cpu host -smp 1`), un QEMU a la vez bajo `timeout`, esperando
+SSH por `hostfwd`. Kernel y módulos del CI (kernel completo, 210 módulos).
+
+Escalera sobre la ISO de Etapa 5 (`07ea0438...`, run anterior):
+
+| `-m` | Resultado | Detalle del log serie |
+|---:|---|---|
+| 32M | NO arranca | sin salida serie (el kernel no llega a consola) |
+| 40M | NO arranca | sin salida serie |
+| 44M | NO arranca | sin salida serie |
+| 48M | NO arranca | `Kernel panic - not syncing: System is deadlocked on memory` al montar `root.sqfs` |
+| 52M | NO (sin SSH) | rc.init arranca pero el OOM mata `rc.init`/`ip` |
+| 56M | SÍ (marginal) | `DHCP_OK`, `SSHD_STARTED`; tras optimizar, SSH alcanzable con ~1.4 MB disponibles |
+| 64M | SÍ (estable) | SSH y consola completas |
+
+Conclusión de partida: **32 MB no es viable con el kernel completo de CI**;
+el suelo real estaba entre 52 y 56 MB.
+
+## 2. Optimizaciones aplicadas (seguras para Server)
+
+1. **ZRAM primero** (ya ocurría antes de montar extensiones en `init`:
+   `setup_zram()` se ejecuta antes de `load_extensions`/coldplug/overlay).
+   Ahora además:
+   - `vm.swappiness=100` y `vm.page-cluster=0` escritos justo después de
+     activar zram y antes del pico de coldplug/overlay
+     (`tune_memory_pressure()` en `core-rs/src/bin/init.rs`). `page-cluster=0`
+     lee swap de a una página: el valor por defecto (8 páginas contiguas)
+     falla por fragmentación en invitados pequeños ("deadlocked on memory").
+   - **zram = RAM completa en invitados <128 MB** (antes la mitad), acotado
+     por el máximo de 512 MB; en equipos mayores sigue siendo la mitad. A 48 MB
+     la mitad (24 MB) se agotaba durante el arranque; con 48 MB de swap
+     comprimido el pico cabe y 56 MB pasa a arrancar.
+2. **Secuencialidad**: `init` monta `root/all-modules/firmware`, hace
+   coldplug y overlay en orden; `rc.init` levanta `runsvdir`, red (DHCP) y
+   `dropbear` de forma secuencial con `sv up` sobre `/run/service/<svc>`.
+   No hay carreras de zstd/Slab superpuestas.
+3. **Initramfs**: el kernel libera el `initrd` tras desempaquetarlo
+   (`Freeing initrd memory: 1464K`) y `switch_root` mueve el root compuesto
+   sobre `/`; el `rootfs` (ramfs) del initramfs queda como raíz no
+   desmontable por diseño (documentado), pero sus datos ya no se usan.
+4. **Bloque de SquashFS**: probado `-b 4096` frente a `131072` (4K vs 128K).
+   Resultado: la ISO crece (root.sqfs 13.9 → 16.5 MB, ISO 38 MB) y el suelo
+   no mejora (48 MB sigue sin arrancar, 56 MB sigue siendo el primer arranque
+   con SSH), así que **se mantiene el bloque por defecto de 128 KB**.
+5. **Duplicados initramfs/all-modules**: el initramfs lleva 12 módulos
+   (libata, libahci, ahci, ata_piix, usbcore, usb-common, ehci-hcd, ehci-pci,
+   xhci-hcd, xhci-pci, usb-storage, r8169) que también están en
+   `all-modules.sqfs`. Son necesarios para ver el medio de arranque antes de
+   montar las extensiones (no se pueden quitar sin romper el arranque desde
+   USB/loopback); el initramfs comprimido pesa ~1.5 MB, por lo que el
+   impacto en RAM es mínimo.
+
+### Comparación de compresión de ZRAM
+
+El kernel de CI trae **sólo el backend zstd** para zram
+(`CONFIG_ZRAM_BACKEND_ZSTD=y`, `CONFIG_ZRAM_BACKEND_LZO/LZ4 is not set`;
+`CONFIG_CRYPTO_ZSTD/LZ4 is not set`). Cambiar a `lz4`/`lzo-rle` exige
+recompilar el kernel, y la política de esta etapa prohíbe compilar en local:
+la comparación queda pendiente de un build en GitHub Actions. Con zstd el
+sistema **sí arranca por debajo de 64 MB** (56 MB con SSH, 64 MB estable).
+
+## 3. Escalera final (ISO de 5.5: zram completo, page-cluster=0, firmware del portátil)
+
+ISO final local `fdfa114ed624c68743209440a85728f91a96262fa446dde56f9c9cf8b4ed3933`
+(35 MB, misma base CI + firmware `iwlwifi-105-6.ucode.zst` y `rtl_nic`):
+
+| `-m` | Resultado | Datos del invitado |
+|---:|---|---|
+| 32M | NO | sin salida serie |
+| 48M | NO | `Kernel panic - not syncing: System is deadlocked on memory` |
+| 56M | SÍ (marginal) | `MemTotal 30388 kB`, `MemAvailable 1416 kB`, `Slab 8760 kB`, `SUnreclaim 7936 kB`, `PageTables 876 kB`, swap 30 MB con 3.4 MB usados |
+| 64M | SÍ (estable) | `MemTotal 38580 kB`, `MemAvailable 6636 kB`, `Slab 9040 kB`, `SUnreclaim 7944 kB`, `PageTables 928 kB`, swap 38 MB con 24 kB usados |
+| 256M | SÍ | `MemTotal 232808 kB`, `free` usado 27.9 MB, `Slab 9132 kB` |
+
+**Respuesta corta:** con el kernel completo de CI el mínimo estable es
+**64 MB** (56 MB arranca pero con menos de 2 MB disponibles, frágil). 32 MB
+reales no son alcanzables sin un kernel más pequeño (sección 6).
+
+### Top de `/proc/slabinfo` (64 MB, arranque con red y SSH)
+
+```
+kernfs_node_cache  13740  13740    136   30  1
+zs_handle-zram0     2560   2560      8  512  1
+lsm_inode_cache     2375   2409     56   73  1
+vmap_area           1904   1904     72   56  1
+kmalloc-8           1536   1536      8  512  1
+kmalloc-16          1536   1536     16  256  1
+kmalloc-64          1152   1152     64   64  1
+kmalloc-32           946   1024     32  128  1
+dentry               641    945    192   21  1
+radix_tree_node      646    686    584   14  2
+kmalloc-96           672    672     96   42  1
+kmalloc-512          568    568    512    8  1
+kmalloc-cg-8         512    512      8  512  1
+kmalloc-4k           472    472   4096    8  8
+kmalloc-256          448    448    256   16  1
+```
+
+El mayor consumidor es `kernfs_node_cache` (~1.8 MB, nodos de sysfs para los
+dispositivos PCI/USB que descubre el kernel) seguido de `SUnreclaim`
+(~7.9 MB) de estructuras del kernel (`vmap_area`, dentries, inodos). El
+`Slab` total (~9 MB) es el suelo que impone el kernel completo, no las
+extensiones (que son loop+SquashFS de sólo lectura).
+
+## 4. Hardware de red del portátil de referencia (sólo lectura)
+
+- **Ethernet**: Realtek RTL8111/8168/8211/8411 PCIe Gigabit
+  (`10ec:8168`), driver `r8169`, firmware `rtl_nic/rtl8168*.fw`.
+- **Wi-Fi**: Intel Centrino Wireless-N 105 (`8086:0894`, subsistema
+  `8086:0022`), driver `iwlwifi` (+`iwldvm`/`iwlmvm`), firmware
+  `iwlwifi-105-6.ucode`.
+- **Partición de arranque**: `/dev/sda1` (ext4, raíz montada) con UUID
+  **`6e0a5834-e71a-41fb-822c-d4bd915d5c7d`** (leído de `findmnt`/`lsblk`, no
+  truncado).
+
+### Presencia en la ISO
+
+| Elemento | Dónde | Estado |
+|---|---|---|
+| `r8169.ko.zst` | `all-modules.sqfs` | presente |
+| `iwlwifi.ko.zst`, `iwlmvm.ko.zst`, `iwldvm.ko.zst` | `all-modules.sqfs` | presentes |
+| `rtl_nic/rtl8168*.fw.zst` (13 ficheros) | `firmware.sqfs` | presentes |
+| `iwlwifi-105-6.ucode.zst` | `firmware.sqfs` | presente vía `--firmware-extra` |
+
+`linux-firmware-other` de v3.22 incluye los 166 ficheros iwlwifi (firmware
+de 83 MB en la ISO). Para no engordar la imagen se añadió
+`--firmware-extra DIR` a `build-unified-iso.sh`: copia sólo los ficheros que
+se le pasen dentro de `firmware.sqfs`. El fichero exacto del portátil
+(`iwlwifi-105-6.ucode.zst`, 213898 bytes) se obtiene de
+`linux-firmware-other=20250509-r0` y la ISO final vuelve a 35 MB.
+
+Comprobado en el invitado: `/lib/firmware/iwlwifi-105-6.ucode.zst` y 13
+`rtl8168*` presentes; drivers `iwlwifi`/`iwlmvm`/`r8169` en el árbol.
+`tiny-net detect` responde rc=0 sin hardware Wi-Fi (`wifi: none`) y detecta
+`wlan0` como `wifi mac80211_hwsim` cuando se crea una interfaz inalámbrica
+real con `mac80211_hwsim`. `tiny-net wifi scan` sin interfaz devuelve rc=3
+con mensaje claro (no se bloquea). No existe NIC Wi-Fi emulable en QEMU; la
+prueba con hardware real requiere el portátil.
+
+En perfil Server se añadió el flag opcional **`tinyalpine.wifi=1`**: ejecuta
+`wifi_setup` (driver por modalias, rfkill, firmware, wpa_supplicant si hay
+config) sin cambiar el modo mínimo por defecto (`WIFI_DISABLED: mode=server`).
+
+## 5. Arranque desde ISO en ext4 (loopback)
+
+`init-media.sh` sigue soportando `iso_uuid=<UUID> iso_file=/ruta/iso`:
+monta la partición en `/host`, hace `losetup -r` del ISO y monta ISO9660 en
+`/media`, reintentando hasta 60 veces. Verificado en QEMU con un disco crudo
+ext4 (MBR + partición con la ISO en `/boot/tinyalpine/tinyalpine.iso`, sin
+`-cdrom`):
+
+```
+tinyalpine: iso_file=/boot/tinyalpine/tinyalpine.iso via /dev/loop0 (/dev/vda1)
+/dev/loop0: [65025]:15 (/host/boot/tinyalpine/tinyalpine.iso)
+SSHD_STARTED
+LOOPBACK_BOOT_OK
+```
+
+(El camino necesita además los `tinyalpine.ext=` en la cmdline, que la ISO de
+GRUB ya hornea en su propio `grub.cfg`; la plantilla de 40_custom los incluye.)
+
+## 6. Por qué 32 MB reales no son alcanzables con este kernel
+
+A 48 MB el kernel mismo hace panic antes de completar el montaje de la
+primera extensión; a 56 MB `MemAvailable` queda por debajo de 2 MB. El
+`Slab` (~9 MB) y `SUnreclaim` (~8 MB) del kernel completo (1606 opciones
+`=y`, incl. drm, fb, netfilter, 9p, cgroups/memcg, x2apic, etc.) imponen el
+suelo. Bajar a 32 MB exige un kernel Server reducido (sin drm/fb/audio,
+menos familias de red, menos drivers `=y`) compilado en GitHub Actions, lo
+cual queda fuera del alcance seguro de esta etapa sin arriesgar la
+compatibilidad del kernel completo que usa la edición certificada.
+
+## 7. Instalación en GRUB (preparada, no aplicada)
+
+Se prepararon (sin tocar el sistema instalado todavía):
+
+- `scripts/grub/40_custom.tinyalpine.template`: tres entradas
+  `TinyAlpine Server — Minimo (32MB test / Ethernet)`,
+  `... Con Wi-Fi Autodetect` (`tinyalpine.wifi=1`) y
+  `... Debug / Consola (loglevel=7)`, todas con `loopback` sobre
+  `/boot/tinyalpine/tinyalpine.iso`, UUID `@BOOT_UUID@` y `iso_uuid`/`iso_file`.
+- `scripts/grub/install-tinyalpine-grub.sh`: respalda `/etc/default/grub`,
+  `/etc/grub.d/40_custom`, `/boot/grub/grub.cfg` y `/boot/tinyalpine/` en
+  `/root/grub-backup-stage55/`; copia la ISO y extrae `bzImage`/`initrd.img`
+  con `xorriso` (sin `dd` ni particiones); reemplaza **sólo** los
+  `menuentry "TinyAlpine...` de `40_custom`; fija `GRUB_TIMEOUT_STYLE=menu` y
+  `GRUB_TIMEOUT=10`; ejecuta `update-grub` y `grub-script-check`.
+
+Pendiente de confirmación del usuario y contraseña de `sudo`: en esta sesión
+`sudo -n true` falla (`a password is required`). El script no escribe
+contraseñas en ningún fichero.
+
+## 8. Código y validación
+
+Pruebas del host:
+- `cargo test --target x86_64-unknown-linux-gnu --bin init` → 20 passed
+  (incluye el nuevo caso de zram a 64 MB = RAM completa y el de specs de
+  persistencia vacías/traversal).
+- `bash -n`/`sh -n` limpios en `init.rs`-scripts tocados, `rc.init`,
+  `assemble-guest-root.sh`, `build-unified-iso.sh`, `boot-ladder-*.sh`,
+  `install-tinyalpine-grub.sh`.
+
+Evidencia: `/home/usb/tmp/stage055/evidence/ladder-*` (escaleras),
+`wifi-guest.txt`, `wifi2-guest.txt`, `loopboot/result.txt`, `build-opt*.log`.
+
+## 9. Limitaciones honestas
+
+- 32 MB reales **no** se logran con el kernel completo; mínimo estable 64 MB
+  (56 MB marginal). Se documenta, no se finge.
+- La comparación zstd vs lz4/lzo-rle no se pudo ejecutar: el kernel sólo
+  compila zstd para zram y recompilar está prohibido en local.
+- Wi-Fi real no se puede probar en QEMU (no hay NIC Wi-Fi emulada); se
+  verificó driver, firmware, `tiny-net detect` y una interfaz inalámbrica real
+  con `mac80211_hwsim`.
+- `/dev/sdb` (lector Multi-Card) no tiene partición montada y reporta tamaño
+  0; no hay `sdb1` con UUID que leer. La partición de arranque real es
+  `/dev/sda1` (`6e0a5834-...`). Si el usuario se refería a otra unidad, debe
+  conectarla/montarla para leer su UUID exacto.
+- La instalación en GRUB no se aplicó: falta la confirmación del usuario y la
+  contraseña de `sudo`.

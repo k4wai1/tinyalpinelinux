@@ -257,9 +257,17 @@ fn page_size() -> u64 {
 
 fn choose_zram_size(total_kb: u64, page: u64) -> u64 {
     let page = if page == 0 { 4096 } else { page };
-    // Half of the detected RAM, clamped to the ZRAM bounds.
-    let half = total_kb.saturating_mul(1024) / 2;
-    let size = half.min(ZRAM_MAX_BYTES).max(ZRAM_MIN_BYTES);
+    // On small guests half of RAM is only 16-24 MB of swap, which the boot
+    // peak exhausts; give those systems the full detected RAM (still bounded
+    // by the cap and compressed, so it costs little real memory). Larger
+    // systems keep half of RAM.
+    let small = total_kb < 128 * 1024;
+    let asked = if small {
+        total_kb.saturating_mul(1024)
+    } else {
+        total_kb.saturating_mul(1024) / 2
+    };
+    let size = asked.min(ZRAM_MAX_BYTES).max(ZRAM_MIN_BYTES);
     let aligned = (size / page) * page;
     if aligned < page {
         page
@@ -366,6 +374,36 @@ fn enable_swap(device: &str) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Sysctl tuning for a RAM-tight boot: write each `path value` pair when the
+/// sysctl exists, ignoring the ones this kernel does not provide.
+fn write_sysctls(pairs: &[(&str, &str)]) -> io::Result<()> {
+    let mut last_err = None;
+    for (path, value) in pairs {
+        let file = Path::new(path);
+        if !file.exists() {
+            continue;
+        }
+        if let Err(e) = fs::write(file, format!("{value}\n")) {
+            last_err = Some(io::Error::new(e.kind(), format!("{path}: {e}")));
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Prefer compressed zram over dropping file cache, and read swap in single
+/// pages: on a 32-64 MB guest the boot peak is swap-heavy, and page-cluster=3
+/// (8 pages per read) allocates an 8-page contiguous block that fails under
+/// fragmentation ("deadlocked on memory"). page-cluster=0 reads one page.
+fn tune_memory_pressure() -> io::Result<()> {
+    write_sysctls(&[
+        ("/proc/sys/vm/swappiness", "100"),
+        ("/proc/sys/vm/page-cluster", "0"),
+    ])
 }
 
 fn zram_total_kb() -> u64 {
@@ -1168,6 +1206,11 @@ fn run() -> Result<(), InitError> {
             cmd.exclude.join(",")
         ));
     }
+    // Reserve swap space for the coldplug + overlay + userspace peak before
+    // those allocations happen: zram must already be active here.
+    if let Err(e) = tune_memory_pressure() {
+        warn(&format!("cannot tune memory pressure: {e}"));
+    }
     match coldplug::run_with_exclusions(&mode, &lower_base, &cmd.exclude) {
         Ok(report) => info(&format!(
             "coldplug profile={} loaded={} skipped={} mounted={}",
@@ -1207,8 +1250,8 @@ mod tests {
         assert_eq!(choose_zram_size(2_097_152, 4096), 512 * 1024 * 1024);
         // 512 MiB RAM -> 256 MiB (half, under the cap).
         assert_eq!(choose_zram_size(524_288, 4096), 256 * 1024 * 1024);
-        // 64 MiB RAM -> 32 MiB (half, above the minimum).
-        assert_eq!(choose_zram_size(65_536, 4096), 32 * 1024 * 1024);
+        // 64 MiB RAM is "small": full RAM instead of half, still bounded.
+        assert_eq!(choose_zram_size(65_536, 4096), 64 * 1024 * 1024);
         // Very small RAM clamps to the minimum.
         assert_eq!(choose_zram_size(16_384, 4096), 16 * 1024 * 1024);
         assert_eq!(choose_zram_size(1_000_000, 4096) % 4096, 0);

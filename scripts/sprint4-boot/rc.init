@@ -631,7 +631,15 @@ if [ -f /usr/lib/tinyalpine/sprint7-hooks.sh ]; then
     echo "BOOT_MODE=$boot_mode"
     case "$boot_mode" in
         desktop) wifi_setup ;;
-        *) echo "WIFI_DISABLED: mode=$boot_mode" ;;
+        *)
+            # Server stays minimal, but tinyalpine.wifi=1 opts into the same
+            # autodetection (driver + firmware + optional wpa_supplicant).
+            if grep -q 'tinyalpine\.wifi=1' /proc/cmdline; then
+                wifi_setup
+            else
+                echo "WIFI_DISABLED: mode=$boot_mode"
+            fi
+            ;;
     esac
     if [ "$boot_mode" = "desktop" ] || grep -q 'tinyalpine\.audio=1' /proc/cmdline; then
         sound_setup
