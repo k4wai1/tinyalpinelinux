@@ -78,8 +78,17 @@ compartidas (`loop_backing_mount`, `flock`/refcount).
   usa `O_NOFOLLOW` padre a padre (`openat`) contra TOCTOU; `etc/ld.so.preload`
   se rechaza al parsear config/list, al añadir, en el manifiesto y al
   restaurar. Un manifiesto manipulado con `etc/ld.so.preload` y un symlink
-  intermedio en la ruta de destino se rechazan en QEMU (código 1, sin escribir
-  a través del enlace).
+  intermedio en la ruta de destino se rechazan (política, código 3, sin
+  escribir a través del enlace).
+- Códigos de salida 0/1/2/3: `0` OK, `1` error genérico/E-S, `2` uso o
+  argumentos inválidos, `3` rechazo de política/seguridad (`etc/ld.so.preload`,
+  symlink TOCTOU, traversal, dominio excluido o manifiesto manipulado).
+  Los logs QEMU de la tabla 5 se capturaron antes de esta reclasificación
+  (mostraban 1); el mapeo 0/1/2/3 está cubierto por el test unitario
+  `exit_code_contract_is_0_1_2_3`.
+- El subcomando `tui` (ratatui) preexistente de `acb29c0` se conserva
+  **intacto** y documentado; NO se elimina porque se reutilizará en las
+  Etapas 6–10. Las adiciones de la Etapa 4 son sólo CLI.
 - Persistencia USB real en dos arranques: guardado con
   `tinyalpine.usb.persist=save`, apagado, y arranque nuevo sin flag que
   auto-restaura el token desde la partición `TAPERSIST`.
@@ -121,11 +130,9 @@ Notas de honestidad:
   `USB_VIDEO_CLASS`): las clases quedan implementadas y se reportan como
   ausentes del bundle.
 - `tiny-sys` y `tiny-persist` conservan la TUI ratatui **preexistente** de la
-  base `acb29c0` (subcomando `tui`). Las adiciones de la Etapa 4 son sólo CLI;
-  una lectura estricta de “NO ratatui TUI” exigiría un trabajo aparte para
-  retirar esa funcionalidad anterior. `tiny-persist` mantiene además el
-  contrato de salida de la base (0 éxito, 1 error); los códigos 0/1/2/3
-  documentados en la sección 3 corresponden a `tiny-sys`.
+  base `acb29c0` (subcomando `tui`), intacta a propósito: se reutilizará en
+  las Etapas 6–10. Las adiciones de la Etapa 4 son sólo CLI. `tiny-persist`
+  alinea ahora su contrato de salida al estándar 0/1/2/3 (ver sección 4).
 
 ## 6. Revisión
 
