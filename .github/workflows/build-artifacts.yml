@@ -266,7 +266,8 @@ jobs:
         env:
           RUNNER_TEMP: ${{ runner.temp }}
         run: |
-          docker run --rm -v "$RUNNER_TEMP:$RUNNER_TEMP" alpine:3.22 sh -euc '
+          docker run --rm -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -e RUNNER_TEMP="$RUNNER_TEMP" alpine:3.22 sh -euc '
             apk add --no-cache busybox-static >/dev/null
             cp /bin/busybox.static "$RUNNER_TEMP/busybox.static"
           '
