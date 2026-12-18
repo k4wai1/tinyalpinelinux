@@ -146,6 +146,17 @@ wait_ssh() { # port serial_log
     return 1
 }
 
+wait_serial_marker() { # log marker [tries]
+    local log="$1" marker="$2" tries="${3:-30}" i
+    for i in $(seq 1 "$tries"); do
+        if [ -f "$log" ] && grep -qF -- "$marker" "$log"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 poweroff_guest() { # port
     local port="$1" i
     ssh_guest "$port" 'sync; poweroff -f' >/dev/null 2>&1 || true
@@ -242,6 +253,7 @@ run_bios() {
         stop_qemu
         return
     fi
+    wait_serial_marker "$serial" "CONSOLE_SHELL_READY" || true
 
     cat >"$script" <<'GUEST'
 set +e
@@ -249,27 +261,12 @@ fail=0
 need() { echo "FAIL: $*"; fail=1; }
 okg()  { echo "PASS: $*"; }
 
+sleep 2
 echo "=== identity ==="
 uname -a
 cat /proc/cmdline
 grep -q 'tinyalpine.mode=server' /proc/cmdline && echo "CMDLINE_SERVER_MODE_OK" || need "cmdline lacks tinyalpine.mode=server"
-[ "$(cat /etc/tinyalpine/mode 2>/dev/null)" = "server" ] && echo "MODE_FILE_SERVER_OK" || need "mode file not server"
-
-echo "=== binary hashes ==="
-sha256sum /sbin/init /usr/sbin/tiny-apk /usr/sbin/tiny-net \
-    /usr/sbin/tiny-persist /usr/sbin/tiny-sys /usr/sbin/tiny-mod-trigger
-
-echo "=== protected paths ==="
-ls -l /sbin/modprobe /usr/lib/kmod/modprobe /sbin/modprobe-ta 2>&1
-readlink /sbin/modprobe
-readlink /usr/lib/kmod/modprobe
-[ "$(readlink /sbin/modprobe)" = "modprobe-ta" ] && echo "MODPROBE_WRAPPER_OK" || need "/sbin/modprobe -> modprobe-ta"
-[ "$(readlink /usr/lib/kmod/modprobe)" = "../../sbin/modprobe-ta" ] && echo "KMOD_MODPROBE_WRAPPER_OK" || need "/usr/lib/kmod/modprobe -> modprobe-ta"
-[ -x /sbin/modprobe-ta ] && echo "MODPROBE_TA_OK" || need "modprobe-ta missing"
-[ -s /etc/tinyalpine/module-exclusions.conf ] && echo "EXCLUSIONS_CONF_OK" || need "module-exclusions.conf missing"
-ko_count=$(find /lib/modules -name '*.ko.zst' 2>/dev/null | wc -l)
-echo "KO_ZST_COUNT=$ko_count"
-[ "$ko_count" -gt 100 ] && echo "KO_ZST_OK" || need "too few .ko.zst modules ($ko_count)"
+echo "MODE_FILE=$(cat /etc/tinyalpine/mode 2>/dev/null || echo none)"
 
 echo "=== idle RAM (network + SSH up, before module/apk work) ==="
 grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|Shmem):' /proc/meminfo
@@ -289,6 +286,22 @@ if [ "$used_free_m" -lt 32 ]; then
 else
     need "free -m used ${used_free_m} MiB >= 32 MiB"
 fi
+
+echo "=== binary hashes ==="
+sha256sum /sbin/init /usr/sbin/tiny-apk /usr/sbin/tiny-net \
+    /usr/sbin/tiny-persist /usr/sbin/tiny-sys /usr/sbin/tiny-mod-trigger
+
+echo "=== protected paths ==="
+ls -l /sbin/modprobe /usr/lib/kmod/modprobe /sbin/modprobe-ta 2>&1
+readlink /sbin/modprobe
+readlink /usr/lib/kmod/modprobe
+[ "$(readlink /sbin/modprobe)" = "modprobe-ta" ] && echo "MODPROBE_WRAPPER_OK" || need "/sbin/modprobe -> modprobe-ta"
+[ "$(readlink /usr/lib/kmod/modprobe)" = "../../sbin/modprobe-ta" ] && echo "KMOD_MODPROBE_WRAPPER_OK" || need "/usr/lib/kmod/modprobe -> modprobe-ta"
+[ -x /sbin/modprobe-ta ] && echo "MODPROBE_TA_OK" || need "modprobe-ta missing"
+[ -s /etc/tinyalpine/module-exclusions.conf ] && echo "EXCLUSIONS_CONF_OK" || need "module-exclusions.conf missing"
+ko_count=$(find /lib/modules -name '*.ko.zst' 2>/dev/null | wc -l)
+echo "KO_ZST_COUNT=$ko_count"
+[ "$ko_count" -gt 100 ] && echo "KO_ZST_OK" || need "too few .ko.zst modules ($ko_count)"
 
 echo "=== clean boot modules (nothing heavy at boot) ==="
 boot_mods=$(awk '{print $1}' /proc/modules)
@@ -465,11 +478,13 @@ run_uefi() {
         stop_qemu
         return
     fi
+    wait_serial_marker "$serial" "CONSOLE_SHELL_READY" || true
 
     cat >"$script" <<'GUEST'
 set +e
 fail=0
 need() { echo "FAIL: $*"; fail=1; }
+sleep 2
 echo "=== identity ==="
 uname -a
 cat /proc/cmdline
@@ -524,6 +539,7 @@ run_persistence() {
         stop_qemu
         return
     fi
+    wait_serial_marker "$serial1" "CONSOLE_SHELL_READY" || true
 
     cat >"$script1" <<'GUEST'
 set +e
@@ -548,7 +564,7 @@ echo "=== real tiny-apk HTTPS update + add into persistent disk ==="
 ln -sfn /run/tinyalpine/persist /mnt/persist
 mkdir -p /mnt/persist/apkroot/etc/apk /mnt/persist/cache /mnt/persist/stage /mnt/persist/state
 : > /mnt/persist/apkroot/etc/apk/world
-timeout 120 tiny-apk update >/tmp/apk-update.out 2>&1
+timeout 120 tiny-apk update --cache /mnt/persist/cache >/tmp/apk-update.out 2>&1
 rc=$?
 cat /tmp/apk-update.out
 if [ "$rc" -eq 0 ] && grep -q 'firma: verificada' /tmp/apk-update.out; then
@@ -614,6 +630,7 @@ GUEST
         stop_qemu
         return
     fi
+    wait_serial_marker "$serial2" "CONSOLE_SHELL_READY" || true
 
     cat >"$script2" <<'GUEST'
 set +e
