@@ -111,3 +111,52 @@ Verified against `/home/usb/tmp/stage055/evidence/`:
     iwlwifi-105", but the server package list only adds `linux-firmware-rtl_nic`;
     `iwlwifi-105` is injected later from `linux-firmware-other` via
     `--firmware-extra`. The comment should say so.
+
+---
+
+## Re-review — `a58b712` (on top of `4a21988`)
+
+- Scope: read-only review of `git show a58b712`, current files, evidence in
+  `/home/usb/tmp/stage055/evidence/`; no QEMU run.
+- **Verdict: APPROVED-WITH-NITS** (no blockers).
+
+### NIT status
+
+- Report slabinfo now matches `ladder-final2/m64-guest.txt` (`zs_handle 512`,
+  `lsm_inode 811/1022`, `dentry 727/1260`); 56M profile described; 40M ladder
+  row added; 20 tests explained as 14 init + 6 coldplug; baseline 56M
+  `MemAvailable 0 kB` clarified. **Fixed** (provenance note below).
+- Ladder scripts: default ISO variable now `stage055`, both scripts kill only
+  their own QEMU pid (TERM + KILL escalation), disk comment matches 161 MiB.
+  **Fixed** (header comment nit below).
+- GRUB installer: pristine backups kept on rerun, `mktemp` + cleanup trap,
+  marked BEGIN/END block replaced idempotently, no unconditional
+  `chmod 644 /etc/default/grub`. **Fixed** (report wording nit below).
+- `--firmware-extra`: non-directory errors out, trailing slash stripped.
+  **Fixed** for normal absolute paths (canonicalization nit below).
+- `init`: 128 MiB zram boundary documented and tested; every failed sysctl
+  logged and first error returned. **Fixed**.
+- `rc.init`: `tinyalpine.wifi=1` matched as a whole token; `wifi6-serial.log`
+  shows `WIFI_MODALIASES`/`WIFI_DRIVER_MATCH`, no `WIFI_DISABLED`, and
+  `SSHD_STARTED`; `ladder-final3` supports 32/40/48 fail, 56 marginal,
+  64/256 stable. **Fixed**.
+- Regression checks: `cargo test --target x86_64-unknown-linux-gnu --bin init`
+  → 20 passed; `iso-builder/tests/run-tests.sh` → 3 suites passed;
+  `bash -n`/`sh -n` clean; `git diff --check` clean.
+
+### Remaining NITs
+
+1. `scripts/boot-ladder-qemu.sh:14` — header still documents the stale
+   default `/home/usb/tmp/stage05/...`; actual default at line 26 is `stage055`.
+2. `scripts/sprint7/build-unified-iso.sh:321,419,439` — trailing slash is
+   stripped, but the path is not canonicalized before being passed into the
+   container while `add_mount` mounts the canonical path; relative/symlink
+   `--firmware-extra` can still mismatch. Validation also only runs inside the
+   root-has-firmware branch (`:312,319`).
+3. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:206-207` — still says only
+   `menuentry "TinyAlpine...` blocks are replaced; installation now replaces
+   the marked BEGIN/END block.
+4. `docs/reports/REPORT-STAGE-05.5-32MB-GRUB.md:81,89-91,97` — cites ISO
+   `fdfa114...` / `ladder-final2`; current ISO is `c17cb1e1...` (build-opt5)
+   and `ladder-final3` differs slightly while supporting the same conclusions
+   (56M marginal, 64M/256M stable). Optional provenance note.

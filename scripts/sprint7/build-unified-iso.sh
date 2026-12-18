@@ -84,6 +84,11 @@ done
 [ -n "$OUT_DIR" ] || die "--out is required"
 SCRATCH="${SCRATCH:-$OUT_DIR/scratch}"
 mkdir -p "$OUT_DIR" "$SCRATCH"
+FIRMWARE_EXTRA=${FIRMWARE_EXTRA%/}
+if [ -n "$FIRMWARE_EXTRA" ]; then
+    [ -d "$FIRMWARE_EXTRA" ] || die "--firmware-extra is not a directory: $FIRMWARE_EXTRA"
+    FIRMWARE_EXTRA="$(cd "$FIRMWARE_EXTRA" && pwd -P)"
+fi
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 
@@ -317,10 +322,8 @@ if [ -n "$ROOT_SRC_DIR" ]; then
         # Centrino Wireless-N 105 of the reference laptop) without pulling a
         # whole vendor package into firmware.sqfs.
         if [ -n "$FIRMWARE_EXTRA" ]; then
-            [ -d "$FIRMWARE_EXTRA" ] || { echo "build-unified-iso: --firmware-extra is not a directory: $FIRMWARE_EXTRA" >&2; exit 1; }
-            extra="${FIRMWARE_EXTRA%/}"
-            find "$extra" -type f | while IFS= read -r fw; do
-                rel=${fw#"$extra"/}
+            find "$FIRMWARE_EXTRA" -type f | while IFS= read -r fw; do
+                rel=${fw#"$FIRMWARE_EXTRA"/}
                 mkdir -p "$(dirname "$W/firmware-image/lib/firmware/$rel")"
                 cp -f "$fw" "$W/firmware-image/lib/firmware/$rel"
                 echo "firmware-extra: $rel"

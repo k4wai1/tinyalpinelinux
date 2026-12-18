@@ -78,7 +78,7 @@ sistema **sí arranca por debajo de 64 MB** (56 MB con SSH, 64 MB estable).
 
 ## 3. Escalera final (ISO de 5.5: zram completo, page-cluster=0, firmware del portátil)
 
-ISO final local `fdfa114ed624c68743209440a85728f91a96262fa446dde56f9c9cf8b4ed3933`
+ISO final local `c17cb1e1b8dc057d1a22c08477409a61c85ef9bf2aaf971b5e8bf29cd1573bac`
 (35 MB, misma base CI + firmware `iwlwifi-105-6.ucode.zst` y `rtl_nic`):
 
 | `-m` | Resultado | Datos del invitado |
@@ -86,9 +86,9 @@ ISO final local `fdfa114ed624c68743209440a85728f91a96262fa446dde56f9c9cf8b4ed393
 | 32M | NO | sin salida serie |
 | 40M | NO | sin salida serie (comprobado también en el run final) |
 | 48M | NO | `Kernel panic - not syncing: System is deadlocked on memory` |
-| 56M | SÍ (marginal) | `MemTotal 30388 kB`, `MemAvailable 1416 kB`, `Slab 8760 kB`, `SUnreclaim 7936 kB`, `PageTables 876 kB`, swap 30 MB con 3.4 MB usados |
-| 64M | SÍ (estable) | `MemTotal 38580 kB`, `MemAvailable 6636 kB`, `Slab 9040 kB`, `SUnreclaim 7944 kB`, `PageTables 928 kB`, swap 38 MB con 24 kB usados |
-| 256M | SÍ | `MemTotal 232808 kB`, `free` usado 27.9 MB, `Slab 9132 kB` |
+| 56M | SÍ (marginal) | `MemTotal 30392 kB`, `MemAvailable 1488 kB`, `Slab 8776 kB`, `SUnreclaim 7952 kB`, `PageTables 820 kB`, swap 30 MB con 3.4 MB usados |
+| 64M | SÍ (estable) | `MemTotal 38584 kB`, `MemAvailable 8256 kB`, `Slab 9092 kB`, `SUnreclaim 7944 kB`, `PageTables 928 kB`, swap 38 MB con 140 kB usados |
+| 256M | SÍ | `MemTotal 232808 kB`, `free` usado 27.7 MB, `Slab 9124 kB` |
 
 **Respuesta corta:** con el kernel completo de CI el mínimo estable es
 **64 MB** (56 MB arranca pero con menos de 2 MB disponibles, frágil). 32 MB
@@ -101,10 +101,10 @@ kernfs_node_cache  13740  13740    136   30  1
 vmap_area           1904   1904     72   56  1
 kmalloc-8           1536   1536      8  512  1
 kmalloc-16          1536   1536     16  256  1
-dentry               727   1260    192   21  1
+dentry              1365   1365    192   21  1
 kmalloc-64          1152   1152     64   64  1
 kmalloc-32           949   1024     32  128  1
-lsm_inode_cache      811   1022     56   73  1
+lsm_inode_cache     1095   1095     56   73  1
 kmalloc-96           672    672     96   42  1
 kmalloc-512          560    560    512    8  1
 zs_handle-zram0      512    512      8  512  1
@@ -115,8 +115,8 @@ kmalloc-4k           408    408   4096    8  8
 ```
 
 A 56 MB el top es el mismo salvo más presión de swap
-(`zs_handle-zram0 1024`, `lsm_inode_cache 811/876`, `dentry 503/630`) y
-`MemAvailable 1416 kB`. El mayor consumidor es `kernfs_node_cache`
+(`zs_handle-zram0 1024`, `lsm_inode_cache 770/803`, `dentry 515/630`) y
+`MemAvailable 1488 kB`. El mayor consumidor es `kernfs_node_cache`
 (~1.8 MB, nodos de sysfs para los dispositivos PCI/USB que descubre el
 kernel) seguido de `SUnreclaim` (~7.9 MB) de estructuras del kernel
 (`vmap_area`, dentries, inodos). El `Slab` total (~9 MB) es el suelo que
@@ -204,7 +204,8 @@ Se prepararon (sin tocar el sistema instalado todavía):
   `/etc/grub.d/40_custom`, `/boot/grub/grub.cfg` y `/boot/tinyalpine/` en
   `/root/grub-backup-stage55/`; copia la ISO y extrae `bzImage`/`initrd.img`
   con `xorriso` (sin `dd` ni particiones); reemplaza **sólo** los
-  `menuentry "TinyAlpine...` de `40_custom`; fija `GRUB_TIMEOUT_STYLE=menu` y
+  `menuentry "TinyAlpine...` (bloque marcado `# BEGIN/END tinyalpine`) de
+  `40_custom`; fija `GRUB_TIMEOUT_STYLE=menu` y
   `GRUB_TIMEOUT=10`; ejecuta `update-grub` y `grub-script-check`.
 
 Pendiente de confirmación del usuario y contraseña de `sudo`: en esta sesión

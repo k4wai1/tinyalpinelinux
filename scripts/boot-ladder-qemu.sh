@@ -11,7 +11,7 @@
 #   boot-ladder-qemu.sh [MEM_MB...]        (default: 32 40 48 64 256)
 #
 # Environment:
-#   ISO       server ISO (default /home/usb/tmp/stage05/iso/tinyalpine-server-x86_64.iso)
+#   ISO       server ISO (default /home/usb/tmp/stage055/iso/tinyalpine-server-x86_64.iso)
 #   SHARE     host share with ssh/ keypair (default /home/usb/tmp/stage055/share)
 #   OUT       evidence directory (default /home/usb/tmp/stage055/evidence/ladder)
 #   TIMEOUT   seconds per boot (default 120)
