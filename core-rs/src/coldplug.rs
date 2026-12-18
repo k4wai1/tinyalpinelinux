@@ -347,11 +347,26 @@ pub fn link_lower_modules(lower_base: &Path) -> Option<String> {
 /// the standard paths first, and mode/exclusions are read from them (the
 /// overlay is not composed yet).
 pub fn run(profile_name: &str, lower_base: &Path) -> io::Result<ColdplugReport> {
+    run_with_exclusions(profile_name, lower_base, &[])
+}
+
+/// Like [`run`], with extra exclusions from the kernel command line
+/// (`tinyalpine.exclude=`), which win together with the files on disk.
+pub fn run_with_exclusions(
+    profile_name: &str,
+    lower_base: &Path,
+    cmdline_exclusions: &[String],
+) -> io::Result<ColdplugReport> {
     let profile = Profile::from_name(profile_name).unwrap_or_else(Profile::server);
     // Search order: the running root (stage 2 re-run) then every layer.
     let mut roots: Vec<PathBuf> = vec![PathBuf::from("/")];
     roots.extend(read_dir_sorted(lower_base));
-    let exclusions = load_exclusions(&roots);
+    let mut exclusions = load_exclusions(&roots);
+    for entry in cmdline_exclusions {
+        if !exclusions.iter().any(|existing| existing == entry) {
+            exclusions.push(entry.clone());
+        }
+    }
     let modules_alias = read_modules_alias(&roots);
     let mut report = ColdplugReport::default();
     report.profile = profile_name.to_string();

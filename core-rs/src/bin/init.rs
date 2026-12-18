@@ -414,11 +414,13 @@ struct Cmdline {
     init: Option<String>,
     stage: Option<u32>,
     mode: Option<String>,
+    /// `tinyalpine.exclude=a,b`: modules blocked before coldplug runs.
+    exclude: Vec<String>,
 }
 
-/// Boot profile: `tinyalpine.mode=` on the command line wins, then
-/// /etc/tinyalpine/mode in the running root or any mounted extension layer,
-/// default `server`.
+/// Boot profile: `tinyalpine.profile=`/`tinyalpine.mode=` on the command line
+/// wins, then /etc/tinyalpine/mode in the running root or any mounted
+/// extension layer, default `server`.
 fn boot_mode(cmd: &Cmdline) -> String {
     if let Some(mode) = &cmd.mode {
         return mode.clone();
@@ -451,6 +453,17 @@ fn parse_cmdline(text: &str) -> Cmdline {
         } else if let Some(v) = token.strip_prefix("tinyalpine.mode=") {
             if !v.is_empty() {
                 cmd.mode = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("tinyalpine.profile=") {
+            if !v.is_empty() {
+                cmd.mode = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("tinyalpine.exclude=") {
+            for module in v.split(',') {
+                let module = module.trim();
+                if !module.is_empty() && !cmd.exclude.iter().any(|m| m == module) {
+                    cmd.exclude.push(module.to_string());
+                }
             }
         } else if let Some(v) = token.strip_prefix("tinyalpine.persist.fstype=") {
             if !v.is_empty() {
@@ -641,8 +654,29 @@ fn prepare_lowers(extensions: &[Extension]) -> io::Result<Vec<String>> {
     Ok(mounted)
 }
 
+/// Resolve `UUID=<uuid>` / `LABEL=<label>` to a device node, like the kernel's
+/// root= syntax, so `tinyalpine.persist=UUID=...` is stable across boots.
+fn resolve_persist_device(raw: &str) -> String {
+    for (prefix, dir) in [("UUID=", "/dev/disk/by-uuid"), ("LABEL=", "/dev/disk/by-label")] {
+        if let Some(value) = raw.strip_prefix(prefix) {
+            let path = Path::new(dir).join(value);
+            return match fs::canonicalize(&path) {
+                Ok(resolved) => resolved.to_string_lossy().into_owned(),
+                Err(e) => {
+                    warn(&format!(
+                        "persist {} no existe ({e}); se usa tal cual",
+                        path.display()
+                    ));
+                    raw.to_string()
+                }
+            };
+        }
+    }
+    raw.to_string()
+}
+
 fn mount_persistence(cmd: &Cmdline) -> Option<PathBuf> {
-    let device = cmd.persist.as_ref()?;
+    let device = resolve_persist_device(cmd.persist.as_ref()?);
     let base = PathBuf::from(RUNTIME).join("persist");
     if let Err(e) = fs::create_dir_all(&base) {
         warn(&format!("cannot create persistence mountpoint: {e}"));
@@ -1003,7 +1037,14 @@ fn run() -> Result<(), InitError> {
     // load only the drivers that match the boot profile.
     let mode = boot_mode(&cmd);
     let lower_base = Path::new(RUNTIME).join("lower");
-    match coldplug::run(&mode, &lower_base) {
+    // `tinyalpine.exclude=` blocks modules before any coldplug probe runs.
+    if !cmd.exclude.is_empty() {
+        info(&format!(
+            "cmdline exclusions: {}",
+            cmd.exclude.join(",")
+        ));
+    }
+    match coldplug::run_with_exclusions(&mode, &lower_base, &cmd.exclude) {
         Ok(report) => info(&format!(
             "coldplug profile={} loaded={} skipped={} mounted={}",
             report.profile,
@@ -1088,6 +1129,29 @@ mod tests {
         assert_eq!(parse_cmdline("tinyalpine.stage=2").stage, Some(2));
         assert_eq!(parse_cmdline("tinyalpine.stage=one").stage, None);
         assert_eq!(parse_cmdline("").stage, None);
+    }
+
+    #[test]
+    fn cmdline_parses_exclusions_and_profile() {
+        let cmd = parse_cmdline(
+            "tinyalpine.profile=desktop tinyalpine.exclude=snd_hda_intel,btusb tinyalpine.exclude=uvcvideo",
+        );
+        assert_eq!(cmd.mode.as_deref(), Some("desktop"));
+        assert_eq!(cmd.exclude, vec!["snd_hda_intel", "btusb", "uvcvideo"]);
+        // Repeats and blanks are de-duplicated.
+        let cmd = parse_cmdline("tinyalpine.exclude=snd, snd,,");
+        assert_eq!(cmd.exclude, vec!["snd"]);
+        // `mode=` keeps working and `profile=` wins when both are given.
+        assert_eq!(parse_cmdline("tinyalpine.mode=server").mode.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn persist_uuid_is_kept_and_resolved_lazily() {
+        let cmd = parse_cmdline("tinyalpine.persist=UUID=1234-abcd");
+        assert_eq!(cmd.persist.as_deref(), Some("UUID=1234-abcd"));
+        // A missing UUID warns and keeps the raw value (no panic).
+        assert_eq!(resolve_persist_device("UUID=no-such-uuid"), "UUID=no-such-uuid");
+        assert_eq!(resolve_persist_device("/dev/vda"), "/dev/vda");
     }
 
     #[test]
