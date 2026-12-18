@@ -69,7 +69,8 @@ trap 'rm -f "$TMP_ENTRIES"' EXIT
 sed -e "s|@BOOT_UUID@|$BOOT_UUID|g" "$TEMPLATE" > "$TMP_ENTRIES"
 # The TinyAlpine block lives between the BEGIN/END markers. A rerun replaces it
 # in place, so template comments never accumulate and other entries stay
-# byte-identical.
+# byte-identical. Legacy (unmarked) TinyAlpine menuentries from earlier
+# installs are removed on the first run.
 python3 - "$CUSTOM" "$TMP_ENTRIES" <<'PY'
 import sys
 path, entries = sys.argv[1], sys.argv[2]
@@ -78,7 +79,8 @@ block = begin + '\n' + open(entries, encoding='utf-8').read().rstrip('\n') + '\n
 lines = open(path, encoding='utf-8').read().splitlines(keepends=True)
 out, i, replaced = [], 0, False
 while i < len(lines):
-    if lines[i].strip() == begin:
+    line = lines[i]
+    if line.strip() == begin:
         while i < len(lines) and lines[i].strip() != end:
             i += 1
         i += 1  # skip the END line
@@ -86,7 +88,16 @@ while i < len(lines):
             out.append(block)
             replaced = True
         continue
-    out.append(lines[i])
+    if line.lstrip().startswith('menuentry "TinyAlpine'):
+        # Skip the whole legacy entry, counting braces (entries are flat).
+        depth = 0
+        while i < len(lines):
+            depth += lines[i].count('{') - lines[i].count('}')
+            i += 1
+            if depth <= 0:
+                break
+        continue
+    out.append(line)
     i += 1
 if not replaced:
     if out and not out[-1].endswith('\n'):
